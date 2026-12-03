@@ -1,11 +1,11 @@
 // Tang Primer 20K Dock (GW2A-LV18PG256C8/I7) Pin Constraints for NORbert 20K
 
-// 27 MHz oscillator & reset button (S0 = T2, active-low)
+// 27 MHz oscillator & reset button (S3 = T2 on Bank 4 1.5V, active-low)
 IO_LOC  "sys_clk" H11;
 IO_PORT "sys_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
 
 IO_LOC  "sys_resetn" T2;
-IO_PORT "sys_resetn" PULL_MODE=NONE;
+IO_PORT "sys_resetn" IO_TYPE=LVCMOS15 PULL_MODE=UP BANK_VCCIO=1.5;
 
 // Dock Orange LEDs (active-low)
 IO_LOC  "led[0]" C13;

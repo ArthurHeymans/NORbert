@@ -2,10 +2,12 @@
 //
 // Based on nand2mario's silicon-proven DDR3-800 PHY for SKHynix H5TQ1G63EFR-PBC
 // (1Gb = 128MB, x16, 8 banks x 8192 rows x 1024 cols), extended for NORbert:
-//   - Split ACTIVATE / READ_OPEN / PRECHARGE to hide tRCD during SPI address
-//     phase (enabling 40 MHz dummy-less 0x03 reads).
-//   - 128-bit BL8 reads (dout128, little-endian word order: word k at [k*16+:16])
-//     and 128-bit word-masked BL8 writes (din128 + dm_word[7:0]).
+//   - Split ACTIVATE / READ_OPEN / PRECHARGE (with tRAS enforcement) to hide
+//     tRCD during SPI address reception.
+//   - 32-bit BL8 reads (dout32 = {dq_in[1], dq_in[0]}) and 16-bit BC4 writes
+//     (din16), two reads per 64-bit NORbert burst with progressive beat publish.
+//   - Per-lane write leveling, read calibration, and fail-closed boot-time
+//     write-phase auto-training (WRITE_TRAIN).
 //   - JEDEC-compliant tRFC = 12 pclk (120 ns) for 1Gb DDR3 auto-refresh.
 //   - Shared RESET net (~rst_lock_n) across OSER8_MEM and IDES8_MEM for clean
 //     Siloom IOLOGIC packing.
@@ -65,7 +67,7 @@ module ddr3_controller #(
     output reg                    data_ready = 1'b0,
     output reg                    busy       = 1'b1,
     output wire                   row_open,  // 1 when in ROW_OPEN and ready for rd_open/pre
-    output wire                   init_done, // 1 when write leveling + read calib finished
+    output wire                   init_done, // 1 when write leveling + read calib + write train passed
 
     // Calibration diagnostics
     output wire                   write_level_done,
@@ -125,10 +127,12 @@ module ddr3_controller #(
         ROW_OPEN       = 4'd11,
         READ_OPEN      = 4'd12,
         PRE_WAIT       = 4'd13,
-        WRITE_TRAIN    = 4'd14;
+        WRITE_TRAIN    = 4'd14,
+        PRE_HOLD       = 4'd15;
 
     reg [3:0]  state = RST_WAIT;
     reg [4:0]  cycle = 5'd0;
+    reg [2:0]  ras_cnt = 3'd0; // pclk cycles since split ACTIVATE (tRAS >= 15 nCK = 4 pclk)
     reg        tick  = 1'b0;
     reg [16:0] tick_counter = 17'd50_000;
 
@@ -139,7 +143,7 @@ module ddr3_controller #(
     reg [15:0] din_q = 16'd0;
 
     assign row_open  = (state == ROW_OPEN) && !busy;
-    assign init_done = wtrain_done;
+    assign init_done = wtrain_ok0 && wtrain_ok1 && wtrain_done;
 
     // {nRAS, nCAS, nWE} commands
     localparam [2:0]
@@ -331,10 +335,11 @@ module ddr3_controller #(
                         end else if (wr) begin
                             state    <= WRITE;
                         end else begin
+                            ras_cnt  <= 3'd1; // ACTIVATE on c0.s2 -> ras_cnt reaches 4 at c4 (16 nCK = 40 ns > tRAS)
                             state    <= ACT_WAIT;
                         end
                     end else if (refresh) begin
-                        {nRAS[0], nCAS[0], nWE[0]} <= CMD_AutoRefresh;
+                        {nRAS[2], nCAS[2], nWE[2]} <= CMD_AutoRefresh;
                         state <= REFRESH;
                         cycle <= 5'd1;
                         busy  <= 1'b1;
@@ -345,8 +350,10 @@ module ddr3_controller #(
                 // Split ACTIVATE wait -> ROW_OPEN (tRCD = 6 nCK = 1.5 pclk)
                 // ---------------------------------------------------------
                 ACT_WAIT: begin
-                    // ACTIVATE was on slot 0 of cycle 0. At cycle 2 (8 nCK),
-                    // tRCD=6 nCK is satisfied and rd_open can fire immediately.
+                    // ACTIVATE was on slot 2 of cycle 0. At cycle 2 (8 nCK),
+                    // tRCD=6 nCK is satisfied and rd_open can fire on slot 2.
+                    if (ras_cnt != 3'd4)
+                        ras_cnt <= ras_cnt + 3'd1;
                     if (cycle == 5'd1) begin
                         busy  <= 1'b0;
                         state <= ROW_OPEN;
@@ -354,9 +361,11 @@ module ddr3_controller #(
                 end
 
                 // ---------------------------------------------------------
-                // ROW_OPEN: bank/row is open; accept rd_open or pre
+                // ROW_OPEN: bank/row is open; accept rd_open or pre (tRAS-safe)
                 // ---------------------------------------------------------
                 ROW_OPEN: begin
+                    if (ras_cnt != 3'd4)
+                        ras_cnt <= ras_cnt + 3'd1;
                     if (rd_open) begin
                         // Issue READ on slot 2 (drive A/BA across all 4 NOP-padded slots for wide CK margin)
                         {nRAS[2], nCAS[2], nWE[2]} <= CMD_Read;
@@ -371,12 +380,32 @@ module ddr3_controller #(
                         cycle      <= 5'd1;
                         state      <= READ_OPEN;
                     end else if (pre) begin
-                        {nRAS[0], nCAS[0], nWE[0]} <= CMD_PreCharge;
+                        busy <= 1'b1;
+                        if (ras_cnt >= 3'd4) begin
+                            {nRAS[2], nCAS[2], nWE[2]} <= CMD_PreCharge;
+                            BA[0] <= open_bank; BA[1] <= open_bank; BA[2] <= open_bank; BA[3] <= open_bank;
+                            A[0][10] <= 1'b0; A[1][10] <= 1'b0; A[2][10] <= 1'b0; A[3][10] <= 1'b0;
+                            cycle <= 5'd1;
+                            state <= PRE_WAIT;
+                        end else begin
+                            // Defer PRECHARGE until tRAS (16 nCK = 40 ns) is satisfied
+                            state <= PRE_HOLD;
+                        end
+                    end
+                end
+
+                // ---------------------------------------------------------
+                // PRE_HOLD: wait for tRAS before issuing PRECHARGE on slot 2
+                // ---------------------------------------------------------
+                PRE_HOLD: begin
+                    if (ras_cnt >= 3'd4) begin
+                        {nRAS[2], nCAS[2], nWE[2]} <= CMD_PreCharge;
                         BA[0] <= open_bank; BA[1] <= open_bank; BA[2] <= open_bank; BA[3] <= open_bank;
                         A[0][10] <= 1'b0; A[1][10] <= 1'b0; A[2][10] <= 1'b0; A[3][10] <= 1'b0;
-                        busy     <= 1'b1;
-                        cycle    <= 5'd1;
-                        state    <= PRE_WAIT;
+                        cycle <= 5'd1;
+                        state <= PRE_WAIT;
+                    end else begin
+                        ras_cnt <= ras_cnt + 3'd1;
                     end
                 end
 
@@ -384,6 +413,8 @@ module ddr3_controller #(
                 // READ_OPEN: 7 pclk from rd_open to data_ready
                 // ---------------------------------------------------------
                 READ_OPEN: begin
+                    if (ras_cnt != 3'd4)
+                        ras_cnt <= ras_cnt + 3'd1;
                     if (cycle == 5'd1) begin
                         dqs_hold <= 1'b1;
                     end
@@ -428,11 +459,15 @@ module ddr3_controller #(
                             state <= IDLE;
                         end else begin
                             if (wtrain_step == 3'd4) begin
-                                wtrain_pass0[0] <= (dq_in[0][7:0]  == 8'h11 && dq_in[1][7:0]  == 8'h22);
-                                wtrain_pass1[0] <= (dq_in[0][15:8] == 8'hA1 && dq_in[1][15:8] == 8'hA2);
+                                wtrain_pass0[0] <= (dq_in[0][7:0]  == (8'h11 ^ {wtrain_tries[2:0], 5'b0}) &&
+                                                    dq_in[1][7:0]  == (8'h22 ^ {wtrain_tries[2:0], 5'b0}));
+                                wtrain_pass1[0] <= (dq_in[0][15:8] == (8'hA1 ^ {wtrain_tries[2:0], 5'b0}) &&
+                                                    dq_in[1][15:8] == (8'hA2 ^ {wtrain_tries[2:0], 5'b0}));
                             end else if (wtrain_step == 3'd5) begin
-                                wtrain_pass0[1] <= (dq_in[0][7:0]  == 8'h33 && dq_in[1][7:0]  == 8'h44);
-                                wtrain_pass1[1] <= (dq_in[0][15:8] == 8'hA3 && dq_in[1][15:8] == 8'hA4);
+                                wtrain_pass0[1] <= (dq_in[0][7:0]  == (8'h33 ^ {wtrain_tries[2:0], 5'b0}) &&
+                                                    dq_in[1][7:0]  == (8'h44 ^ {wtrain_tries[2:0], 5'b0}));
+                                wtrain_pass1[1] <= (dq_in[0][15:8] == (8'hA3 ^ {wtrain_tries[2:0], 5'b0}) &&
+                                                    dq_in[1][15:8] == (8'hA4 ^ {wtrain_tries[2:0], 5'b0}));
                             end
                             wtrain_step <= wtrain_step + 3'd1;
                             cycle       <= 5'd0;
@@ -739,6 +774,8 @@ module ddr3_controller #(
                         end
                     end else if (cycle == 5'(RCD/4 + 11 + RP/4 + 1)) begin
 `ifdef SIM
+                        wtrain_ok0  <= 1'b1;
+                        wtrain_ok1  <= 1'b1;
                         wtrain_done <= 1'b1;
                         busy        <= 1'b0;
                         state       <= IDLE;
@@ -756,7 +793,8 @@ module ddr3_controller #(
                 end
 
                 // ---------------------------------------------------------
-                // Per-lane write phase auto-training (resolves ±1 tCK WL ambiguity)
+                // Per-lane write phase auto-training (fail-closed, fresh
+                // pattern per try, single 64-bit BL8 readback verification)
                 // ---------------------------------------------------------
                 WRITE_TRAIN: begin
                     if (wtrain_step <= 3'd3) begin
@@ -766,10 +804,10 @@ module ddr3_controller #(
                         A[2]  <= {ROW_WIDTH{1'b0}}; A[3] <= {ROW_WIDTH{1'b0}};
                         addr_q <= {24'd0, wtrain_step[1:0]};
                         case (wtrain_step[1:0])
-                            2'd0: din_q <= 16'hA111;
-                            2'd1: din_q <= 16'hA222;
-                            2'd2: din_q <= 16'hA333;
-                            2'd3: din_q <= 16'hA444;
+                            2'd0: din_q <= {8'hA1 ^ {wtrain_tries[2:0], 5'b0}, 8'h11 ^ {wtrain_tries[2:0], 5'b0}};
+                            2'd1: din_q <= {8'hA2 ^ {wtrain_tries[2:0], 5'b0}, 8'h22 ^ {wtrain_tries[2:0], 5'b0}};
+                            2'd2: din_q <= {8'hA3 ^ {wtrain_tries[2:0], 5'b0}, 8'h33 ^ {wtrain_tries[2:0], 5'b0}};
+                            2'd3: din_q <= {8'hA4 ^ {wtrain_tries[2:0], 5'b0}, 8'h44 ^ {wtrain_tries[2:0], 5'b0}};
                         endcase
                         cycle <= 5'd1;
                         state <= WRITE;
@@ -783,10 +821,18 @@ module ddr3_controller #(
                         cycle    <= 5'd1;
                         state    <= READ;
                     end else begin
-                        if ((wtrain_pass0 == 2'b11 && wtrain_pass1 == 2'b11) || wtrain_tries == 4'd8) begin
+                        if (wtrain_pass0 == 2'b11 && wtrain_pass1 == 2'b11) begin
+                            wtrain_ok0  <= 1'b1;
+                            wtrain_ok1  <= 1'b1;
                             wtrain_done <= 1'b1;
                             busy        <= 1'b0;
                             state       <= IDLE;
+                        end else if (wtrain_tries == 4'd8) begin
+                            // Fail closed: keep busy=1 and init_done=0
+                            wtrain_ok0  <= (wtrain_pass0 == 2'b11);
+                            wtrain_ok1  <= (wtrain_pass1 == 2'b11);
+                            wtrain_done <= 1'b1;
+                            busy        <= 1'b1;
                         end else begin
                             if (wtrain_pass0 != 2'b11)
                                 wr_phase0 <= (wr_phase0 == 2'd2) ? 2'd0 : (wr_phase0 + 2'd1);
@@ -817,6 +863,7 @@ module ddr3_controller #(
 `endif
             tick         <= 1'b0;
             cycle        <= 5'd0;
+            ras_cnt      <= 3'd0;
             wlevel_done  <= 1'b0;
             wlevel_done0 <= 1'b0;
             wlevel_done1 <= 1'b0;

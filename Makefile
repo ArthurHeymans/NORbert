@@ -220,7 +220,7 @@ $(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangp
 $(BITSTREAM_20K): $(PNR_20K_JSON)
 	$(if $(APICULA_DIR),PYTHONPATH=$(APICULA_DIR)) gowin_pack \
 		-d GW2A-18C \
-		--sspi_as_gpio \
+		--sspi_as_gpio --done_as_gpio --ready_as_gpio \
 		-o $(BITSTREAM_20K) \
 		$(PNR_20K_JSON)
 

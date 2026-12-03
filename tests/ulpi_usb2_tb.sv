@@ -90,7 +90,7 @@ module ulpi_usb2_tb;
             @(posedge ulpi_clk);
             if (got_cmd !== {2'b10, exp_addr} || got_val !== exp_val) begin
                 $display("FAIL reg write: exp (%h,%h) got (%h,%h)", {2'b10, exp_addr}, exp_val, got_cmd, got_val);
-                $finish(1);
+                $fatal(1, "FAIL");
             end
         end
     endtask
@@ -107,14 +107,32 @@ module ulpi_usb2_tb;
         end
     endtask
 
-    // Helper: send a USB token (PID + addr + ep)
-    task send_token(input [3:0] pid, input [6:0] addr, input [3:0] ep);
+    // USB 2.0 Token CRC5 (matches ulpi_usb2_bulk.v)
+    function [4:0] usb_crc5(input [10:0] d);
+        reg [4:0] c;
+        integer k;
         begin
+            c = 5'b11111;
+            for (k = 0; k < 11; k = k + 1) begin
+                if (d[k] ^ c[4])
+                    c = {c[3:0], 1'b0} ^ 5'b00101;
+                else
+                    c = {c[3:0], 1'b0};
+            end
+            usb_crc5 = ~{c[0], c[1], c[2], c[3], c[4]};
+        end
+    endfunction
+
+    // Helper: send a USB token (PID + addr + ep + valid CRC5)
+    task send_token(input [3:0] pid, input [6:0] addr, input [3:0] ep);
+        reg [4:0] c5;
+        begin
+            c5 = usb_crc5({ep, addr});
             ulpi_dir <= 1; ulpi_nxt <= 0;
             @(posedge ulpi_clk); // turnaround
             ulpi_nxt <= 1; phy_data_drv <= {~pid, pid}; @(posedge ulpi_clk);
             phy_data_drv <= {ep[0], addr};              @(posedge ulpi_clk);
-            phy_data_drv <= {5'b00000, ep[3:1]};        @(posedge ulpi_clk);
+            phy_data_drv <= {c5, ep[3:1]};              @(posedge ulpi_clk);
             ulpi_nxt <= 0; ulpi_dir <= 0;
             @(posedge ulpi_clk);
         end
@@ -180,6 +198,12 @@ module ulpi_usb2_tb;
 
     integer k;
 
+    // Watchdog so an unbounded wait never hangs silently
+    initial begin
+        #5_000_000;
+        $fatal(1, "FAIL ulpi_usb2_tb timeout");
+    end
+
     initial begin
         #100;
         sys_rst_n <= 1;
@@ -206,7 +230,7 @@ module ulpi_usb2_tb;
             send_rx_cmd(8'h01); repeat (6) @(posedge ulpi_clk); // J
         end
         expect_reg_write(6'h04, 8'h40); // HS normal mode
-        if (!usb_hs_mode) begin $display("FAIL expected usb_hs_mode=1"); $finish(1); end
+        if (!usb_hs_mode) begin $display("FAIL expected usb_hs_mode=1"); $fatal(1, "FAIL"); end
 
         // Send first HS SOF so S_CHIRP_DONE exits to S_IDLE
         send_rx_cmd(8'h10); // RxActive=1
@@ -216,13 +240,13 @@ module ulpi_usb2_tb;
         send_token(4'hD, 7'd0, 4'd0); // SETUP
         send_data_pkt(4'h3, 8, 64'h0012_0000_0100_0680);
         recv_fpga_pkt();
-        if (tx_cap_pid !== 4'h2) begin $display("FAIL SETUP ACK got %h", tx_cap_pid); $finish(1); end
+        if (tx_cap_pid !== 4'h2) begin $display("FAIL SETUP ACK got %h", tx_cap_pid); $fatal(1, "FAIL"); end
 
         send_token(4'h9, 7'd0, 4'd0); // IN
         recv_fpga_pkt();
         if (tx_cap_pid !== 4'hB || tx_cap_len !== 20 || tx_cap[0] !== 8'd18 || tx_cap[8] !== 8'h09 || tx_cap[9] !== 8'h12) begin
             $display("FAIL GET_DESCRIPTOR pid=%h len=%0d b0=%h vid=%h%h", tx_cap_pid, tx_cap_len, tx_cap[0], tx_cap[9], tx_cap[8]);
-            $finish(1);
+            $fatal(1, "FAIL");
         end
         send_ack();
 
@@ -232,7 +256,7 @@ module ulpi_usb2_tb;
         recv_fpga_pkt();
         send_token(4'h9, 7'd0, 4'd0); // Status IN (ZLP)
         recv_fpga_pkt();
-        if (tx_cap_pid !== 4'hB || tx_cap_len !== 2) begin $display("FAIL SET_ADDRESS ZLP"); $finish(1); end
+        if (tx_cap_pid !== 4'hB || tx_cap_len !== 2) begin $display("FAIL SET_ADDRESS ZLP"); $fatal(1, "FAIL"); end
         send_ack();
 
         // 5. SET_CONFIGURATION = 1 (addressed to dev 5!)
@@ -242,17 +266,17 @@ module ulpi_usb2_tb;
         send_token(4'h9, 7'd5, 4'd0);
         recv_fpga_pkt();
         send_ack();
-        if (!usb_configured) begin $display("FAIL expected usb_configured=1"); $finish(1); end
+        if (!usb_configured) begin $display("FAIL expected usb_configured=1"); $fatal(1, "FAIL"); end
 
         // 6. EP1 OUT Bulk: send 4 bytes [0x30, 0x36, 0xAA, 0x55]
         send_token(4'h1, 7'd5, 4'd1); // OUT EP1
         send_data_pkt(4'h3, 4, 64'h0000_0000_55AA_3630);
         recv_fpga_pkt();
-        if (tx_cap_pid !== 4'h2) begin $display("FAIL EP1 OUT ACK"); $finish(1); end
+        if (tx_cap_pid !== 4'h2) begin $display("FAIL EP1 OUT ACK"); $fatal(1, "FAIL"); end
         repeat (10) @(posedge ulpi_clk);
         if (rx_cap_len !== 4 || rx_cap[0] !== 8'h30 || rx_cap[3] !== 8'h55) begin
             $display("FAIL EP1 OUT capture len=%0d b0=%h b3=%h", rx_cap_len, rx_cap[0], rx_cap[3]);
-            $finish(1);
+            $fatal(1, "FAIL");
         end
 
         // 7. EP1 IN Bulk: push 2 bytes [0x09, 0x80] into TX and read back on EP1 IN
@@ -267,7 +291,7 @@ module ulpi_usb2_tb;
         recv_fpga_pkt();
         if (tx_cap_pid !== 4'h3 || tx_cap_len !== 4 || tx_cap[0] !== 8'h09 || tx_cap[1] !== 8'h80) begin
             $display("FAIL EP1 IN pid=%h len=%0d b0=%h b1=%h", tx_cap_pid, tx_cap_len, tx_cap[0], tx_cap[1]);
-            $finish(1);
+            $fatal(1, "FAIL");
         end
         send_ack();
 

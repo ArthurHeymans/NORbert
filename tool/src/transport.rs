@@ -342,8 +342,9 @@ impl Transport for UsbBulkTransport {
             return Ok(n);
         }
 
-        // Round request up to 512-byte HS max packet size (required by Linux usbfs)
-        let req_len = buffer.len().max(512).div_ceil(512) * 512;
+        // Round request up to actual endpoint max packet size (512 HS / 64 FS)
+        let mps = self.ep_in.max_packet_size().max(64);
+        let req_len = buffer.len().max(mps).div_ceil(mps) * mps;
         let buf = nusb::transfer::Buffer::new(req_len);
         let comp = self.ep_in.transfer_blocking(buf, Duration::from_secs(5));
         comp.status

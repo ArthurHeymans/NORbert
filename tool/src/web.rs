@@ -413,6 +413,14 @@ impl WebUsbTransport {
             .map_err(|error| anyhow!("opening WebUSB device failed: {error}"))?;
 
         if is_norbert20k {
+            // Select configuration 1 (also resets FPGA EP1 toggles and clears stale IN data)
+            timeout(
+                async { nusb_device.set_configuration(1).await },
+                IO_TIMEOUT_MS,
+                "selecting USB configuration 1",
+            )
+            .await?
+            .map_err(|error| anyhow!("selecting WebUSB configuration 1 failed: {error}"))?;
             let interface = nusb_device
                 .claim_interface(0)
                 .await
@@ -567,7 +575,8 @@ impl Transport for WebUsbTransport {
                     }
                     return Ok(n);
                 }
-                let req_len = buffer.len().max(512).div_ceil(512) * 512;
+                let mps = ep_in.max_packet_size().max(64);
+                let req_len = buffer.len().max(mps).div_ceil(mps) * mps;
                 ep_in.submit(nusb::transfer::Buffer::new(req_len));
                 match timeout(ep_in.next_complete(), IO_TIMEOUT_MS, "WebUSB bulk IN").await {
                     Ok(comp) => match comp.status {

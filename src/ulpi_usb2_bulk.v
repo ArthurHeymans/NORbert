@@ -70,10 +70,14 @@ module ulpi_usb2_bulk #(
         end
     end
 
-    // Synchronize ulpi_rst into ulpi_clk domain
+    // Async-assert, sync-release reset into ulpi_clk domain so a reset while
+    // USB3317 stops CLKOUT (RESETB=0) is never missed.
     reg [2:0] rst_sync = 3'b000;
-    always @(posedge ulpi_clk) begin
-        rst_sync <= {rst_sync[1:0], ulpi_rst};
+    always @(posedge ulpi_clk or negedge ulpi_rst) begin
+        if (!ulpi_rst)
+            rst_sync <= 3'b000;
+        else
+            rst_sync <= {rst_sync[1:0], 1'b1};
     end
     wire rst = !rst_sync[2];
     assign usb_rst_out = rst;
@@ -313,7 +317,30 @@ module ulpi_usb2_bulk #(
     reg       in_pkt_locked = 1'b0; // Locked while transmitting until ACK
 
     wire [9:0] max_bulk_pkt = usb_hs_mode ? 10'd512 : 10'd64;
-    wire       ep1_out_can_accept = !out_draining && (rx_fifo_free >= {1'b0, max_bulk_pkt});
+    wire       ep1_out_can_accept = usb_configured && !out_draining &&
+                                    (rx_fifo_free >= {1'b0, max_bulk_pkt});
+
+    // USB 2.0 Token CRC5 (polynomial x^5 + x^2 + 1 = 5'h05, LSB-first over 11-bit {endp, addr})
+    function [4:0] usb_crc5;
+        input [10:0] d;
+        reg [4:0] c;
+        integer k;
+        begin
+            c = 5'b11111;
+            for (k = 0; k < 11; k = k + 1) begin
+                if (d[k] ^ c[4])
+                    c = {c[3:0], 1'b0} ^ 5'b00101;
+                else
+                    c = {c[3:0], 1'b0};
+            end
+            // USB transmits CRC5 inverted, bit-reversed (MSB of residual first)
+            usb_crc5 = ~{c[0], c[1], c[2], c[3], c[4]};
+        end
+    endfunction
+
+    localparam integer HS_REVERT_CYCLES = SIM_FAST ? 16 : 12_000; // 200 us (TWTRSTHS: 100..875 us)
+    reg        hs_revert_wait = 1'b0;
+    reg        rx_pkt_err     = 1'b0;
 
     // -------------------------------------------------------------------------
     // 6. ULPI / USB 2.0 SIE & PHY Control State Machine
@@ -452,6 +479,8 @@ module ulpi_usb2_bulk #(
             settle_cnt     <= 17'd0;
             seen_j         <= 1'b0;
             se0_cnt        <= 18'd0;
+            hs_revert_wait <= 1'b0;
+            rx_pkt_err     <= 1'b0;
             chirp_cnt      <= 18'd0;
             kj_dur         <= 8'd0;
             kj_edges       <= 3'd0;
@@ -537,13 +566,15 @@ module ulpi_usb2_bulk #(
                     seen_j <= 1'b1;
             end
 
-            // Track USB bus reset (SE0 >= 3 ms without traffic while in S_IDLE,
-            // only after seeing FS Idle J so attach debounce is never interrupted)
+            // Track USB bus reset (SE0 >= 3 ms, or 200 us after HS->FS revert
+            // per USB 2.0 TWTRSTHS) while in S_IDLE
             if (state == S_IDLE && seen_j && !rx_active && !ulpi_rx_data_valid && line_state == 2'b00) begin
                 if (se0_cnt < SE0_RESET_CYCLES[17:0])
                     se0_cnt <= se0_cnt + 18'd1;
             end else begin
                 se0_cnt <= 18'd0;
+                if (state == S_IDLE && line_state != 2'b00)
+                    hs_revert_wait <= 1'b0;
             end
 
             case (state)
@@ -616,6 +647,8 @@ module ulpi_usb2_bulk #(
                     in_pkt_locked  <= 1'b0;
                     in_buf_len     <= 10'd0;
                     se0_cnt        <= 18'd0;
+            hs_revert_wait <= 1'b0;
+            rx_pkt_err     <= 1'b0;
 
                     // OpMode=10 (disable bitstuff/NRZI), TermSelect=0, XcvrSelect=00 (HS)
                     reg_addr      <= 6'h04;
@@ -700,24 +733,27 @@ module ulpi_usb2_bulk #(
                 // -------------------------------------------------------------
                 S_IDLE: begin
                     ulpi_data_out <= 8'h00;
-                    if (se0_cnt >= SE0_RESET_CYCLES[17:0]) begin
+                    if (se0_cnt >= (hs_revert_wait ? HS_REVERT_CYCLES[17:0] : SE0_RESET_CYCLES[17:0])) begin
                         se0_cnt <= 18'd0;
                         if (usb_hs_mode) begin
                             // USB 2.0 7.1.7.6: 3 ms of HS silence -> revert to FS
-                            // termination to distinguish Reset (SE0) from Suspend (J).
-                            usb_hs_mode   <= 1'b0;
-                            reg_addr      <= 6'h04;
-                            reg_val       <= 8'h45;
-                            reg_ret_state <= S_IDLE;
-                            state         <= S_REG_ADDR;
+                            // termination and check SE0 after TWTRSTHS (200 us).
+                            usb_hs_mode    <= 1'b0;
+                            hs_revert_wait <= 1'b1;
+                            reg_addr       <= 6'h04;
+                            reg_val        <= 8'h45;
+                            reg_ret_state  <= S_IDLE;
+                            state          <= S_REG_ADDR;
                         end else begin
-                            state <= S_CHIRP_REG;
+                            hs_revert_wait <= 1'b0;
+                            state          <= S_CHIRP_REG;
                         end
                     end else if (ulpi_rx_data_valid) begin
                         // First byte of USB packet is PID ({ ~pid[3:0], pid[3:0] })
-                        rx_pid <= ulpi_data_in[3:0];
-                        rx_cnt <= 10'd0;
-                        rx_crc <= 16'hffff;
+                        rx_pid     <= ulpi_data_in[3:0];
+                        rx_cnt     <= 10'd0;
+                        rx_crc     <= 16'hffff;
+                        rx_pkt_err <= 1'b0;
                         if (ulpi_data_in[7:4] == ~ulpi_data_in[3:0])
                             state <= S_RX_PKT;
                     end
@@ -747,6 +783,11 @@ module ulpi_usb2_bulk #(
                         end
 
                         rx_cnt <= rx_cnt + 10'd1;
+                    end else if (ulpi_rx_cmd_valid) begin
+                        if (ulpi_data_in[5:4] == 2'b11)
+                            rx_pkt_err <= 1'b1;
+                        else if (ulpi_data_in[5:4] == 2'b00)
+                            state <= S_RX_HANDLE;
                     end else if (!ulpi_dir) begin
                         state <= S_RX_HANDLE;
                     end
@@ -757,10 +798,13 @@ module ulpi_usb2_bulk #(
                 // -------------------------------------------------------------
                 S_RX_HANDLE: begin
                     state <= S_IDLE;
-                    case (rx_pid)
+                    if (rx_pkt_err) begin
+                        tok_valid <= 1'b0;
+                    end else case (rx_pid)
                         PID_SETUP, PID_OUT, PID_IN, PID_PING: begin
-                            // Token: {endp[3:0], addr[6:0]} in {rx_b1[2:0], rx_b0[7:0]}
-                            if (rx_cnt == 10'd2 && rx_b0[6:0] == dev_addr) begin
+                            // Token: {crc5[4:0], endp[3:0], addr[6:0]} in {rx_b1, rx_b0}
+                            if (rx_cnt == 10'd2 && rx_b0[6:0] == dev_addr &&
+                                rx_b1[7:3] == usb_crc5({rx_b1[2:0], rx_b0})) begin
                                 tok_pid   <= rx_pid;
                                 tok_addr  <= rx_b0[6:0];
                                 tok_ep    <= {rx_b1[2:0], rx_b0[7]};
@@ -838,7 +882,10 @@ module ulpi_usb2_bulk #(
                                     ep0_tx_rem     <= 6'd0;
                                     set_addr_armed <= 1'b0;
 
-                                    case (s_req)
+                                    if (setup_buf[0][6:5] != 2'b00) begin
+                                        // Non-standard (class/vendor) EP0 request: stall
+                                        ep0_tx_stall <= 1'b1;
+                                    end else case (s_req)
                                         8'h00: begin // GET_STATUS
                                             ep0_small_b0 <= 8'h00;
                                             ep0_small_b1 <= 8'h00;
@@ -978,7 +1025,10 @@ module ulpi_usb2_bulk #(
                 end
 
                 S_TX_DATA_BODY: begin
-                    if (ulpi_nxt) begin
+                    if (ulpi_dir) begin
+                        ulpi_data_out <= 8'h00;
+                        state         <= S_IDLE;
+                    end else if (ulpi_nxt) begin
                         if (tx_idx >= tx_len) begin
                             ulpi_data_out <= ~tx_crc[7:0];
                             state         <= S_TX_DATA_CRC0;
@@ -997,14 +1047,20 @@ module ulpi_usb2_bulk #(
                 end
 
                 S_TX_DATA_CRC0: begin
-                    if (ulpi_nxt) begin
+                    if (ulpi_dir) begin
+                        ulpi_data_out <= 8'h00;
+                        state         <= S_IDLE;
+                    end else if (ulpi_nxt) begin
                         ulpi_data_out <= ~tx_crc[15:8];
                         state         <= S_TX_DATA_CRC1;
                     end
                 end
 
                 S_TX_DATA_CRC1: begin
-                    if (ulpi_nxt) begin
+                    if (ulpi_dir) begin
+                        ulpi_data_out <= 8'h00;
+                        state         <= S_IDLE;
+                    end else if (ulpi_nxt) begin
                         ulpi_data_out <= 8'h00;
                         ulpi_stp      <= 1'b1;
                         ack_timer     <= 8'd0;

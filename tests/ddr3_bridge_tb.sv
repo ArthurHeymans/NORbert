@@ -3,9 +3,11 @@
 
 // Behavioral DDR3-800 controller stub + testbench for ddr3_norbert_bridge.
 // Verifies:
-//   1. Host 64-bit writes (4 x 16-bit BC4) & reads (2 x 32-bit)
-//   2. Split ACTIVATE + READ_OPEN progressive beat publish for 40 MHz 0x03
-//   3. Refresh scheduling & debt handling
+//   1. Host 64-bit writes (4 x 16-bit BC4) & single-command 64-bit BL8 reads
+//   2. Split ACTIVATE + READ_OPEN first-beat latency (<= 112 ns for 40 MHz 0x03)
+//      with spi_word = 2'b11 (matching spi_trx 0x03)
+//   3. Latched pair prefetch into Buffer B + stale spi_cmd_read rejection across CS
+//   4. Refresh scheduling & debt handling
 module ddr3_bridge_tb;
     reg clk = 0;
     always #5 clk = ~clk; // 100 MHz pclk
@@ -52,7 +54,7 @@ module ddr3_bridge_tb;
         .spi_active(spi_active), .spi_activity_toggle(1'b0),
         .spi_inhibit_refresh(spi_inhibit_refresh),
         .spi_cmd_activate(spi_cmd_activate), .spi_cmd_read(spi_cmd_read),
-        .spi_addr(spi_addr), .spi_word(2'd0),
+        .spi_addr(spi_addr), .spi_word(2'b11),
         .spi_cmd_post_toggle(spi_cmd_post_toggle),
         .spi_cmd_continuation(spi_cmd_continuation),
         .spi_cmd_pair(spi_cmd_pair), .spi_addr2(spi_addr2),
@@ -66,7 +68,13 @@ module ddr3_bridge_tb;
         .read_busy(read_busy), .write_buffer(write_buffer)
     );
 
-    // 16-bit word DDR3 behavioral model
+    // Watchdog so an unbounded wait never hangs silently
+    initial begin
+        #500_000;
+        $fatal(1, "FAIL ddr3_bridge_tb timeout");
+    end
+
+    // 16-bit word DDR3 behavioral model (returns 4 words = 64 bits on one BL8 READ)
     reg [15:0] mem [0:1023];
     integer i, ref_count = 0, rd_open_count = 0;
     reg [3:0] ddr_cnt = 0;
@@ -154,36 +162,51 @@ module ddr3_bridge_tb;
         host_write64(23'd3, 64'h99aa_bbcc_ddee_ff00);
 
         host_read64(23'd0, got);
-        if (got !== 64'h0123_4567_89ab_cdef) begin $display("FAIL host_read 0: %h", got); $finish(1); end
+        if (got !== 64'h0123_4567_89ab_cdef) $fatal(1, "FAIL host_read 0: %h", got);
         host_read64(23'd1, got);
-        if (got !== 64'hdead_beef_cafe_babe) begin $display("FAIL host_read 1: %h", got); $finish(1); end
+        if (got !== 64'hdead_beef_cafe_babe) $fatal(1, "FAIL host_read 1: %h", got);
 
-        // SPI split ACT + READ_OPEN progressive publish check
+        // SPI split ACT + READ_OPEN full 64-bit capture check (with spi_word=2'b11)
         @(posedge clk);
         spi_active <= 1; spi_inhibit_refresh <= 1;
+        repeat (4) @(posedge clk); // arm levels while LOW and selected
         spi_addr <= 23'd2; spi_addr2 <= 23'd3;
         spi_cmd_activate <= 1;
         repeat (12) @(posedge clk);
 
+        @(negedge clk);
         t0 = $time;
-        spi_cmd_read <= 1;
+        spi_cmd_read = 1;
         while (read_beats_a[0] == 1'b0) @(posedge clk);
         t1 = $time;
         $display("SPI first-beat latency: %0d ns (40MHz 0x03 budget: 112 ns)", t1 - t0);
-        if (read_buffer[31:0] !== 32'h5566_7788) begin $display("FAIL spi low32: %h", read_buffer[31:0]); $finish(1); end
+        if ((t1 - t0) > 115) $fatal(1, "FAIL SPI latency %0d ns > 115 ns", t1 - t0);
+        if (read_buffer[31:0] !== 32'h5566_7788) $fatal(1, "FAIL spi low32: %h", read_buffer[31:0]);
         while (!read_valid_a) @(posedge clk);
-        if (read_buffer !== 64'h1122_3344_5566_7788) begin $display("FAIL spi full64: %h", read_buffer); $finish(1); end
+        if (read_buffer !== 64'h1122_3344_5566_7788) $fatal(1, "FAIL spi full64: %h", read_buffer);
 
+        // Pair fetch (drop spi_cmd_read on same edge as spi_cmd_pair rises, matching spi_prefetch)
+        spi_cmd_read <= 0;
         spi_cmd_pair <= 1;
         while (!read_valid_b) @(posedge clk);
-        if (read_buffer_b !== 64'h99aa_bbcc_ddee_ff00) begin $display("FAIL spi pair B: %h", read_buffer_b); $finish(1); end
+        if (read_buffer_b !== 64'h99aa_bbcc_ddee_ff00) $fatal(1, "FAIL spi pair B: %h", read_buffer_b);
+
+        // Stale spi_cmd_read left high across CS deselect -> must NOT dispatch on re-select
+        spi_cmd_read <= 1;
+        spi_addr     <= 23'd0;
+        @(posedge clk);
+        spi_active <= 0;
+        repeat (10) @(posedge clk);
+        spi_active <= 1; // re-select while stale spi_cmd_read is still 1
+        repeat (20) @(posedge clk);
+        if (read_valid_a) $fatal(1, "FAIL stale spi_cmd_read dispatched on re-select!");
 
         spi_active <= 0; spi_inhibit_refresh <= 0;
         spi_cmd_activate <= 0; spi_cmd_read <= 0; spi_cmd_pair <= 0;
         repeat (250) @(posedge clk);
 
-        if (rd_open_count < 2) begin $display("FAIL expected split rd_open"); $finish(1); end
-        if (ref_count == 0) begin $display("FAIL expected auto-refresh"); $finish(1); end
+        if (rd_open_count < 2) $fatal(1, "FAIL expected split rd_open");
+        if (ref_count == 0) $fatal(1, "FAIL expected auto-refresh");
 
         $display("PASS ddr3_bridge_tb (rd_open=%0d, refreshes=%0d)", rd_open_count, ref_count);
         $finish(0);

@@ -409,7 +409,7 @@ module top #(
         .SIM_FAST(USB_SIM_FAST)
     ) usb_i (
         .sys_clk(sys_clk),
-        .sys_rst_n(sys_resetn),
+        .sys_rst_n(!reset),
         .ulpi_clk(ulpi_clk_g),
         .ulpi_dir(ulpi_dir),
         .ulpi_nxt(ulpi_nxt),
@@ -428,6 +428,16 @@ module top #(
         .tx_ready(usb_tx_pop)
     );
 
+    // Coordinate async FIFO resets across both domains (reset or USB bus reset)
+    reg [1:0] usb_rst_clk_s = 2'b11;
+    always @(posedge clk or posedge reset) begin
+        if (reset)
+            usb_rst_clk_s <= 2'b11;
+        else
+            usb_rst_clk_s <= {usb_rst_clk_s[0], usb_rst};
+    end
+    wire fifo_rst_clk = reset || usb_rst_clk_s[1];
+
     // Host -> FPGA Async FIFO (60 MHz ulpi_clk -> 100 MHz clk)
     wire       bulk_rx_empty, bulk_rx_pop;
     wire [7:0] bulk_rx_data;
@@ -441,7 +451,7 @@ module top #(
         .wr_free(usb_rx_free),
 
         .rd_clk(clk),
-        .rd_rst(reset),
+        .rd_rst(fifo_rst_clk),
         .rd_en(bulk_rx_pop),
         .rd_data(bulk_rx_data),
         .rd_empty(bulk_rx_empty),
@@ -454,7 +464,7 @@ module top #(
 
     async_fifo #(.WIDTH(8), .ADDR_BITS(10)) usb_tx_fifo_i (
         .wr_clk(clk),
-        .wr_rst(reset),
+        .wr_rst(fifo_rst_clk),
         .wr_en(bulk_tx_strobe),
         .wr_data(bulk_tx_data),
         .wr_full(bulk_tx_full),
@@ -469,13 +479,13 @@ module top #(
     );
 
     // -------------------------------------------------------------------------
-    // 8. Secondary UART Transport (1 Mbaud @ 99.56 MHz: DIVISOR = 100)
+    // 8. Secondary UART Transport (2 Mbaud @ 99.56 MHz: DIVISOR = 50)
     // -------------------------------------------------------------------------
     wire       uart_txd_ready, uart_rxd_strobe, uart_txd_strobe;
     wire [7:0] uart_rxd, uart_txd;
 
     uart #(
-        .DIVISOR(100),
+        .DIVISOR(50),
         .FIFO(256),
         .FREESPACE(16)
     ) uart_i (
