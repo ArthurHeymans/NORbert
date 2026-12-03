@@ -1,6 +1,8 @@
 use crate::device::{ConnectionKind, FlashDevice, Transport, UART_BAUD_RATE};
 #[cfg(feature = "ftdi")]
-use crate::device::{FT2232H_PID, FTDI_VID};
+use crate::device::{
+    FT2232H_PID, FTDI_VID, NORBERT20K_EP_IN, NORBERT20K_EP_OUT, NORBERT20K_PID, NORBERT20K_VID,
+};
 use crate::protocol::{CMD_VERSION, PARSER_IDLE_RESET_MS, is_supported_protocol_version};
 #[cfg(feature = "ftdi")]
 use anyhow::anyhow;
@@ -22,6 +24,11 @@ impl FlashDevice {
     #[cfg(feature = "ftdi")]
     pub(crate) fn open_ft245(serial: Option<&str>) -> Result<Self> {
         Self::new(Ft245Transport::open(serial)?, ConnectionKind::Ft245, None)
+    }
+
+    #[cfg(feature = "ftdi")]
+    pub(crate) fn open_usb_bulk(serial: Option<&str>) -> Result<Self> {
+        Self::new(UsbBulkTransport::open(serial)?, ConnectionKind::Ft245, None)
     }
 }
 
@@ -230,6 +237,124 @@ impl Transport for Ft245Transport {
 
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
         self.dev.read_data(buffer).map_err(|e| anyhow!(e))
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native USB 2.0 HS Vendor Bulk transport (Tang Primer 20K USB3317 via nusb)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ftdi")]
+pub(crate) struct UsbBulkTransport {
+    _interface: nusb::Interface,
+    ep_out: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::Out>,
+    ep_in: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::In>,
+    pending: std::collections::VecDeque<u8>,
+}
+
+#[cfg(feature = "ftdi")]
+impl UsbBulkTransport {
+    pub(crate) fn open(serial: Option<&str>) -> Result<Self> {
+        use nusb::MaybeFuture;
+
+        let dev_info = nusb::list_devices()
+            .wait()
+            .context("Failed to enumerate USB devices")?
+            .find(|d| {
+                d.vendor_id() == NORBERT20K_VID
+                    && d.product_id() == NORBERT20K_PID
+                    && serial.is_none_or(|s| d.serial_number() == Some(s))
+            })
+            .with_context(|| {
+                format!(
+                    "No NORbert 20K USB device ({NORBERT20K_VID:04x}:{NORBERT20K_PID:04x}) found"
+                )
+            })?;
+
+        let dev = dev_info
+            .open()
+            .wait()
+            .context("Failed to open NORbert 20K USB device")?;
+        let interface = dev
+            .claim_interface(0)
+            .wait()
+            .context("Failed to claim USB interface 0")?;
+        let ep_out = interface
+            .endpoint::<nusb::transfer::Bulk, nusb::transfer::Out>(NORBERT20K_EP_OUT)
+            .context("Failed to open Bulk OUT endpoint 0x01")?;
+        let mut ep_in = interface
+            .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(NORBERT20K_EP_IN)
+            .context("Failed to open Bulk IN endpoint 0x81")?;
+
+        // Wait for FPGA parser idle timeout and drain any stale IN bytes
+        thread::sleep(Duration::from_millis(u64::from(PARSER_IDLE_RESET_MS)));
+        loop {
+            let buf = nusb::transfer::Buffer::new(4096);
+            let comp = ep_in.transfer_blocking(buf, Duration::from_millis(10));
+            if comp.status.is_err() || comp.actual_len == 0 {
+                break;
+            }
+        }
+
+        Ok(Self {
+            _interface: interface,
+            ep_out,
+            ep_in,
+            pending: std::collections::VecDeque::new(),
+        })
+    }
+}
+
+#[cfg(feature = "ftdi")]
+#[maybe_async::maybe_async(?Send)]
+impl Transport for UsbBulkTransport {
+    async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        for chunk in data.chunks(16_384) {
+            let buf = nusb::transfer::Buffer::from(chunk.to_vec());
+            let comp = self.ep_out.transfer_blocking(buf, Duration::from_secs(5));
+            comp.status
+                .map_err(|e| anyhow!("USB Bulk OUT failed: {e}"))?;
+            if comp.actual_len != chunk.len() {
+                bail!(
+                    "Short USB Bulk OUT transfer: wrote {} of {} bytes",
+                    comp.actual_len,
+                    chunk.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        if !self.pending.is_empty() {
+            let n = buffer.len().min(self.pending.len());
+            for slot in &mut buffer[..n] {
+                *slot = self.pending.pop_front().unwrap();
+            }
+            return Ok(n);
+        }
+
+        // Round request up to 512-byte HS max packet size (required by Linux usbfs)
+        let req_len = buffer.len().max(512).div_ceil(512) * 512;
+        let buf = nusb::transfer::Buffer::new(req_len);
+        let comp = self.ep_in.transfer_blocking(buf, Duration::from_secs(5));
+        comp.status
+            .map_err(|e| anyhow!("USB Bulk IN failed: {e}"))?;
+        let got = &comp.buffer[..comp.actual_len];
+        let copy = got.len().min(buffer.len());
+        buffer[..copy].copy_from_slice(&got[..copy]);
+        if got.len() > copy {
+            self.pending.extend(&got[copy..]);
+        }
+        Ok(copy)
     }
 
     async fn disconnect(&mut self) -> Result<()> {

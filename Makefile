@@ -51,7 +51,7 @@ OSS_PNR_FLAGS =
 # generated PLL wrapper can be elaborated without the proprietary simulator.
 GOWIN_CELLS = $(shell yosys-config --datdir)/gowin/cells_xtra_gw5a.v
 
-.PHONY: all build build-oss lint lint-yosys lint-verilator test test-gate prog prog-oss flash clean tool webui webui-serve ftdi-setup help
+.PHONY: all build build-oss build-20k lint lint-yosys lint-verilator test test-20k test-gate prog prog-oss prog-20k flash flash-20k clean tool webui webui-serve ftdi-setup help
 
 all: build
 
@@ -169,6 +169,75 @@ prog-oss: $(OSS_BITSTREAM)
 # Program to flash (persistent)
 flash: $(BITSTREAM)
 	openFPGALoader -b tangprimer25k -f $<
+
+# ---------------------------------------------------------------------------
+# Tang Primer 20K (GW2A-LV18PG256C8/I7, DDR3-800 + USB 2.0 HS ULPI)
+# Pure open-source flow via Siloom + Apicula (gowin_pack).
+# ---------------------------------------------------------------------------
+SILOOM         ?= siloom
+APICULA_DIR    ?=
+GW2A_DB        ?= $(if $(APICULA_DIR),$(APICULA_DIR)/apycula/GW2A-18C.msgpack.xz,)
+GW2A_PART      ?= GW2A-LV18PG256C8/I7
+BUILD_20K_DIR  ?= impl/20k
+PNR_20K_JSON   := $(BUILD_20K_DIR)/norbert20k_pnr.json
+BITSTREAM_20K  := $(BUILD_20K_DIR)/norbert20k.fs
+BUSDEV_20K     ?=
+
+VERILOG_20K_FILES := \
+	src/top_20k.v \
+	src/pll_ddr3.v \
+	src/ddr3_controller.v \
+	src/ddr3_norbert_bridge.v \
+	src/ulpi_usb2_bulk.v \
+	src/async_fifo.v \
+	src/uart.v \
+	src/fifo.v \
+	src/util.v \
+	src/logger.v \
+	src/chip_profile_store.v \
+	src/spi_prefetch.v \
+	src/spi_trx.v \
+	src/spi_program.v \
+	src/sdram_client_mux.v \
+	src/host_protocol.v \
+	src/glue.v
+
+build-20k: $(BITSTREAM_20K)
+
+$(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangprimer20k.sdc
+	mkdir -p $(BUILD_20K_DIR)
+	$(SILOOM) gowin \
+		$(if $(GW2A_DB),--db $(GW2A_DB)) \
+		--part $(GW2A_PART) \
+		$(addprefix --sv ,$(VERILOG_20K_FILES)) \
+		--top top \
+		--cst tangprimer20k.cst \
+		--sdc tangprimer20k.sdc \
+		--opt \
+		--report-timing 5 \
+		--pnr-json $(PNR_20K_JSON)
+
+$(BITSTREAM_20K): $(PNR_20K_JSON)
+	$(if $(APICULA_DIR),PYTHONPATH=$(APICULA_DIR)) gowin_pack \
+		-d GW2A-18C \
+		--sspi_as_gpio \
+		-o $(BITSTREAM_20K) \
+		$(PNR_20K_JSON)
+
+prog-20k: $(BITSTREAM_20K)
+	openFPGALoader -b tangprimer20k $(if $(BUSDEV_20K),--busdev-num $(BUSDEV_20K)) $<
+
+flash-20k: $(BITSTREAM_20K)
+	openFPGALoader -b tangprimer20k $(if $(BUSDEV_20K),--busdev-num $(BUSDEV_20K)) -f $<
+
+test-20k:
+	@set -eu; build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
+	iverilog -g2012 -I src -o "$$build/ddr3_bridge_tb" \
+		src/ddr3_norbert_bridge.v tests/ddr3_bridge_tb.sv; \
+	vvp "$$build/ddr3_bridge_tb"; \
+	iverilog -g2012 -I src -o "$$build/ulpi_usb2_tb" \
+		src/ulpi_usb2_bulk.v src/async_fifo.v tests/ulpi_usb2_tb.sv; \
+	vvp "$$build/ulpi_usb2_tb"
 
 clean:
 	rm -rf impl

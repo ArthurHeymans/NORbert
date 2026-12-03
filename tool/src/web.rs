@@ -1,6 +1,6 @@
 use crate::device::{
-    ConnectionKind, FT2232H_PID, FTDI_VID, FlashDevice, Transport, UART_BAUD_RATE,
-    validate_sdram_range,
+    ConnectionKind, FT2232H_PID, FTDI_VID, FlashDevice, NORBERT20K_EP_IN, NORBERT20K_EP_OUT,
+    NORBERT20K_PID, NORBERT20K_VID, Transport, UART_BAUD_RATE, validate_sdram_range,
 };
 use crate::protocol::{
     CMD_VERSION, PARSER_IDLE_RESET_MS, PrefetchFaults, is_supported_protocol_version,
@@ -376,34 +376,72 @@ impl Transport for WebSerialTransport {
     }
 }
 
+enum WebUsbBackend {
+    Ftdi(Box<FtdiDevice>),
+    Bulk {
+        _interface: nusb::Interface,
+        ep_out: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::Out>,
+        ep_in: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::In>,
+        pending: VecDeque<u8>,
+    },
+}
+
 struct WebUsbTransport {
-    device: Option<Box<FtdiDevice>>,
+    backend: Option<WebUsbBackend>,
 }
 
 impl WebUsbTransport {
     async fn request() -> Result<Self> {
         let window = web_sys::window().ok_or_else(|| anyhow!("window is unavailable"))?;
-        let filter = UsbDeviceFilter::new();
-        filter.set_vendor_id(FTDI_VID);
-        filter.set_product_id(FT2232H_PID);
-        let options = UsbDeviceRequestOptions::new(&[filter]);
+        let ftdi_filter = UsbDeviceFilter::new();
+        ftdi_filter.set_vendor_id(FTDI_VID);
+        ftdi_filter.set_product_id(FT2232H_PID);
+        let bulk_filter = UsbDeviceFilter::new();
+        bulk_filter.set_vendor_id(NORBERT20K_VID);
+        bulk_filter.set_product_id(NORBERT20K_PID);
+        let options = UsbDeviceRequestOptions::new(&[ftdi_filter, bulk_filter]);
         let selected = JsFuture::from(window.navigator().usb().request_device(&options))
             .await
             .map_err(|error| anyhow!("WebUSB request failed: {}", js_value_text(&error)))?;
         let usb_device: UsbDevice = selected
             .dyn_into()
             .map_err(|_| anyhow!("browser returned an invalid USB device"))?;
+        let is_norbert20k =
+            usb_device.vendor_id() == NORBERT20K_VID && usb_device.product_id() == NORBERT20K_PID;
         let nusb_device = nusb::Device::from_js(usb_device)
             .await
             .map_err(|error| anyhow!("opening WebUSB device failed: {error}"))?;
+
+        if is_norbert20k {
+            let interface = nusb_device
+                .claim_interface(0)
+                .await
+                .map_err(|error| anyhow!("claiming WebUSB interface 0 failed: {error}"))?;
+            let ep_out = interface
+                .endpoint::<nusb::transfer::Bulk, nusb::transfer::Out>(NORBERT20K_EP_OUT)
+                .map_err(|error| anyhow!("opening Bulk OUT EP 0x01 failed: {error}"))?;
+            let ep_in = interface
+                .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(NORBERT20K_EP_IN)
+                .map_err(|error| anyhow!("opening Bulk IN EP 0x81 failed: {error}"))?;
+            TimeoutFuture::new(PARSER_IDLE_RESET_MS).await;
+            return Ok(Self {
+                backend: Some(WebUsbBackend::Bulk {
+                    _interface: interface,
+                    ep_out,
+                    ep_in,
+                    pending: VecDeque::new(),
+                }),
+            });
+        }
+
         let device = FtdiDevice::open_wasm(nusb_device, Interface::A)
             .await
             .map_err(|error| anyhow!("opening FT2232H channel A failed: {error}"))?;
 
         let mut transport = Self {
-            device: Some(Box::new(device)),
+            backend: Some(WebUsbBackend::Ftdi(Box::new(device))),
         };
-        let setup = transport.initialize().await;
+        let setup = transport.initialize_ftdi().await;
         match setup {
             Ok(()) => Ok(transport),
             Err(error) => {
@@ -413,14 +451,16 @@ impl WebUsbTransport {
         }
     }
 
-    fn device_mut(&mut self) -> Result<&mut FtdiDevice> {
-        self.device
-            .as_deref_mut()
+    fn backend_mut(&mut self) -> Result<&mut WebUsbBackend> {
+        self.backend
+            .as_mut()
             .ok_or_else(|| anyhow!("WebUSB connection is closed"))
     }
 
-    async fn initialize(&mut self) -> Result<()> {
-        let device = self.device_mut()?;
+    async fn initialize_ftdi(&mut self) -> Result<()> {
+        let WebUsbBackend::Ftdi(device) = self.backend_mut()? else {
+            return Ok(());
+        };
         timeout(device.usb_reset(), IO_TIMEOUT_MS, "FT2232H reset")
             .await?
             .map_err(|error| anyhow!(error))?;
@@ -447,10 +487,15 @@ impl WebUsbTransport {
     }
 
     async fn shutdown(&mut self) -> Result<()> {
-        let Some(mut device) = self.device.take() else {
+        let Some(backend) = self.backend.take() else {
             return Ok(());
         };
-        timeout(device.shutdown(), IO_TIMEOUT_MS, "closing WebUSB device").await
+        match backend {
+            WebUsbBackend::Ftdi(mut device) => {
+                timeout(device.shutdown(), IO_TIMEOUT_MS, "closing WebUSB device").await
+            }
+            WebUsbBackend::Bulk { .. } => Ok(()),
+        }
     }
 
     async fn fail<T>(&mut self, primary: anyhow::Error) -> Result<T> {
@@ -462,25 +507,88 @@ impl WebUsbTransport {
 #[maybe_async::maybe_async(?Send)]
 impl Transport for WebUsbTransport {
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
-        let result = {
-            let device = self.device_mut()?;
-            timeout(device.write_all(data), IO_TIMEOUT_MS, "WebUSB write").await
+        let result: Result<Result<(), anyhow::Error>> = match self.backend_mut()? {
+            WebUsbBackend::Ftdi(device) => {
+                match timeout(device.write_all(data), IO_TIMEOUT_MS, "WebUSB write").await {
+                    Ok(Ok(())) => Ok(Ok(())),
+                    Ok(Err(error)) => Ok(Err(anyhow!("WebUSB write failed: {error}"))),
+                    Err(error) => Err(error),
+                }
+            }
+            WebUsbBackend::Bulk { ep_out, .. } => {
+                let mut err_out = None;
+                for chunk in data.chunks(16_384) {
+                    ep_out.submit(nusb::transfer::Buffer::from(chunk.to_vec()));
+                    match timeout(ep_out.next_complete(), IO_TIMEOUT_MS, "WebUSB bulk OUT").await {
+                        Ok(comp) => {
+                            if let Err(e) = comp.status {
+                                err_out = Some(Ok(Err(anyhow!("WebUSB bulk OUT failed: {e}"))));
+                                break;
+                            }
+                            if comp.actual_len != chunk.len() {
+                                err_out = Some(Ok(Err(anyhow!(
+                                    "Short WebUSB bulk OUT: {} of {} bytes",
+                                    comp.actual_len,
+                                    chunk.len()
+                                ))));
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            err_out = Some(Err(error));
+                            break;
+                        }
+                    }
+                }
+                err_out.unwrap_or(Ok(Ok(())))
+            }
         };
         match result {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => self.fail(anyhow!("WebUSB write failed: {error}")).await,
+            Ok(Err(error)) => self.fail(error).await,
             Err(error) => self.fail(error).await,
         }
     }
 
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        let result = {
-            let device = self.device_mut()?;
-            timeout(device.read_data(buffer), IO_TIMEOUT_MS, "WebUSB read").await
+        let result: Result<Result<usize, anyhow::Error>> = match self.backend_mut()? {
+            WebUsbBackend::Ftdi(device) => {
+                match timeout(device.read_data(buffer), IO_TIMEOUT_MS, "WebUSB read").await {
+                    Ok(Ok(count)) => Ok(Ok(count)),
+                    Ok(Err(error)) => Ok(Err(anyhow!("WebUSB read failed: {error}"))),
+                    Err(error) => Err(error),
+                }
+            }
+            WebUsbBackend::Bulk { ep_in, pending, .. } => {
+                if !pending.is_empty() {
+                    let n = buffer.len().min(pending.len());
+                    for slot in &mut buffer[..n] {
+                        *slot = pending.pop_front().unwrap();
+                    }
+                    return Ok(n);
+                }
+                let req_len = buffer.len().max(512).div_ceil(512) * 512;
+                ep_in.submit(nusb::transfer::Buffer::new(req_len));
+                match timeout(ep_in.next_complete(), IO_TIMEOUT_MS, "WebUSB bulk IN").await {
+                    Ok(comp) => match comp.status {
+                        Ok(()) => {
+                            let got = &comp.buffer[..comp.actual_len];
+                            let copy = got.len().min(buffer.len());
+                            buffer[..copy].copy_from_slice(&got[..copy]);
+                            if got.len() > copy {
+                                pending.extend(&got[copy..]);
+                            }
+                            Ok(Ok(copy))
+                        }
+                        Err(e) => Ok(Err(anyhow!("WebUSB bulk IN failed: {e}"))),
+                    },
+                    Err(error) => Err(error),
+                }
+            }
         };
         match result {
             Ok(Ok(count)) => Ok(count),
-            Ok(Err(error)) => self.fail(anyhow!("WebUSB read failed: {error}")).await,
+            Ok(Err(error)) => self.fail(error).await,
             Err(error) => self.fail(error).await,
         }
     }
@@ -490,7 +598,7 @@ impl Transport for WebUsbTransport {
     }
 
     fn is_connected(&self) -> bool {
-        self.device.is_some()
+        self.backend.is_some()
     }
 }
 
