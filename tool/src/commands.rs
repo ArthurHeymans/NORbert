@@ -81,6 +81,14 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn open_device(cli: &Cli) -> Result<FlashDevice> {
+    if cli.usb {
+        #[cfg(feature = "ftdi")]
+        {
+            return FlashDevice::open_usb_bulk(cli.ft_serial.as_deref());
+        }
+        #[cfg(not(feature = "ftdi"))]
+        bail!("--usb requires the 'ftdi' feature (build with --features ftdi)");
+    }
     if cli.ft245 {
         #[cfg(feature = "ftdi")]
         {
@@ -176,7 +184,13 @@ fn cmd_load(cli: &Cli, file: &PathBuf, address: u32, verify: bool) -> Result<()>
         bail!("File is empty");
     }
 
-    let transport_name = if cli.ft245 { "FT245" } else { "UART" };
+    let transport_name = if cli.usb {
+        "USB 2.0 HS"
+    } else if cli.ft245 {
+        "FT245"
+    } else {
+        "UART"
+    };
     println!(
         "Loading {} ({} bytes) to 0x{:08x} via {}",
         file.display(),

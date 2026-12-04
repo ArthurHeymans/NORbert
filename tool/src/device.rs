@@ -8,6 +8,14 @@ use zerocopy::IntoBytes;
 pub(crate) const FTDI_VID: u16 = 0x0403;
 #[cfg(any(feature = "ftdi", feature = "wasm"))]
 pub(crate) const FT2232H_PID: u16 = 0x6010;
+#[cfg(any(feature = "ftdi", feature = "wasm"))]
+pub(crate) const NORBERT20K_VID: u16 = 0x1209;
+#[cfg(any(feature = "ftdi", feature = "wasm"))]
+pub(crate) const NORBERT20K_PID: u16 = 0x5346;
+#[cfg(any(feature = "ftdi", feature = "wasm"))]
+pub(crate) const NORBERT20K_EP_OUT: u8 = 0x01;
+#[cfg(any(feature = "ftdi", feature = "wasm"))]
+pub(crate) const NORBERT20K_EP_IN: u8 = 0x81;
 pub(crate) const UART_BAUD_RATE: u32 = 2_000_000;
 
 // 64 KiB transfers are unreliable in the FPGA glue/SDRAM path. Keep FT245

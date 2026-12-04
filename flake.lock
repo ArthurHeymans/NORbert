@@ -3,11 +3,11 @@
     "apicula-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1790762665,
-        "narHash": "sha256-SscUqwYVB6+ynIyjnQvnSHPBzochary1hg9iGhr7OMw=",
+        "lastModified": 1796368702,
+        "narHash": "sha256-wRZlrg568dzL8u/SpaV5XqQ9M4MGSl7J9w0AW/dTN3s=",
         "owner": "ArthurHeymans",
         "repo": "apicula",
-        "rev": "57af7edfd4a80455fb272f68c1ce93ba6b35fe3d",
+        "rev": "9cf31d178049c857a9a52e0d7db1f7343fdaf7e8",
         "type": "github"
       },
       "original": {
@@ -117,6 +117,7 @@
         "nextpnr-src": "nextpnr-src",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay",
+        "siloom-src": "siloom-src",
         "yosys-src": "yosys-src"
       }
     },
@@ -137,6 +138,22 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "siloom-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796325632,
+        "narHash": "sha256-VbzV3E03MkRmu0cvc2maE1qYZZPw3OEonXxrf5l9eLI=",
+        "owner": "ArthurHeymans",
+        "repo": "siloom",
+        "rev": "fdeb91988589a478e9ab13f5cb52de945e6a72b0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ArthurHeymans",
+        "repo": "siloom",
         "type": "github"
       }
     },

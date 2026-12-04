@@ -7,17 +7,21 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "spi-flash-tool")]
-#[command(about = "Tool for the Tang Primer 25K SPI Flash Emulator (UART + FT245)", long_about = None)]
+#[command(about = "Tool for the NORbert SPI Flash Emulator (UART + FT245 + USB 2.0 HS Bulk)", long_about = None)]
 pub(crate) struct Cli {
-    /// Serial port device (ignored when --ft245 is used)
+    /// Serial port device (ignored when --ft245 or --usb is used)
     #[arg(short, long, default_value = "/dev/ttyUSB0")]
     pub(crate) port: String,
 
-    /// Use FT2232H FT245 async FIFO instead of UART
+    /// Use FT2232H FT245 async FIFO instead of UART (Tang Primer 25K)
     #[arg(long)]
     pub(crate) ft245: bool,
 
-    /// FT2232H serial number (for --ft245, when multiple devices are connected)
+    /// Use native USB 2.0 HS Vendor Bulk transport (Tang Primer 20K, 1209:5346)
+    #[arg(long)]
+    pub(crate) usb: bool,
+
+    /// USB / FT2232H serial number (for --ft245 or --usb, when multiple devices are connected)
     #[arg(long)]
     pub(crate) ft_serial: Option<String>,
 

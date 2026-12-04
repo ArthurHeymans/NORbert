@@ -24,6 +24,10 @@
       url = "github:ArthurHeymans/apicula/norbert-experimental";
       flake = false;
     };
+    siloom-src = {
+      url = "github:ArthurHeymans/siloom";
+      flake = false;
+    };
   };
 
   outputs =
@@ -36,6 +40,7 @@
       yosys-src,
       nextpnr-src,
       apicula-src,
+      siloom-src,
     }:
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (
       system:
@@ -54,6 +59,23 @@
             "clippy"
           ];
           targets = [ "wasm32-unknown-unknown" ];
+        };
+
+        rustPlatform = pkgs.makeRustPlatform {
+          cargo = rustToolchain;
+          rustc = rustToolchain;
+        };
+
+        siloom = rustPlatform.buildRustPackage {
+          pname = "siloom";
+          version = "0.1.0";
+          src = siloom-src;
+          cargoLock.lockFile = "${siloom-src}/Cargo.lock";
+          cargoBuildFlags = [
+            "-p"
+            "siloom-cli"
+          ];
+          doCheck = false;
         };
 
         experimentalApicula = pkgs.python3Packages.apycula.overrideAttrs (_: {
@@ -202,6 +224,8 @@
           experimentalYosys
           experimentalNextpnr
           experimentalApicula
+          siloom
+          iverilog
           openfpgaloader
           verilator
           gtkwave
@@ -219,6 +243,7 @@
           yosys = experimentalYosys;
           nextpnr = experimentalNextpnr;
           apicula = experimentalApicula;
+          inherit siloom;
         };
 
         checks.oss-toolchain =
