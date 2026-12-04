@@ -176,7 +176,7 @@ flash: $(BITSTREAM)
 # ---------------------------------------------------------------------------
 SILOOM         ?= siloom
 APICULA_DIR    ?=
-GW2A_DB        ?= $(if $(APICULA_DIR),$(APICULA_DIR)/apycula/GW2A-18C.msgpack.xz,)
+GW2A_DB        ?= $(if $(APICULA_DIR),$(APICULA_DIR)/apycula/GW2A-18C.msgpack.xz,$(shell python3 -c "import apycula, pathlib; print(pathlib.Path(apycula.__file__).parent / 'GW2A-18C.msgpack.xz')"))
 GW2A_PART      ?= GW2A-LV18PG256C8/I7
 BUILD_20K_DIR  ?= impl/20k
 PNR_20K_JSON   := $(BUILD_20K_DIR)/norbert20k_pnr.json

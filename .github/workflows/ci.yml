@@ -79,3 +79,9 @@ jobs:
 
       - name: Open-source place, route and pack
         run: nix develop .#oss --command make build-oss
+
+      - name: Simulate Tang Primer 20K DDR3 bridge and ULPI USB 2.0
+        run: nix develop .#oss --command make test-20k
+
+      - name: Open-source Tang Primer 20K place, route and pack (Siloom)
+        run: nix develop .#oss --command make build-20k
