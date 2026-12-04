@@ -81,9 +81,71 @@ module ddr3_controller #(
     localparam SERDES = 16;
     localparam USEC   = 100;
 
-    // DLL lock & reset
+    // DLL lock & reset: synchronize/debounce DLL.LOCK into pclk, then release
+    // IOLOGIC/DQS async RESET while HCLK (fclk) is stopped via DHCEN (UG289
+    // sequence) so every OSER8, OSER8_MEM, IDES8_MEM, and DQS across the chip
+    // starts on the exact same first fclk edge with zero reset-skew sensitivity.
     wire dlllock;
-    wire rst_lock_n = resetn & dlllock;
+    reg  [1:0] dlllock_sync = 2'b00;
+    reg  [3:0] dlllock_cnt  = 4'd0;
+    reg        rst_lock_n   = 1'b0;
+    reg  [3:0] hclk_cnt     = 4'd0;
+    reg        serdes_rst   = 1'b1;
+    reg        hclk_en_p    = 1'b0;
+    always @(posedge pclk) begin
+        if (!resetn) begin
+            dlllock_sync <= 2'b00;
+            dlllock_cnt  <= 4'd0;
+            rst_lock_n   <= 1'b0;
+            hclk_cnt     <= 4'd0;
+            serdes_rst   <= 1'b1;
+            hclk_en_p    <= 1'b0;
+        end else begin
+            dlllock_sync <= {dlllock_sync[0], dlllock};
+            if (!dlllock_sync[1]) begin
+                dlllock_cnt <= 4'd0;
+                rst_lock_n  <= 1'b0;
+                hclk_cnt    <= 4'd0;
+                serdes_rst  <= 1'b1;
+                hclk_en_p   <= 1'b0;
+            end else if (&dlllock_cnt) begin
+                rst_lock_n <= 1'b1;
+                if (hclk_cnt != 4'd15)
+                    hclk_cnt <= hclk_cnt + 4'd1;
+                // 0..3 : fclk ON,  serdes_rst=1 (latch RESET into FCLK flops)
+                // 4..7 : fclk OFF, serdes_rst=1 (stop HCLK cleanly)
+                // 8..11: fclk OFF, serdes_rst=0 (release RESET with 40ns margin)
+                // 12.. : fclk ON,  serdes_rst=0 (all IOLOGIC/DQS start together)
+                serdes_rst <= (hclk_cnt < 4'd8);
+                hclk_en_p  <= (hclk_cnt < 4'd4) || (hclk_cnt >= 4'd12);
+            end else begin
+                dlllock_cnt <= dlllock_cnt + 4'd1;
+            end
+        end
+    end
+
+    reg hclk_en = 1'b0;
+    always @(negedge pclk) begin
+        hclk_en <= hclk_en_p;
+    end
+
+    wire fclk_top;
+    wire fclk_left;
+`ifdef SIM
+    assign fclk_top  = fclk;
+    assign fclk_left = fclk;
+`else
+    DHCEN u_dhcen_top (
+        .CLKIN(fclk),
+        .CE(hclk_en),
+        .CLKOUT(fclk_top)
+    );
+    DHCEN u_dhcen_left (
+        .CLKIN(fclk),
+        .CE(hclk_en),
+        .CLKOUT(fclk_left)
+    );
+`endif
     reg  resetn_delay = 1'b0;
     assign DDR3_nRESET = rst_lock_n & resetn_delay;
     assign DDR3_ODT    = 1'b1;
@@ -960,10 +1022,10 @@ module ddr3_controller #(
                 .DQS_MODE("X4"),
                 .HWL("false")
             ) u_dqs (
-                .FCLK(fclk),
+                .FCLK(fclk_top),
                 .PCLK(pclk),
                 .DQSIN(DDR3_DQS[i0]),
-                .RESET(~rst_lock_n),
+                .RESET(serdes_rst),
                 .HOLD(dqs_hold),
                 .RLOADN(1'b0),
                 .WLOADN(1'b0),
@@ -993,15 +1055,15 @@ module ddr3_controller #(
                 .TX1(i1 < 8 ? dq_oen0[1] : dq_oen1[1]),
                 .TX2(i1 < 8 ? dq_oen0[2] : dq_oen1[2]),
                 .TX3(i1 < 8 ? dq_oen0[3] : dq_oen1[3]),
-                .FCLK(fclk), .PCLK(pclk), .TCLK(clk_dqsw270[i1/8]),
-                .RESET(~rst_lock_n),
+                .FCLK(fclk_top), .PCLK(pclk), .TCLK(clk_dqsw270[i1/8]),
+                .RESET(serdes_rst),
                 .Q0(dq_buf[i1]), .Q1(dq_buf_oen[i1])
             );
             assign DDR3_DQ[i1] = dq_buf_oen[i1] ? 1'bz : dq_buf[i1];
 
             IDES8_MEM iser_dq (
-                .D(DDR3_DQ[i1]), .ICLK(clk_dqsr[i1/8]), .FCLK(fclk), .PCLK(pclk),
-                .CALIB(1'b0), .RESET(~rst_lock_n),
+                .D(DDR3_DQ[i1]), .ICLK(clk_dqsr[i1/8]), .FCLK(fclk_top), .PCLK(pclk),
+                .CALIB(1'b0), .RESET(serdes_rst),
                 .Q0(dq_in[0][i1]), .Q1(dq_in[1][i1]), .Q2(dq_in[2][i1]), .Q3(dq_in[3][i1]),
                 .Q4(dq_in[4][i1]), .Q5(dq_in[5][i1]), .Q6(dq_in[6][i1]), .Q7(dq_in[7][i1]),
                 .WADDR(dqs_waddr[i1/8]), .RADDR(dqs_raddr[i1/8])
@@ -1025,7 +1087,7 @@ module ddr3_controller #(
                 .TX1(i2 == 0 ? dqs_oen0[1] : dqs_oen1[1]),
                 .TX2(i2 == 0 ? dqs_oen0[2] : dqs_oen1[2]),
                 .TX3(i2 == 0 ? dqs_oen0[3] : dqs_oen1[3]),
-                .FCLK(fclk), .PCLK(pclk), .TCLK(clk_dqsw[i2]), .RESET(~rst_lock_n),
+                .FCLK(fclk_top), .PCLK(pclk), .TCLK(clk_dqsw[i2]), .RESET(serdes_rst),
                 .Q0(dqs_buf[i2]), .Q1(dqs_buf_oen[i2])
             );
             assign DDR3_DQS[i2] = dqs_buf_oen[i2] ? 1'bz : dqs_buf[i2];
@@ -1039,7 +1101,7 @@ module ddr3_controller #(
                 .D5(i2 == 0 ? dm_out0[5] : dm_out1[5]),
                 .D6(i2 == 0 ? dm_out0[6] : dm_out1[6]),
                 .D7(i2 == 0 ? dm_out0[7] : dm_out1[7]),
-                .FCLK(fclk), .PCLK(pclk), .TCLK(clk_dqsw270[i2]), .RESET(~rst_lock_n),
+                .FCLK(fclk_top), .PCLK(pclk), .TCLK(clk_dqsw270[i2]), .RESET(serdes_rst),
                 .Q0(DDR3_DM[i2])
             );
         end
@@ -1048,17 +1110,17 @@ module ddr3_controller #(
     OSER8 oser_nras (
         .D0(nRAS[0]), .D1(nRAS[0]), .D2(nRAS[1]), .D3(nRAS[1]),
         .D4(nRAS[2]), .D5(nRAS[2]), .D6(nRAS[3]), .D7(nRAS[3]),
-        .FCLK(fclk), .PCLK(pclk), .RESET(~rst_lock_n), .Q0(DDR3_nRAS)
+        .FCLK(fclk_top), .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_nRAS)
     );
     OSER8 oser_ncas (
         .D0(nCAS[0]), .D1(nCAS[0]), .D2(nCAS[1]), .D3(nCAS[1]),
         .D4(nCAS[2]), .D5(nCAS[2]), .D6(nCAS[3]), .D7(nCAS[3]),
-        .FCLK(fclk), .PCLK(pclk), .RESET(~rst_lock_n), .Q0(DDR3_nCAS)
+        .FCLK(fclk_top), .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_nCAS)
     );
     OSER8 oser_nwe (
         .D0(nWE[0]), .D1(nWE[0]), .D2(nWE[1]), .D3(nWE[1]),
         .D4(nWE[2]), .D5(nWE[2]), .D6(nWE[3]), .D7(nWE[3]),
-        .FCLK(fclk), .PCLK(pclk), .RESET(~rst_lock_n), .Q0(DDR3_nWE)
+        .FCLK(fclk_top), .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_nWE)
     );
 
     generate
@@ -1066,7 +1128,8 @@ module ddr3_controller #(
             OSER8 oser_a (
                 .D0(A[0][i3]), .D1(A[0][i3]), .D2(A[1][i3]), .D3(A[1][i3]),
                 .D4(A[2][i3]), .D5(A[2][i3]), .D6(A[3][i3]), .D7(A[3][i3]),
-                .FCLK(fclk), .PCLK(pclk), .RESET(~rst_lock_n), .Q0(DDR3_A[i3])
+                .FCLK((i3 == 0 || i3 == 3 || i3 == 4 || i3 == 5 || i3 == 7 || i3 == 9 || i3 == 11) ? fclk_left : fclk_top),
+                .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_A[i3])
             );
         end
     endgenerate
@@ -1076,7 +1139,7 @@ module ddr3_controller #(
             OSER8 oser_ba (
                 .D0(BA[0][i4]), .D1(BA[0][i4]), .D2(BA[1][i4]), .D3(BA[1][i4]),
                 .D4(BA[2][i4]), .D5(BA[2][i4]), .D6(BA[3][i4]), .D7(BA[3][i4]),
-                .FCLK(fclk), .PCLK(pclk), .RESET(~rst_lock_n), .Q0(DDR3_BA[i4])
+                .FCLK(fclk_top), .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_BA[i4])
             );
         end
     endgenerate
