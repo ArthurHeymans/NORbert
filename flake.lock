@@ -3,11 +3,11 @@
     "apicula-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796324203,
-        "narHash": "sha256-9lDKBCWo/LQZMN+LlSF8vV02N5Q0FnPK4VHVMoABoSQ=",
+        "lastModified": 1796368702,
+        "narHash": "sha256-wRZlrg568dzL8u/SpaV5XqQ9M4MGSl7J9w0AW/dTN3s=",
         "owner": "ArthurHeymans",
         "repo": "apicula",
-        "rev": "1a84787d09627c94ad2b2a6dbadf21218ae4be74",
+        "rev": "9cf31d178049c857a9a52e0d7db1f7343fdaf7e8",
         "type": "github"
       },
       "original": {
