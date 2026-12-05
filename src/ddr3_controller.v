@@ -1053,6 +1053,31 @@ module ddr3_controller #(
     wire       clk_dqsw    [0:1];
     wire       clk_dqsw270 [0:1];
 
+    // Shift Lane 1 DQSR90 read strobe into the center of the DQ[15] eye (10 distinct
+    // RMOVE pulses, RDIR=1) after READ_CALIB to compensate Tang Primer 20K Lane 1 skew/SSO;
+    // Lane 0 stays at nominal DLLSTEP (RLOADN=0).
+    reg        dqs1_rloadn   = 1'b0;
+    reg        dqs1_rmove    = 1'b0;
+    reg  [4:0] dqs1_rcal_cnt = 5'd0;
+    always @(posedge pclk) begin
+        if (serdes_rst || !rcalib_done) begin
+            dqs1_rloadn   <= 1'b0;
+            dqs1_rmove    <= 1'b0;
+            dqs1_rcal_cnt <= 5'd0;
+        end else if (dqs1_rcal_cnt == 5'd0) begin
+            dqs1_rloadn   <= 1'b1; // Release load 1 cycle before stepping
+            dqs1_rmove    <= 1'b0;
+            dqs1_rcal_cnt <= 5'd1;
+        end else if (dqs1_rcal_cnt <= 5'd20) begin
+            dqs1_rloadn   <= 1'b1;
+            dqs1_rmove    <= dqs1_rcal_cnt[0]; // 10 distinct 1-cycle RMOVE pulses (RDIR=1)
+            dqs1_rcal_cnt <= dqs1_rcal_cnt + 5'd1;
+        end else begin
+            dqs1_rloadn   <= 1'b1;
+            dqs1_rmove    <= 1'b0;
+        end
+    end
+
     genvar i0, i1, i2, i3, i4;
     generate
         for (i0 = 0; i0 < 2; i0 = i0 + 1) begin : gen_dqs_controller
@@ -1065,9 +1090,10 @@ module ddr3_controller #(
                 .DQSIN(DDR3_DQS[i0]),
                 .RESET(serdes_rst),
                 .HOLD(dqs_hold),
-                .RLOADN(1'b0),
+                .RLOADN(i0 == 1 ? dqs1_rloadn : 1'b0),
                 .WLOADN(1'b0),
-                .RMOVE(1'b0),
+                .RMOVE(i0 == 1 ? dqs1_rmove : 1'b0),
+                .RDIR(1'b1),
                 .WMOVE(1'b0),
                 .DLLSTEP(dllstep),
                 .WSTEP(i0 == 0 ? wstep_lane0 : wstep_lane1),
