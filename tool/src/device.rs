@@ -28,6 +28,7 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 // UART reads must complete inside the SDRAM refresh window. At 2 Mbaud a
 // 4 KiB read takes about 20 ms, leaving adequate margin.
 const UART_READ_BLOCK_SIZE: usize = 4_096;
+const ETHERNET_BLOCK_SIZE: usize = 1_440; // 180 x 8-byte DDR bursts; fits in 1500B MTU UDP datagram
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
 pub(crate) const SDRAM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -37,6 +38,8 @@ pub(crate) enum ConnectionKind {
     Ft245,
     #[cfg(any(feature = "ftdi", feature = "wasm", test))]
     UsbBulk,
+    #[cfg(feature = "cli")]
+    Ethernet,
     Uart,
 }
 
@@ -47,6 +50,8 @@ impl ConnectionKind {
             Self::Ft245 => FT245_READ_BLOCK_SIZE,
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => ETHERNET_BLOCK_SIZE,
             Self::Uart => UART_READ_BLOCK_SIZE,
         }
     }
@@ -55,6 +60,8 @@ impl ConnectionKind {
         match self {
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => ETHERNET_BLOCK_SIZE,
             _ => MAX_WRITE_BLOCK_SIZE,
         }
     }

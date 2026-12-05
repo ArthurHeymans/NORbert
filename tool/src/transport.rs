@@ -3,12 +3,16 @@ use crate::device::{ConnectionKind, FlashDevice, Transport, UART_BAUD_RATE};
 use crate::device::{
     FT2232H_PID, FTDI_VID, NORBERT20K_EP_IN, NORBERT20K_EP_OUT, NORBERT20K_PID, NORBERT20K_VID,
 };
-use crate::protocol::{CMD_VERSION, PARSER_IDLE_RESET_MS, is_supported_protocol_version};
+use crate::protocol::{
+    CMD_LOGPOLL, CMD_PREFETCH, CMD_READ, CMD_VERSION, CMD_WRITE, PARSER_IDLE_RESET_MS,
+    is_supported_protocol_version,
+};
 #[cfg(feature = "ftdi")]
 use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
 use serialport::SerialPort;
 use std::io::{Read, Write};
+use std::net::UdpSocket;
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +21,14 @@ impl FlashDevice {
         Self::new(
             SerialTransport::open(port_name)?,
             ConnectionKind::Uart,
+            None,
+        )
+    }
+
+    pub(crate) fn open_ethernet(addr: &str) -> Result<Self> {
+        Self::new(
+            UdpTransport::open(addr)?,
+            ConnectionKind::Ethernet,
             None,
         )
     }
@@ -469,6 +481,164 @@ impl Transport for UsbBulkTransport {
             self.pending.extend(&got[copy..]);
         }
         Ok(copy)
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ethernet UDP transport (Tang Primer 20K RV32IM + RMII NIC, zero-copy bridge)
+// ---------------------------------------------------------------------------
+
+const P9_UDP_DEFAULT_PORT: u16 = 5346;
+const P9_UDP_MAGIC_VER: u8 = 0x4E;
+const P9_UDP_FLAG_TERM_A0: u8 = 0x01;
+const P9_UDP_FLAG_ONCE: u8 = 0x02;
+const P9_UDP_HDR_LEN: usize = 8;
+
+pub(crate) struct UdpTransport {
+    socket: UdpSocket,
+    seq: u16,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+}
+
+impl UdpTransport {
+    pub(crate) fn open(target: &str) -> Result<Self> {
+        let addr = if target.contains(':') {
+            target.to_string()
+        } else {
+            format!("{target}:{P9_UDP_DEFAULT_PORT}")
+        };
+        let socket = UdpSocket::bind("0.0.0.0:0").context("Failed to bind local UDP socket")?;
+        socket
+            .connect(&addr)
+            .with_context(|| format!("Failed to connect UDP socket to {addr}"))?;
+        socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let seed = (std::process::id() as u16)
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u16)
+                .unwrap_or(1));
+        Ok(Self {
+            socket,
+            seq: seed.max(1),
+            rx_buf: Vec::with_capacity(1500),
+            rx_pos: 0,
+        })
+    }
+
+    fn classify_command(data: &[u8]) -> Result<(u16, u8)> {
+        let Some(&cmd) = data.first() else {
+            bail!("empty Protocol 9 request");
+        };
+        match cmd {
+            CMD_READ => {
+                if data.len() < 6 {
+                    bail!("truncated CMD_READ header ({} bytes)", data.len());
+                }
+                let bursts = u16::from_be_bytes([data[4], data[5]]);
+                let bytes = bursts
+                    .checked_mul(8)
+                    .context("CMD_READ length overflow")?;
+                Ok((bytes, 0))
+            }
+            CMD_WRITE => Ok((1, 0)),
+            CMD_LOGPOLL => Ok((0, P9_UDP_FLAG_TERM_A0 | P9_UDP_FLAG_ONCE)),
+            CMD_PREFETCH => Ok((1, P9_UDP_FLAG_ONCE)),
+            _ => Ok((1, 0)),
+        }
+    }
+}
+
+#[maybe_async::maybe_async(?Send)]
+impl Transport for UdpTransport {
+    async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        let (resp_len, flags) = Self::classify_command(data)?;
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1).max(1);
+
+        let mut pkt = Vec::with_capacity(P9_UDP_HDR_LEN + data.len());
+        pkt.push(P9_UDP_MAGIC_VER);
+        pkt.push(flags);
+        pkt.extend_from_slice(&seq.to_le_bytes());
+        pkt.extend_from_slice(&resp_len.to_le_bytes());
+        pkt.extend_from_slice(&0u16.to_le_bytes());
+        pkt.extend_from_slice(data);
+
+        let mut reply = [0u8; 1500];
+        const MAX_ATTEMPTS: u32 = 8;
+        for attempt in 0..MAX_ATTEMPTS {
+            self.socket.send(&pkt).context("UDP send failed")?;
+
+            loop {
+                match self.socket.recv(&mut reply) {
+                    Ok(n) if n >= P9_UDP_HDR_LEN => {
+                        if reply[0] != P9_UDP_MAGIC_VER {
+                            continue;
+                        }
+                        let r_seq = u16::from_le_bytes([reply[2], reply[3]]);
+                        if r_seq != seq {
+                            continue;
+                        }
+                        let r_len = u16::from_le_bytes([reply[4], reply[5]]) as usize;
+                        let status = u16::from_le_bytes([reply[6], reply[7]]);
+                        if status == 2 {
+                            bail!("Ethernet reply lost on non-idempotent retry (seq={seq})");
+                        }
+                        if status != 0 {
+                            bail!(
+                                "FPGA Protocol 9 bridge returned error status {status} (seq={seq})"
+                            );
+                        }
+                        if P9_UDP_HDR_LEN + r_len > n {
+                            bail!(
+                                "Truncated UDP reply: header says {r_len} bytes, got {}",
+                                n - P9_UDP_HDR_LEN
+                            );
+                        }
+                        self.rx_buf.clear();
+                        self.rx_buf
+                            .extend_from_slice(&reply[P9_UDP_HDR_LEN..P9_UDP_HDR_LEN + r_len]);
+                        self.rx_pos = 0;
+                        return Ok(());
+                    }
+                    Ok(_) => continue,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        if attempt + 1 == MAX_ATTEMPTS {
+                            bail!(
+                                "UDP request timed out after {MAX_ATTEMPTS} attempts (cmd=0x{:02x}, seq={seq})",
+                                data[0]
+                            );
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(e).context("UDP recv failed"),
+                }
+            }
+        }
+        bail!("UDP request failed")
+    }
+
+    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let avail = self.rx_buf.len().saturating_sub(self.rx_pos);
+        if avail == 0 {
+            return Ok(0);
+        }
+        let n = avail.min(buffer.len());
+        buffer[..n].copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + n]);
+        self.rx_pos += n;
+        Ok(n)
     }
 
     async fn disconnect(&mut self) -> Result<()> {

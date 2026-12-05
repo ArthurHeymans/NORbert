@@ -1,0 +1,244 @@
+/*
+ * Zero-Copy Ethernet <-> NORbert Protocol 9 Hardware Streamer
+ *
+ * Runs entirely in the system clock (clk) domain with zero extra BSRAMs:
+ *   - RX path: reads Protocol 9 request bytes directly from rmii_nic's active
+ *     RX BSRAM bank (starting at rx_offset for rx_len bytes) and pushes them
+ *     into glue's Port 0 (rxd_strobe / rxd_data / rxd_ready).
+ *   - TX path: captures glue's Port 0 reply bytes (txd_strobe / txd_data)
+ *     directly into rmii_nic's TX BSRAM (starting at tx_offset) until either
+ *     tx_expect bytes are captured or (when term_a0=1) an unescaped 0xA0
+ *     LOGPOLL terminator is seen (handling 0xA5 escape prefixes).
+ *   - Always holds p9_txd_ready=1 so Ethernet can never stall host_protocol
+ *     or interfere with concurrent USB 2.0 HS traffic.
+ *
+ * MMIO Registers (0x2000_0300 .. 0x2000_030F):
+ *   0x00 CTRL/STAT : W [0]=go, [1]=abort, [2]=term_a0
+ *                    R [0]=busy, [1]=done, [2]=timed_out, [31:16]=tx_count
+ *   0x04 RX_CFG    : R/W [10:0]=rx_offset, [26:16]=rx_len
+ *   0x08 TX_CFG    : R/W [10:0]=tx_offset, [26:16]=tx_expect
+ */
+`default_nettype none
+
+module eth_p9_bridge #(
+    parameter integer TIMEOUT_CYCLES = 2_000_000 // ~20 ms @ 100 MHz
+) (
+    input  wire        clk,
+    input  wire        reset,
+
+    // CPU MMIO register interface
+    input  wire        reg_valid,
+    input  wire [3:0]  reg_wstrb,
+    input  wire [3:0]  reg_addr,
+    input  wire [31:0] reg_wdata,
+    output reg  [31:0] reg_rdata,
+
+    // Shared NIC RX BSRAM port (CPU-side muxed)
+    output wire        rx_dma_active,
+    output wire [8:0]  rx_dma_word_addr,
+    input  wire [31:0] rx_dma_rdata,
+
+    // Shared NIC TX BSRAM write port (CPU-side muxed)
+    output reg         tx_dma_we,
+    output reg  [3:0]  tx_dma_wstrb,
+    output reg  [8:0]  tx_dma_word_addr,
+    output reg  [31:0] tx_dma_wdata,
+
+    // NORbert glue Port 0 (rxd / txd)
+    output reg         p9_rxd_strobe,
+    output reg  [7:0]  p9_rxd_data,
+    input  wire        p9_rxd_ready,
+    output wire        p9_txd_ready,
+    input  wire        p9_txd_strobe,
+    input  wire [7:0]  p9_txd_data
+);
+    // Configuration registers
+    reg [10:0] cfg_rx_offset;
+    reg [10:0] cfg_rx_len;
+    reg [10:0] cfg_tx_offset;
+    reg [10:0] cfg_tx_expect;
+
+    // Runtime state
+    reg        busy;
+    reg        done;
+    reg        timed_out;
+    reg        term_a0;
+
+    // RX streamer sub-FSM: 0=idle/done, 1=bsram_wait, 2=push
+    reg [1:0]  rx_state;
+    reg [10:0] rx_pos;
+    reg [10:0] rx_rem;
+
+    // TX capture state
+    reg        tx_done;
+    reg [10:0] tx_pos;
+    reg [10:0] tx_count;
+    reg        tx_escape;
+
+    // Progress timeout counter
+    reg [21:0] idle_cnt;
+
+    assign rx_dma_active    = busy && (rx_state != 2'd0);
+    assign rx_dma_word_addr = rx_pos[10:2];
+    assign p9_txd_ready     = 1'b1; // Never backpressure host_protocol
+
+    reg [7:0] rx_lane_byte;
+    always @* begin
+        case (rx_pos[1:0])
+            2'd0: rx_lane_byte = rx_dma_rdata[7:0];
+            2'd1: rx_lane_byte = rx_dma_rdata[15:8];
+            2'd2: rx_lane_byte = rx_dma_rdata[23:16];
+            2'd3: rx_lane_byte = rx_dma_rdata[31:24];
+        endcase
+    end
+
+    wire reg_wr = reg_valid && (reg_wstrb != 4'b0000);
+    wire go_pulse    = reg_wr && (reg_addr[3:2] == 2'd0) && reg_wdata[0];
+    wire abort_pulse = reg_wr && (reg_addr[3:2] == 2'd0) && reg_wdata[1];
+
+    always @(posedge clk) begin
+        p9_rxd_strobe <= 1'b0;
+        tx_dma_we     <= 1'b0;
+
+        if (reset) begin
+            cfg_rx_offset    <= 11'd50;
+            cfg_rx_len       <= 11'd0;
+            cfg_tx_offset    <= 11'd50;
+            cfg_tx_expect    <= 11'd0;
+            busy             <= 1'b0;
+            done             <= 1'b0;
+            timed_out        <= 1'b0;
+            term_a0          <= 1'b0;
+            rx_state         <= 2'd0;
+            rx_pos           <= 11'd0;
+            rx_rem           <= 11'd0;
+            tx_done          <= 1'b1;
+            tx_pos           <= 11'd0;
+            tx_count         <= 11'd0;
+            tx_escape        <= 1'b0;
+            idle_cnt         <= 22'd0;
+            p9_rxd_data      <= 8'd0;
+            tx_dma_wstrb     <= 4'd0;
+            tx_dma_word_addr <= 9'd0;
+            tx_dma_wdata     <= 32'd0;
+            reg_rdata        <= 32'd0;
+        end else begin
+            // Config register writes
+            if (reg_wr) begin
+                case (reg_addr[3:2])
+                    2'd1: begin
+                        cfg_rx_offset <= reg_wdata[10:0];
+                        cfg_rx_len    <= reg_wdata[26:16];
+                    end
+                    2'd2: begin
+                        cfg_tx_offset <= reg_wdata[10:0];
+                        cfg_tx_expect <= reg_wdata[26:16];
+                    end
+                    default: ;
+                endcase
+            end
+
+            // Register reads
+            case (reg_addr[3:2])
+                2'd0: reg_rdata <= {5'd0, tx_count, 13'd0, timed_out, done, busy};
+                2'd1: reg_rdata <= {5'd0, cfg_rx_len, 5'd0, cfg_rx_offset};
+                2'd2: reg_rdata <= {5'd0, cfg_tx_expect, 5'd0, cfg_tx_offset};
+                default: reg_rdata <= 32'd0;
+            endcase
+
+            if (abort_pulse) begin
+                busy      <= 1'b0;
+                done      <= 1'b1;
+                timed_out <= 1'b0;
+                rx_state  <= 2'd0;
+                rx_rem    <= 11'd0;
+                tx_done   <= 1'b1;
+            end else if (go_pulse && !busy) begin
+                busy      <= 1'b1;
+                done      <= 1'b0;
+                timed_out <= 1'b0;
+                term_a0   <= reg_wdata[2];
+                rx_pos    <= cfg_rx_offset;
+                rx_rem    <= cfg_rx_len;
+                rx_state  <= (cfg_rx_len != 11'd0) ? 2'd1 : 2'd0;
+                tx_pos    <= cfg_tx_offset;
+                tx_count  <= 11'd0;
+                tx_escape <= 1'b0;
+                tx_done   <= (!reg_wdata[2] && (cfg_tx_expect == 11'd0));
+                idle_cnt  <= 22'd0;
+            end else if (busy) begin
+                // -------------------------------------------------------------
+                // RX streamer: NIC RX BSRAM -> glue Port 0 rxd
+                // -------------------------------------------------------------
+                case (rx_state)
+                    2'd1: begin
+                        // 1-cycle wait for synchronous BSRAM read at rx_pos[10:2]
+                        rx_state <= 2'd2;
+                    end
+                    2'd2: begin
+                        if (p9_rxd_ready && !p9_rxd_strobe) begin
+                            p9_rxd_strobe <= 1'b1;
+                            p9_rxd_data   <= rx_lane_byte;
+                            if (rx_rem == 11'd1) begin
+                                rx_rem   <= 11'd0;
+                                rx_state <= 2'd0;
+                            end else begin
+                                rx_rem <= rx_rem - 11'd1;
+                                rx_pos <= rx_pos + 11'd1;
+                                // If staying in the same 32-bit word, BSRAM data is already valid!
+                                rx_state <= (rx_pos[1:0] == 2'd3) ? 2'd1 : 2'd2;
+                            end
+                        end
+                    end
+                    default: ;
+                endcase
+
+                // -------------------------------------------------------------
+                // TX capture: glue Port 0 txd -> NIC TX BSRAM
+                // -------------------------------------------------------------
+                if (p9_txd_strobe && !tx_done) begin
+                    tx_dma_we        <= 1'b1;
+                    tx_dma_word_addr <= tx_pos[10:2];
+                    tx_dma_wstrb     <= 4'b0001 << tx_pos[1:0];
+                    tx_dma_wdata     <= {4{p9_txd_data}};
+                    tx_pos           <= tx_pos + 11'd1;
+                    tx_count         <= tx_count + 11'd1;
+
+                    if (term_a0) begin
+                        if (tx_escape) begin
+                            tx_escape <= 1'b0;
+                            if (tx_count + 11'd1 >= cfg_tx_expect)
+                                tx_done <= 1'b1;
+                        end else if (p9_txd_data == 8'hA5) begin
+                            tx_escape <= 1'b1;
+                            if (tx_count + 11'd1 >= cfg_tx_expect)
+                                tx_done <= 1'b1;
+                        end else if (p9_txd_data == 8'hA0 || (tx_count + 11'd1 >= cfg_tx_expect)) begin
+                            tx_done <= 1'b1;
+                        end
+                    end else begin
+                        if (tx_count + 11'd1 >= cfg_tx_expect)
+                            tx_done <= 1'b1;
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // Completion & Timeout
+                // -------------------------------------------------------------
+                if ((rx_state == 2'd0) && tx_done) begin
+                    busy <= 1'b0;
+                    done <= 1'b1;
+                end else if (p9_txd_strobe || (rx_state == 2'd2 && p9_rxd_ready)) begin
+                    idle_cnt <= 22'd0;
+                end else if (idle_cnt >= TIMEOUT_CYCLES[21:0]) begin
+                    busy      <= 1'b0;
+                    done      <= 1'b1;
+                    timed_out <= 1'b1;
+                    rx_state  <= 2'd0;
+                end else begin
+                    idle_cnt <= idle_cnt + 22'd1;
+                end
+            end
+        end
+    end
+endmodule

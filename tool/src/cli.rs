@@ -21,6 +21,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) usb: bool,
 
+    /// Use Ethernet UDP transport (Tang Primer 20K NIC, HOST or HOST:PORT, default port 5346)
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub(crate) eth: Option<String>,
+
     /// USB / FT2232H serial number (for --ft245 or --usb, when multiple devices are connected)
     #[arg(long)]
     pub(crate) ft_serial: Option<String>,

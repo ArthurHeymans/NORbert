@@ -81,6 +81,9 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn open_device(cli: &Cli) -> Result<FlashDevice> {
+    if let Some(eth) = cli.eth.as_deref() {
+        return FlashDevice::open_ethernet(eth);
+    }
     if cli.usb {
         #[cfg(feature = "ftdi")]
         {
@@ -184,7 +187,9 @@ fn cmd_load(cli: &Cli, file: &PathBuf, address: u32, verify: bool) -> Result<()>
         bail!("File is empty");
     }
 
-    let transport_name = if cli.usb {
+    let transport_name = if cli.eth.is_some() {
+        "Ethernet UDP"
+    } else if cli.usb {
         "USB 2.0 HS"
     } else if cli.ft245 {
         "FT245"
