@@ -11,6 +11,7 @@ SECTIONS
     .text : ALIGN(4)
     {
         KEEP(*(.text.start))
+        *(.text.hot .text.hot.*)
         *(.text .text.*)
         . = ALIGN(4);
     } > FLASH

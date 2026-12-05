@@ -15,7 +15,9 @@
  *       0x0C SYS_ICACHE_MISS (R: I-Cache miss count)
  *       0x10 SYS_LED         (R/W: [3:0] debug LEDs)
  *       0x14 SYS_CLK_HZ      (R: system clock frequency in Hz)
+ *       0x18 SYS_DDR_STAT    (R: [0]=init_done, [1]=wl_done, [2]=rc_done)
  *   0x2000_0200 .. 0x2000_02FF : RMII NIC Control / Status / MDIO
+ *   0x2000_0300 .. 0x2000_03FF : Zero-Copy Protocol 9 Hardware Streamer
  *   0x2000_1000 .. 0x2000_17FF : RMII NIC TX Packet Buffer (2048 B, W)
  *   0x2000_2000 .. 0x2000_27FF : RMII NIC RX Packet Buffer (2048 B, R)
  */
@@ -50,6 +52,7 @@ module soc_top #(
     inout  wire        eth_mdio,
 
     // NORbert glue Port 0 byte stream (zero-copy Protocol 9 bridge)
+    output wire        p9_rxd_abort,
     output wire        p9_rxd_strobe,
     output wire [7:0]  p9_rxd_data,
     input  wire        p9_rxd_ready,
@@ -269,6 +272,7 @@ module soc_top #(
         .tx_dma_wstrb(tx_dma_wstrb),
         .tx_dma_word_addr(tx_dma_addr),
         .tx_dma_wdata(tx_dma_wdata),
+        .p9_rxd_abort(p9_rxd_abort),
         .p9_rxd_strobe(p9_rxd_strobe),
         .p9_rxd_data(p9_rxd_data),
         .p9_rxd_ready(p9_rxd_ready),

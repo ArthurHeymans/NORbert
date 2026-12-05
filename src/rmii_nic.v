@@ -9,9 +9,9 @@
  *       * TX: 7B preamble + 1B SFD + frame (auto-padded to 60B) + 4B FCS + 96b IFG
  *       * RX: preamble/SFD sync + RMII CRS_DV stretch handling + CRC-32 check
  *   - Packet Buffers (inferred as dual-port BSRAMs):
- *       * TX buffer: 2048 bytes (512 x 32-bit on CPU side, byte-read on RMII side)
- *       * RX buffers: 2 x 2048-byte ping-pong banks so back-to-back packets
- *         (e.g. ARP + ICMP) are never dropped while firmware processes a frame.
+ *       * TX buffers: 2 x 2048-byte ping-pong banks (4 x 1024x8 BSRAMs)
+ *       * RX buffers: 4 x 2048-byte ring banks (4 x 2048x8 BSRAMs) so
+ *         pipelined host windows (up to 4 in-flight frames) run drop-free.
  *   - Clause-22 MDIO controller running in clk domain (MDC = clk / 64 ~ 1.55 MHz).
  */
 `default_nettype none
@@ -194,7 +194,9 @@ module rmii_nic (
     wire [1:0] tx_bank_full_sys  = tx_prod_toggle_sys ^ tx_cons_sync2_sys;
     wire [1:0] tx_bank_full_rmii = tx_prod_sync2_rmii ^ tx_cons_toggle_rmii;
     wire       tx_busy_sys       = tx_bank_full_sys[tx_cpu_bank];
-    wire       tx_start_rmii     = tx_bank_full_rmii[tx_rmii_bank];
+    wire       tx_prev_busy_sys  = tx_bank_full_sys[~tx_cpu_bank];
+    wire       tx_start_cur_rmii = tx_bank_full_rmii[tx_rmii_bank];
+    wire       tx_start_alt_rmii = tx_bank_full_rmii[~tx_rmii_bank];
 
     // -------------------------------------------------------------------------
     // RMII TX Engine (50 MHz eth_ref_clk domain)
@@ -237,13 +239,17 @@ module rmii_nic (
                 TX_IDLE: begin
                     eth_tx_en <= 1'b0;
                     eth_txd   <= 2'b00;
-                    if (tx_start_rmii) begin
+                    if (tx_start_cur_rmii) begin
                         tx_len_latched  <= (tx_bank_len_sys[tx_rmii_bank] > 11'd1518) ? 11'd1518 : tx_bank_len_sys[tx_rmii_bank];
                         tx_rd_word_addr <= 9'd0;
                         tx_byte_idx     <= 11'd0;
                         tx_cnt          <= 6'd0;
                         tx_crc          <= 32'hFFFF_FFFF;
                         tx_state        <= TX_PREAMBLE;
+                    end else if (tx_start_alt_rmii) begin
+                        // Replay or out-of-turn kick on the alternate bank: switch bank and start next cycle
+                        tx_rmii_bank    <= ~tx_rmii_bank;
+                        tx_rd_word_addr <= 9'd0;
                     end
                 end
 
@@ -590,8 +596,10 @@ module rmii_nic (
 
     // -------------------------------------------------------------------------
     // CPU Register File (MMIO offset 0x00 .. 0x3F)
-    //   0x00 STATUS    : [0]=tx_busy, [1]=rx_ready, [2]=mdio_busy, [3]=rx_cpu_bank
-    //   0x04 TX_CTRL   : write [10:0]=frame_len (without FCS) to kick TX
+    //   0x00 STATUS    : [0]=tx_busy, [1]=rx_ready, [2]=mdio_busy,
+    //                    [4:3]=rx_cpu_bank, [5]=tx_prev_busy
+    //   0x04 TX_CTRL   : write [10:0]=frame_len (without FCS) to kick TX;
+    //                    [31]=1 replays previous TX bank without flipping tx_cpu_bank
     //   0x08 RX_LEN    : read [10:0]=current RX frame len; write any value to ACK/advance bank
     //   0x0C RX_STATS  : [31:16]=rx_drop_cnt, [15:0]=rx_crc_err_cnt
     //   0x10 MDIO_CMD  : write [31]=go, [30]=wr, [25:21]=phy, [20:16]=reg, [15:0]=wdata
@@ -637,7 +645,7 @@ module rmii_nic (
 
             // Register reads
             case (reg_addr[5:2])
-                4'h0: reg_rdata <= {27'd0, rx_cpu_bank, mdio_busy, rx_ready_sys, tx_busy_sys};
+                4'h0: reg_rdata <= {26'd0, tx_prev_busy_sys, rx_cpu_bank, mdio_busy, rx_ready_sys, tx_busy_sys};
                 4'h1: reg_rdata <= {21'd0, tx_bank_len_sys[tx_cpu_bank]};
                 4'h2: reg_rdata <= {21'd0, rx_cur_len_sys};
                 4'h3: reg_rdata <= {rx_drop_cnt_rmii, rx_crc_err_cnt_rmii};

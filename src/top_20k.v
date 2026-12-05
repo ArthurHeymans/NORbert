@@ -514,17 +514,20 @@ module top #(
         .O(eth_ref_clk_g)
     );
 
-    // Hold SoC in reset until shared PHY reset (ulpi_rst / F10) releases
+    // Hold SoC in reset until shared PHY reset (ulpi_rst / F10) releases (registered to avoid async reset glitches)
     reg [1:0] phy_rst_rel_s = 2'b00;
+    reg       soc_reset     = 1'b1;
     always @(posedge clk) begin
-        if (reset)
+        if (reset) begin
             phy_rst_rel_s <= 2'b00;
-        else
+            soc_reset     <= 1'b1;
+        end else begin
             phy_rst_rel_s <= {phy_rst_rel_s[0], ulpi_rst};
+            soc_reset     <= !phy_rst_rel_s[1];
+        end
     end
-    wire soc_reset = reset || !phy_rst_rel_s[1];
     wire [3:0] soc_led;
-    wire       p9_rxd_strobe, p9_rxd_ready, p9_txd_ready, p9_txd_strobe;
+    wire       p9_rxd_abort, p9_rxd_strobe, p9_rxd_ready, p9_txd_ready, p9_txd_strobe;
     wire [7:0] p9_rxd_data, p9_txd_data;
 
     soc_top #(
@@ -548,6 +551,7 @@ module top #(
         .eth_txd(eth_txd),
         .eth_mdc(eth_mdc),
         .eth_mdio(eth_mdio),
+        .p9_rxd_abort(p9_rxd_abort),
         .p9_rxd_strobe(p9_rxd_strobe),
         .p9_rxd_data(p9_rxd_data),
         .p9_rxd_ready(p9_rxd_ready),
@@ -596,6 +600,7 @@ module top #(
         .spi_clk(spi_clk_in),
 
         // Port 0 transport: zero-copy Ethernet <-> Protocol 9 hardware streamer
+        .rxd_abort(p9_rxd_abort),
         .rxd_strobe(p9_rxd_strobe),
         .rxd_data(p9_rxd_data),
         .rxd_ready(p9_rxd_ready),

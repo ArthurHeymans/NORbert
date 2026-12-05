@@ -30,15 +30,17 @@ module rv32_soc_tb;
     wire [3:0] soc_led;
 
     // Behavioral Protocol 9 Port 0 responder (answers 0x30 CMD_VERSION -> 0x09)
-    wire       p9_rxd_strobe, p9_txd_ready;
+    wire       p9_rxd_strobe, p9_txd_ready, p9_rxd_abort;
     wire [7:0] p9_rxd_data;
     reg        p9_txd_strobe = 1'b0;
     reg  [7:0] p9_txd_data   = 8'd0;
+    integer    p9_exec_count = 0;
     always @(posedge clk) begin
         p9_txd_strobe <= 1'b0;
         if (!reset && p9_rxd_strobe && p9_rxd_data == 8'h30) begin
             p9_txd_strobe <= 1'b1;
             p9_txd_data   <= 8'h09;
+            p9_exec_count <= p9_exec_count + 1;
         end
     end
 
@@ -66,6 +68,7 @@ module rv32_soc_tb;
         .p9_rxd_strobe(p9_rxd_strobe),
         .p9_rxd_data(p9_rxd_data),
         .p9_rxd_ready(1'b1),
+        .p9_rxd_abort(p9_rxd_abort),
         .p9_txd_ready(p9_txd_ready),
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data),
@@ -349,8 +352,7 @@ module rv32_soc_tb;
                              nbytes, crc, (crc == 32'hDEBB_20E3) ? "OK" : "BAD",
                              tx_cap[12], tx_cap[13]);
                     if (crc != 32'hDEBB_20E3) begin
-                        $display("FAIL: TX frame has bad CRC!");
-                        $finish(1);
+                        $fatal(1, "FAIL: TX frame has bad CRC!");
                     end
                     // Check ARP Reply (ethertype 0x0806, op=2)
                     if (tx_cap[12] == 8'h08 && tx_cap[13] == 8'h06 && tx_cap[20] == 8'h00 && tx_cap[21] == 8'h02)
@@ -444,7 +446,13 @@ module rv32_soc_tb;
 
         $display("TB> Injecting NORbert P9 UDP CMD_VERSION...");
         inject_rmii_frame(60);
-        wait (tx_p9_ok > 0);
+        wait (tx_p9_ok == 1);
+        #50000;
+
+        // 2c. Re-inject identical FLAG_ONCE packet (seq=1) -> must replay from TX bank without re-executing!
+        $display("TB> Re-injecting duplicate FLAG_ONCE P9 packet (replay test)...");
+        inject_rmii_frame(60);
+        wait (tx_p9_ok == 2);
         #50000;
 
         // 3. Send 's' over UART to query SoC + I-Cache status
@@ -453,21 +461,19 @@ module rv32_soc_tb;
         wait (uart_stat_seen > 0);
         #200000;
 
-        if (uart_phy_seen > 0 && tx_arp_ok > 0 && tx_icmp_ok > 0 && tx_p9_ok > 0 && uart_stat_seen > 0) begin
-            $display("PASS: RV32IM XIP + I-Cache + MDIO + RMII ARP/ICMP/P9-Bridge + UART all verified!");
+        if (uart_phy_seen > 0 && tx_arp_ok > 0 && tx_icmp_ok > 0 && tx_p9_ok == 2 && p9_exec_count == 1 && uart_stat_seen > 0) begin
+            $display("PASS: RV32IM XIP + I-Cache + MDIO + RMII ARP/ICMP/P9-Bridge+Replay + UART all verified!");
             $finish(0);
         end else begin
-            $display("FAIL: phy=%0d arp=%0d icmp=%0d p9=%0d stat=%0d",
-                     uart_phy_seen, tx_arp_ok, tx_icmp_ok, tx_p9_ok, uart_stat_seen);
-            $finish(1);
+            $fatal(1, "FAIL: phy=%0d arp=%0d icmp=%0d p9=%0d exec=%0d stat=%0d",
+                   uart_phy_seen, tx_arp_ok, tx_icmp_ok, tx_p9_ok, p9_exec_count, uart_stat_seen);
         end
     end
 
     // Safety timeout
     initial begin
         #50_000_000; // 50 ms sim time
-        $display("TIMEOUT: boot=%0d phy=%0d arp=%0d icmp=%0d stat=%0d",
-                 uart_boot_seen, uart_phy_seen, tx_arp_ok, tx_icmp_ok, uart_stat_seen);
-        $finish(1);
+        $fatal(1, "TIMEOUT: boot=%0d phy=%0d arp=%0d icmp=%0d p9=%0d stat=%0d",
+               uart_boot_seen, uart_phy_seen, tx_arp_ok, tx_icmp_ok, tx_p9_ok, uart_stat_seen);
     end
 endmodule

@@ -21,7 +21,7 @@
 `default_nettype none
 
 module eth_p9_bridge #(
-    parameter integer TIMEOUT_CYCLES = 2_000_000 // ~20 ms @ 100 MHz
+    parameter integer TIMEOUT_CYCLES = 5_000_000 // ~50 ms @ 100 MHz (> host_protocol 42 ms payload timeout)
 ) (
     input  wire        clk,
     input  wire        reset,
@@ -45,6 +45,7 @@ module eth_p9_bridge #(
     output reg  [31:0] tx_dma_wdata,
 
     // NORbert glue Port 0 (rxd / txd)
+    output reg         p9_rxd_abort,
     output reg         p9_rxd_strobe,
     output reg  [7:0]  p9_rxd_data,
     input  wire        p9_rxd_ready,
@@ -75,8 +76,8 @@ module eth_p9_bridge #(
     reg [10:0] tx_count;
     reg        tx_escape;
 
-    // Progress timeout counter
-    reg [21:0] idle_cnt;
+    // Progress timeout counter (23-bit: holds up to 8.38M cycles)
+    reg [22:0] idle_cnt;
 
     assign rx_dma_active    = busy && (rx_state != 2'd0);
     assign rx_dma_word_addr = rx_pos[10:2];
@@ -97,6 +98,7 @@ module eth_p9_bridge #(
     wire abort_pulse = reg_wr && (reg_addr[3:2] == 2'd0) && reg_wdata[1];
 
     always @(posedge clk) begin
+        p9_rxd_abort  <= 1'b0;
         p9_rxd_strobe <= 1'b0;
         tx_dma_we     <= 1'b0;
 
@@ -116,7 +118,7 @@ module eth_p9_bridge #(
             tx_pos           <= 11'd0;
             tx_count         <= 11'd0;
             tx_escape        <= 1'b0;
-            idle_cnt         <= 22'd0;
+            idle_cnt         <= 23'd0;
             p9_rxd_data      <= 8'd0;
             tx_dma_wstrb     <= 4'd0;
             tx_dma_word_addr <= 9'd0;
@@ -147,12 +149,13 @@ module eth_p9_bridge #(
             endcase
 
             if (abort_pulse) begin
-                busy      <= 1'b0;
-                done      <= 1'b1;
-                timed_out <= 1'b0;
-                rx_state  <= 2'd0;
-                rx_rem    <= 11'd0;
-                tx_done   <= 1'b1;
+                p9_rxd_abort <= 1'b1;
+                busy         <= 1'b0;
+                done         <= 1'b1;
+                timed_out    <= 1'b0;
+                rx_state     <= 2'd0;
+                rx_rem       <= 11'd0;
+                tx_done      <= 1'b1;
             end else if (go_pulse && !busy) begin
                 busy      <= 1'b1;
                 done      <= 1'b0;
@@ -165,7 +168,7 @@ module eth_p9_bridge #(
                 tx_count  <= 11'd0;
                 tx_escape <= 1'b0;
                 tx_done   <= (!reg_wdata[2] && (cfg_tx_expect == 11'd0));
-                idle_cnt  <= 22'd0;
+                idle_cnt  <= 23'd0;
             end else if (busy) begin
                 // -------------------------------------------------------------
                 // RX streamer: NIC RX BSRAM -> glue Port 0 rxd
@@ -228,15 +231,16 @@ module eth_p9_bridge #(
                 if ((rx_state == 2'd0) && tx_done) begin
                     busy <= 1'b0;
                     done <= 1'b1;
-                end else if (p9_txd_strobe || (rx_state == 2'd2 && p9_rxd_ready)) begin
-                    idle_cnt <= 22'd0;
-                end else if (idle_cnt >= TIMEOUT_CYCLES[21:0]) begin
-                    busy      <= 1'b0;
-                    done      <= 1'b1;
-                    timed_out <= 1'b1;
-                    rx_state  <= 2'd0;
+                end else if (p9_txd_strobe || (rx_state == 2'd2 && p9_rxd_ready && !p9_rxd_strobe)) begin
+                    idle_cnt <= 23'd0;
+                end else if (idle_cnt >= TIMEOUT_CYCLES[22:0]) begin
+                    p9_rxd_abort <= 1'b1;
+                    busy         <= 1'b0;
+                    done         <= 1'b1;
+                    timed_out    <= 1'b1;
+                    rx_state     <= 2'd0;
                 end else begin
-                    idle_cnt <= idle_cnt + 22'd1;
+                    idle_cnt <= idle_cnt + 23'd1;
                 end
             end
         end

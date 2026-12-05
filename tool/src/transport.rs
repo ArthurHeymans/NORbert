@@ -28,11 +28,7 @@ impl FlashDevice {
     }
 
     pub(crate) fn open_ethernet(addr: &str) -> Result<Self> {
-        Self::new(
-            UdpTransport::open(addr)?,
-            ConnectionKind::Ethernet,
-            None,
-        )
+        Self::new(UdpTransport::open(addr)?, ConnectionKind::Ethernet, None)
     }
 
     #[cfg(feature = "ftdi")]
@@ -547,9 +543,7 @@ impl UdpTransport {
                     bail!("truncated CMD_READ header ({} bytes)", data.len());
                 }
                 let bursts = u16::from_be_bytes([data[4], data[5]]);
-                let bytes = bursts
-                    .checked_mul(8)
-                    .context("CMD_READ length overflow")?;
+                let bytes = bursts.checked_mul(8).context("CMD_READ length overflow")?;
                 Ok((bytes, 0))
             }
             CMD_WRITE => Ok((1, 0)),
@@ -577,17 +571,37 @@ impl Transport for UdpTransport {
 
         let mut reply = [0u8; 1500];
         const MAX_ATTEMPTS: u32 = 8;
+        const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(20);
         for attempt in 0..MAX_ATTEMPTS {
             self.socket.send(&pkt).context("UDP send failed")?;
+            let deadline = std::time::Instant::now() + ATTEMPT_TIMEOUT;
 
             loop {
                 match self.socket.recv(&mut reply) {
                     Ok(n) if n >= P9_UDP_HDR_LEN => {
                         if reply[0] != P9_UDP_MAGIC_VER {
+                            if std::time::Instant::now() >= deadline {
+                                if attempt + 1 == MAX_ATTEMPTS {
+                                    bail!(
+                                        "UDP request timed out after {MAX_ATTEMPTS} attempts (cmd=0x{:02x}, seq={seq})",
+                                        data[0]
+                                    );
+                                }
+                                break;
+                            }
                             continue;
                         }
                         let r_seq = u16::from_le_bytes([reply[2], reply[3]]);
                         if r_seq != seq {
+                            if std::time::Instant::now() >= deadline {
+                                if attempt + 1 == MAX_ATTEMPTS {
+                                    bail!(
+                                        "UDP request timed out after {MAX_ATTEMPTS} attempts (cmd=0x{:02x}, seq={seq})",
+                                        data[0]
+                                    );
+                                }
+                                break;
+                            }
                             continue;
                         }
                         let r_len = u16::from_le_bytes([reply[4], reply[5]]) as usize;
@@ -612,7 +626,17 @@ impl Transport for UdpTransport {
                         self.rx_pos = 0;
                         return Ok(());
                     }
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        if std::time::Instant::now() >= deadline {
+                            if attempt + 1 == MAX_ATTEMPTS {
+                                bail!(
+                                    "UDP request timed out after {MAX_ATTEMPTS} attempts (cmd=0x{:02x}, seq={seq})",
+                                    data[0]
+                                );
+                            }
+                            break;
+                        }
+                    }
                     Err(e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -736,22 +760,28 @@ impl UdpTransport {
                     let r_seq = u16::from_le_bytes([reply[2], reply[3]]);
                     let r_len = u16::from_le_bytes([reply[4], reply[5]]) as usize;
                     let status = u16::from_le_bytes([reply[6], reply[7]]);
-                    if status != 0 {
-                        bail!("FPGA Protocol 9 bridge returned error status {status} (seq={r_seq})");
-                    }
-                    if P9_UDP_HDR_LEN + r_len <= n
-                        && let Some(slot) = in_flight
-                            .iter_mut()
-                            .find(|s| s.seq == r_seq && s.data.is_none())
+                    if let Some(slot) = in_flight
+                        .iter_mut()
+                        .find(|s| s.seq == r_seq && s.data.is_none())
                     {
+                        if status != 0 {
+                            bail!(
+                                "FPGA Protocol 9 bridge returned error status {status} (seq={r_seq})"
+                            );
+                        }
+                        if P9_UDP_HDR_LEN + r_len > n {
+                            bail!(
+                                "Truncated read reply: header says {r_len} bytes, got {}",
+                                n - P9_UDP_HDR_LEN
+                            );
+                        }
                         if r_len != slot.len {
                             bail!(
                                 "Unexpected read reply length: expected {}, got {r_len}",
                                 slot.len
                             );
                         }
-                        slot.data =
-                            Some(reply[P9_UDP_HDR_LEN..P9_UDP_HDR_LEN + r_len].to_vec());
+                        slot.data = Some(reply[P9_UDP_HDR_LEN..P9_UDP_HDR_LEN + r_len].to_vec());
                     }
                     while in_flight.front().is_some_and(|s| s.data.is_some()) {
                         let slot = in_flight.pop_front().unwrap();
@@ -840,19 +870,25 @@ impl UdpTransport {
             }
 
             match self.socket.recv(&mut reply) {
-                Ok(n) if n >= P9_UDP_HDR_LEN + 1 && reply[0] == P9_UDP_MAGIC_VER => {
+                Ok(n) if n >= P9_UDP_HDR_LEN && reply[0] == P9_UDP_MAGIC_VER => {
                     let r_seq = u16::from_le_bytes([reply[2], reply[3]]);
+                    let r_len = u16::from_le_bytes([reply[4], reply[5]]) as usize;
                     let status = u16::from_le_bytes([reply[6], reply[7]]);
-                    if status != 0 {
-                        bail!("FPGA Protocol 9 bridge returned error status {status} (seq={r_seq})");
-                    }
-                    if reply[P9_UDP_HDR_LEN] != 0x01 {
-                        bail!(
-                            "write: unexpected ACK 0x{:02x} (seq={r_seq})",
-                            reply[P9_UDP_HDR_LEN]
-                        );
-                    }
-                    if let Some(slot) = in_flight.iter_mut().find(|s| s.seq == r_seq) {
+                    if let Some(slot) = in_flight.iter_mut().find(|s| s.seq == r_seq && !s.acked) {
+                        if status != 0 {
+                            bail!(
+                                "FPGA Protocol 9 bridge returned error status {status} (seq={r_seq})"
+                            );
+                        }
+                        if r_len < 1 || n <= P9_UDP_HDR_LEN {
+                            bail!("Truncated write ACK reply (seq={r_seq}, len={n})");
+                        }
+                        if reply[P9_UDP_HDR_LEN] != 0x01 {
+                            bail!(
+                                "write: unexpected ACK 0x{:02x} (seq={r_seq})",
+                                reply[P9_UDP_HDR_LEN]
+                            );
+                        }
                         slot.acked = true;
                     }
                     while in_flight.front().is_some_and(|s| s.acked) {
@@ -885,5 +921,37 @@ impl UdpTransport {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod udp_tests {
+    use super::*;
+
+    #[test]
+    fn classify_command_maps_protocol9_opcodes() {
+        let hdr = RamHeader::read(0, 180).unwrap();
+        assert_eq!(
+            UdpTransport::classify_command(hdr.as_bytes()).unwrap(),
+            (1440, 0)
+        );
+        assert_eq!(
+            UdpTransport::classify_command(&[CMD_WRITE, 0, 0, 0, 0, 1]).unwrap(),
+            (1, 0)
+        );
+        assert_eq!(
+            UdpTransport::classify_command(&[CMD_LOGPOLL]).unwrap(),
+            (0, P9_UDP_FLAG_TERM_A0 | P9_UDP_FLAG_ONCE)
+        );
+        assert_eq!(
+            UdpTransport::classify_command(&[CMD_PREFETCH]).unwrap(),
+            (1, P9_UDP_FLAG_ONCE)
+        );
+        assert_eq!(
+            UdpTransport::classify_command(&[CMD_VERSION]).unwrap(),
+            (1, 0)
+        );
+        assert!(UdpTransport::classify_command(&[]).is_err());
+        assert!(UdpTransport::classify_command(&[CMD_READ, 0, 0]).is_err());
     }
 }

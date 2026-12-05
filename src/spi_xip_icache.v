@@ -8,7 +8,7 @@
  * Cache geometry:
  *   - 4 KiB direct-mapped, 256 lines x 16 bytes (4 x 32-bit words/line)
  *   - Data RAM: 1024 x 32-bit (2 BSRAMs)
- *   - Tag RAM:  256 x 12-bit (1 BSRAM) + 256-bit valid vector (for instant flush)
+ *   - Tag RAM:  256 x 10-bit (1 BSRAM: [9]=valid, [8:0]=tag; 256-cycle reset/flush)
  *   - Serves both instruction fetches (ibus) and read-only data loads (dbus)
  *   - SPI Mode 0, SCK = clk / 4 (~24.9 MHz @ 99.56 MHz), opcode 0x03 (Read Data)
  */

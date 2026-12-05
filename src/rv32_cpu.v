@@ -123,6 +123,7 @@ module rv32_cpu #(
     wire        alu_sra    = funct7[5];
 
     wire [31:0] add_res    = alu_sub ? (rs1_val - alu_b) : (rs1_val + alu_b);
+    wire signed [31:0] sra_res = $signed(rs1_val) >>> shamt;
     wire        lt_signed  = ($signed(rs1_val) < $signed(alu_b));
     wire        lt_unsign  = (rs1_val < alu_b);
     wire        eq_cmp     = (rs1_val == rs2_val);
@@ -135,7 +136,7 @@ module rv32_cpu #(
             3'b010: alu_out = {31'd0, lt_signed};
             3'b011: alu_out = {31'd0, lt_unsign};
             3'b100: alu_out = rs1_val ^ alu_b;
-            3'b101: alu_out = alu_sra ? ($signed(rs1_val) >>> shamt) : (rs1_val >> shamt);
+            3'b101: alu_out = alu_sra ? sra_res : (rs1_val >> shamt);
             3'b110: alu_out = rs1_val | alu_b;
             3'b111: alu_out = rs1_val & alu_b;
         endcase

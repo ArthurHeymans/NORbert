@@ -28,6 +28,7 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 // UART reads must complete inside the SDRAM refresh window. At 2 Mbaud a
 // 4 KiB read takes about 20 ms, leaving adequate margin.
 const UART_READ_BLOCK_SIZE: usize = 4_096;
+#[cfg(feature = "cli")]
 const ETHERNET_BLOCK_SIZE: usize = 1_440; // 180 x 8-byte DDR bursts; fits in 1500B MTU UDP datagram
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
 pub(crate) const SDRAM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
