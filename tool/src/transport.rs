@@ -4,17 +4,19 @@ use crate::device::{
     FT2232H_PID, FTDI_VID, NORBERT20K_EP_IN, NORBERT20K_EP_OUT, NORBERT20K_PID, NORBERT20K_VID,
 };
 use crate::protocol::{
-    CMD_LOGPOLL, CMD_PREFETCH, CMD_READ, CMD_VERSION, CMD_WRITE, PARSER_IDLE_RESET_MS,
+    CMD_LOGPOLL, CMD_PREFETCH, CMD_READ, CMD_VERSION, CMD_WRITE, PARSER_IDLE_RESET_MS, RamHeader,
     is_supported_protocol_version,
 };
 #[cfg(feature = "ftdi")]
 use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
 use serialport::SerialPort;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::UdpSocket;
 use std::thread;
 use std::time::Duration;
+use zerocopy::IntoBytes;
 
 impl FlashDevice {
     pub(crate) fn open_serial(port_name: &str) -> Result<Self> {
@@ -647,5 +649,241 @@ impl Transport for UdpTransport {
 
     fn is_connected(&self) -> bool {
         true
+    }
+
+    async fn bulk_read_aligned(
+        &mut self,
+        address: u32,
+        length: usize,
+        block_size: usize,
+        on_chunk: &mut dyn FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        Some(self.pipelined_read(address, length, block_size, on_chunk))
+    }
+
+    async fn bulk_write_aligned(
+        &mut self,
+        address: u32,
+        data: &[u8],
+        block_size: usize,
+        progress: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Option<Result<()>> {
+        Some(self.pipelined_write(address, data, block_size, progress))
+    }
+}
+
+impl UdpTransport {
+    fn next_seq(&mut self) -> u16 {
+        let s = self.seq;
+        self.seq = self.seq.wrapping_add(1).max(1);
+        s
+    }
+
+    fn pipelined_read(
+        &mut self,
+        address: u32,
+        length: usize,
+        block_size: usize,
+        on_chunk: &mut dyn FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        const WINDOW: usize = 4;
+        const MAX_ATTEMPTS: u32 = 8;
+
+        struct Slot {
+            seq: u16,
+            addr: u32,
+            len: usize,
+            pkt: [u8; P9_UDP_HDR_LEN + 6],
+            attempts: u32,
+            data: Option<Vec<u8>>,
+        }
+
+        let mut in_flight: VecDeque<Slot> = VecDeque::with_capacity(WINDOW);
+        let mut next_addr = address;
+        let mut rem = length;
+        let mut reply = [0u8; 1500];
+
+        while rem > 0 || !in_flight.is_empty() {
+            while rem > 0 && in_flight.len() < WINDOW {
+                let count = block_size.min(rem);
+                let seq = self.next_seq();
+                let header = RamHeader::read(next_addr / 8, (count / 8) as u16)
+                    .context("read address exceeds the protocol field")?;
+                let mut pkt = [0u8; P9_UDP_HDR_LEN + 6];
+                pkt[0] = P9_UDP_MAGIC_VER;
+                pkt[1] = 0;
+                pkt[2..4].copy_from_slice(&seq.to_le_bytes());
+                pkt[4..6].copy_from_slice(&(count as u16).to_le_bytes());
+                pkt[6..8].copy_from_slice(&0u16.to_le_bytes());
+                pkt[8..14].copy_from_slice(header.as_bytes());
+                self.socket
+                    .send(&pkt)
+                    .context("UDP pipelined read send failed")?;
+                in_flight.push_back(Slot {
+                    seq,
+                    addr: next_addr,
+                    len: count,
+                    pkt,
+                    attempts: 1,
+                    data: None,
+                });
+                next_addr += count as u32;
+                rem -= count;
+            }
+
+            match self.socket.recv(&mut reply) {
+                Ok(n) if n >= P9_UDP_HDR_LEN && reply[0] == P9_UDP_MAGIC_VER => {
+                    let r_seq = u16::from_le_bytes([reply[2], reply[3]]);
+                    let r_len = u16::from_le_bytes([reply[4], reply[5]]) as usize;
+                    let status = u16::from_le_bytes([reply[6], reply[7]]);
+                    if status != 0 {
+                        bail!("FPGA Protocol 9 bridge returned error status {status} (seq={r_seq})");
+                    }
+                    if P9_UDP_HDR_LEN + r_len <= n
+                        && let Some(slot) = in_flight
+                            .iter_mut()
+                            .find(|s| s.seq == r_seq && s.data.is_none())
+                    {
+                        if r_len != slot.len {
+                            bail!(
+                                "Unexpected read reply length: expected {}, got {r_len}",
+                                slot.len
+                            );
+                        }
+                        slot.data =
+                            Some(reply[P9_UDP_HDR_LEN..P9_UDP_HDR_LEN + r_len].to_vec());
+                    }
+                    while in_flight.front().is_some_and(|s| s.data.is_some()) {
+                        let slot = in_flight.pop_front().unwrap();
+                        let bytes = slot.data.unwrap();
+                        on_chunk(slot.addr, &bytes)?;
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    for slot in in_flight.iter_mut() {
+                        if slot.data.is_none() {
+                            if slot.attempts >= MAX_ATTEMPTS {
+                                bail!(
+                                    "UDP pipelined read timed out after {MAX_ATTEMPTS} attempts (addr=0x{:06x}, seq={})",
+                                    slot.addr,
+                                    slot.seq
+                                );
+                            }
+                            slot.attempts += 1;
+                            self.socket
+                                .send(&slot.pkt)
+                                .context("UDP pipelined read retry failed")?;
+                        }
+                    }
+                }
+                Err(e) => return Err(e).context("UDP pipelined read recv failed"),
+            }
+        }
+        Ok(())
+    }
+
+    fn pipelined_write(
+        &mut self,
+        address: u32,
+        data: &[u8],
+        block_size: usize,
+        progress: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        const WINDOW: usize = 4;
+        const MAX_ATTEMPTS: u32 = 8;
+
+        struct Slot {
+            seq: u16,
+            addr: u32,
+            len: usize,
+            pkt: Vec<u8>,
+            attempts: u32,
+            acked: bool,
+        }
+
+        let mut in_flight: VecDeque<Slot> = VecDeque::with_capacity(WINDOW);
+        let mut next_addr = address;
+        let mut offset = 0usize;
+        let mut reply = [0u8; 64];
+
+        while offset < data.len() || !in_flight.is_empty() {
+            while offset < data.len() && in_flight.len() < WINDOW {
+                let count = block_size.min(data.len() - offset);
+                let seq = self.next_seq();
+                let header = RamHeader::write(next_addr / 8, (count / 8) as u16)
+                    .context("write address exceeds the protocol field")?;
+                let mut pkt = Vec::with_capacity(P9_UDP_HDR_LEN + 6 + count);
+                pkt.push(P9_UDP_MAGIC_VER);
+                pkt.push(0);
+                pkt.extend_from_slice(&seq.to_le_bytes());
+                pkt.extend_from_slice(&1u16.to_le_bytes());
+                pkt.extend_from_slice(&0u16.to_le_bytes());
+                pkt.extend_from_slice(header.as_bytes());
+                pkt.extend_from_slice(&data[offset..offset + count]);
+                self.socket
+                    .send(&pkt)
+                    .context("UDP pipelined write send failed")?;
+                in_flight.push_back(Slot {
+                    seq,
+                    addr: next_addr,
+                    len: count,
+                    pkt,
+                    attempts: 1,
+                    acked: false,
+                });
+                next_addr += count as u32;
+                offset += count;
+            }
+
+            match self.socket.recv(&mut reply) {
+                Ok(n) if n >= P9_UDP_HDR_LEN + 1 && reply[0] == P9_UDP_MAGIC_VER => {
+                    let r_seq = u16::from_le_bytes([reply[2], reply[3]]);
+                    let status = u16::from_le_bytes([reply[6], reply[7]]);
+                    if status != 0 {
+                        bail!("FPGA Protocol 9 bridge returned error status {status} (seq={r_seq})");
+                    }
+                    if reply[P9_UDP_HDR_LEN] != 0x01 {
+                        bail!(
+                            "write: unexpected ACK 0x{:02x} (seq={r_seq})",
+                            reply[P9_UDP_HDR_LEN]
+                        );
+                    }
+                    if let Some(slot) = in_flight.iter_mut().find(|s| s.seq == r_seq) {
+                        slot.acked = true;
+                    }
+                    while in_flight.front().is_some_and(|s| s.acked) {
+                        let slot = in_flight.pop_front().unwrap();
+                        progress(slot.len)?;
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    for slot in in_flight.iter_mut() {
+                        if !slot.acked {
+                            if slot.attempts >= MAX_ATTEMPTS {
+                                bail!(
+                                    "UDP pipelined write timed out after {MAX_ATTEMPTS} attempts (addr=0x{:06x}, seq={})",
+                                    slot.addr,
+                                    slot.seq
+                                );
+                            }
+                            slot.attempts += 1;
+                            self.socket
+                                .send(&slot.pkt)
+                                .context("UDP pipelined write retry failed")?;
+                        }
+                    }
+                }
+                Err(e) => return Err(e).context("UDP pipelined write recv failed"),
+            }
+        }
+        Ok(())
     }
 }

@@ -102,6 +102,26 @@ pub(crate) trait Transport {
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize>;
     async fn disconnect(&mut self) -> Result<()>;
     fn is_connected(&self) -> bool;
+
+    async fn bulk_read_aligned(
+        &mut self,
+        _address: u32,
+        _length: usize,
+        _block_size: usize,
+        _on_chunk: &mut dyn FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        None
+    }
+
+    async fn bulk_write_aligned(
+        &mut self,
+        _address: u32,
+        _data: &[u8],
+        _block_size: usize,
+        _progress: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Option<Result<()>> {
+        None
+    }
 }
 
 pub(crate) struct FlashDevice {
@@ -390,6 +410,19 @@ impl FlashDevice {
             remaining -= count;
         }
 
+        if remaining >= 8 {
+            let aligned_len = remaining / 8 * 8;
+            if let Some(res) = self
+                .transport
+                .bulk_read_aligned(current, aligned_len, self.read_block_size, &mut on_chunk)
+                .await
+            {
+                res?;
+                current += aligned_len as u32;
+                remaining -= aligned_len;
+            }
+        }
+
         while remaining >= 8 {
             let count = self.read_block_size.min(remaining / 8 * 8);
             let block = self.read_block(current, count).await?;
@@ -474,6 +507,24 @@ impl FlashDevice {
             remaining = &remaining[count..];
             progress(count)?;
             operation_number += 1;
+        }
+
+        if remaining.len() >= 8 {
+            let aligned_len = remaining.len() / 8 * 8;
+            if let Some(res) = self
+                .transport
+                .bulk_write_aligned(
+                    current_address,
+                    &remaining[..aligned_len],
+                    self.write_block_size,
+                    &mut progress,
+                )
+                .await
+            {
+                res?;
+                current_address += aligned_len as u32;
+                remaining = &remaining[aligned_len..];
+            }
         }
 
         while remaining.len() >= 8 {

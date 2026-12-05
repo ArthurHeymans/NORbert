@@ -56,6 +56,7 @@ const SYS_ICACHE_HITS: *const u32 = 0x2000_0108 as *const u32;
 const SYS_ICACHE_MISS: *const u32 = 0x2000_010C as *const u32;
 const SYS_LED: *mut u32 = 0x2000_0110 as *mut u32;
 const SYS_CLK_HZ: *const u32 = 0x2000_0114 as *const u32;
+const SYS_DDR_STAT: *const u32 = 0x2000_0118 as *const u32;
 
 const NIC_STATUS: *const u32 = 0x2000_0200 as *const u32;
 const NIC_TX_CTRL: *mut u32 = 0x2000_0204 as *mut u32;
@@ -364,7 +365,8 @@ impl NetState {
                 write_volatile(NIC_RX_LEN, 1);
                 if self.tx_buf_has_once {
                     while (read_volatile(NIC_STATUS) & 1) != 0 {}
-                    write_volatile(NIC_TX_CTRL, self.once_tx_len as u32);
+                    // Bit 31: replay previous TX bank without flipping tx_cpu_bank
+                    write_volatile(NIC_TX_CTRL, (1u32 << 31) | (self.once_tx_len as u32));
                     self.tx_frames += 1;
                     self.p9_replay += 1;
                     return true;
@@ -804,13 +806,15 @@ fn print_status(net: &NetState, phy_addr: Option<u8>, link_up: bool) {
     let drops = rx_stats >> 16;
     let crc_err = rx_stats & 0xFFFF;
     let secs = (cycles() / clk_hz().max(1) as u64) as u32;
+    let ddr_stat = unsafe { read_volatile(SYS_DDR_STAT) };
     uprintln!(
-        "[STAT] up={}s ip={}.{}.{}.{}({}) link={} phy={:?} rx={} tx={} p9={}/{}/{} crc_err={} drop={}",
+        "[STAT] up={}s ip={}.{}.{}.{}({}) link={} phy={:?} ddr={:x} rx={} tx={} p9={}/{}/{} crc_err={} drop={}",
         secs,
         net.ip[0], net.ip[1], net.ip[2], net.ip[3],
         if net.dhcp_bound { "dhcp" } else { "static" },
         if link_up { "UP" } else { "DOWN" },
         phy_addr,
+        ddr_stat,
         net.rx_frames, net.tx_frames, net.p9_ok, net.p9_err, net.p9_replay,
         crc_err, drops
     );

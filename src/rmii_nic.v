@@ -83,18 +83,20 @@ module rmii_nic (
     endfunction
 
     // -------------------------------------------------------------------------
-    // Dual-port TX Packet Buffer (4 byte-lane RAMs of 512 x 8 = 2048 bytes)
-    // Port A (clk): CPU writes 32-bit words with byte strobes
-    // Port B (eth_ref_clk): RMII TX reads 32-bit words and selects byte lane
+    // Dual-port TX Packet Buffer (2 ping-pong banks x 2048 bytes = 4096 bytes)
+    // Organized as 4 byte-lane RAMs of 1024 x 8 (bit [9] = bank select; 4 BSRAMs)
+    // Port A (clk): CPU / streamer writes 32-bit words with byte strobes
+    // Port B (eth_ref_clk): RMII TX reads 32-bit words from active TX bank
     // -------------------------------------------------------------------------
-    reg [7:0] tx_mem0 [0:511];
-    reg [7:0] tx_mem1 [0:511];
-    reg [7:0] tx_mem2 [0:511];
-    reg [7:0] tx_mem3 [0:511];
+    reg [7:0] tx_mem0 [0:1023];
+    reg [7:0] tx_mem1 [0:1023];
+    reg [7:0] tx_mem2 [0:1023];
+    reg [7:0] tx_mem3 [0:1023];
 
+    reg         tx_cpu_bank;
     wire        tx_wr_en    = tx_dma_we ? 1'b1         : txbuf_we;
     wire [3:0]  tx_wr_strb  = tx_dma_we ? tx_dma_wstrb : txbuf_wstrb;
-    wire [8:0]  tx_wr_addr  = tx_dma_we ? tx_dma_addr  : txbuf_addr;
+    wire [9:0]  tx_wr_addr  = {tx_cpu_bank, tx_dma_we ? tx_dma_addr : txbuf_addr};
     wire [31:0] tx_wr_wdata = tx_dma_we ? tx_dma_wdata : txbuf_wdata;
 
     always @(posedge clk) begin
@@ -106,45 +108,47 @@ module rmii_nic (
         end
     end
 
+    reg        tx_rmii_bank;
     reg [8:0]  tx_rd_word_addr;
+    wire [9:0] tx_rd_bank_addr = {tx_rmii_bank, tx_rd_word_addr};
     reg [7:0]  tx_rd_b0, tx_rd_b1, tx_rd_b2, tx_rd_b3;
     always @(posedge eth_ref_clk) begin
-        tx_rd_b0 <= tx_mem0[tx_rd_word_addr];
-        tx_rd_b1 <= tx_mem1[tx_rd_word_addr];
-        tx_rd_b2 <= tx_mem2[tx_rd_word_addr];
-        tx_rd_b3 <= tx_mem3[tx_rd_word_addr];
+        tx_rd_b0 <= tx_mem0[tx_rd_bank_addr];
+        tx_rd_b1 <= tx_mem1[tx_rd_bank_addr];
+        tx_rd_b2 <= tx_mem2[tx_rd_bank_addr];
+        tx_rd_b3 <= tx_mem3[tx_rd_bank_addr];
     end
 
     // -------------------------------------------------------------------------
-    // Dual-port RX Packet Buffer (2 ping-pong banks x 2048 bytes = 4096 bytes)
-    // Organized as 4 byte-lane RAMs of 1024 x 8 (bit [9] = bank select)
+    // Dual-port RX Packet Buffer (4-bank ring x 2048 bytes = 8192 bytes)
+    // Organized as 4 byte-lane RAMs of 2048 x 8 (bits [10:9] = bank; 4 BSRAMs)
     // Port A (eth_ref_clk): RMII RX writes bytes
-    // Port B (clk): CPU reads 32-bit words from active consumer bank
+    // Port B (clk): CPU / streamer reads 32-bit words from active consumer bank
     // -------------------------------------------------------------------------
-    reg [7:0] rx_mem0 [0:1023];
-    reg [7:0] rx_mem1 [0:1023];
-    reg [7:0] rx_mem2 [0:1023];
-    reg [7:0] rx_mem3 [0:1023];
+    reg [7:0] rx_mem0 [0:2047];
+    reg [7:0] rx_mem1 [0:2047];
+    reg [7:0] rx_mem2 [0:2047];
+    reg [7:0] rx_mem3 [0:2047];
 
     reg        rx_wr_en;
-    reg [11:0] rx_wr_byte_addr; // {bank[0], byte_offset[10:0]}
+    reg [12:0] rx_wr_byte_addr; // {bank[1:0], byte_offset[10:0]}
     reg [7:0]  rx_wr_byte_data;
 
     always @(posedge eth_ref_clk) begin
         if (rx_wr_en) begin
             case (rx_wr_byte_addr[1:0])
-                2'd0: rx_mem0[rx_wr_byte_addr[11:2]] <= rx_wr_byte_data;
-                2'd1: rx_mem1[rx_wr_byte_addr[11:2]] <= rx_wr_byte_data;
-                2'd2: rx_mem2[rx_wr_byte_addr[11:2]] <= rx_wr_byte_data;
-                2'd3: rx_mem3[rx_wr_byte_addr[11:2]] <= rx_wr_byte_data;
+                2'd0: rx_mem0[rx_wr_byte_addr[12:2]] <= rx_wr_byte_data;
+                2'd1: rx_mem1[rx_wr_byte_addr[12:2]] <= rx_wr_byte_data;
+                2'd2: rx_mem2[rx_wr_byte_addr[12:2]] <= rx_wr_byte_data;
+                2'd3: rx_mem3[rx_wr_byte_addr[12:2]] <= rx_wr_byte_data;
             endcase
         end
     end
 
-    reg        rx_cpu_bank; // Which bank CPU is currently reading
-    reg [7:0]  rx_cpu_b0, rx_cpu_b1, rx_cpu_b2, rx_cpu_b3;
-    wire [8:0] rx_mux_addr      = rx_dma_active ? rx_dma_addr : rxbuf_addr;
-    wire [9:0] rx_cpu_word_addr = {rx_cpu_bank, rx_mux_addr};
+    reg [1:0]   rx_cpu_bank; // Which bank (0..3) CPU / streamer is currently reading
+    reg [7:0]   rx_cpu_b0, rx_cpu_b1, rx_cpu_b2, rx_cpu_b3;
+    wire [8:0]  rx_mux_addr      = rx_dma_active ? rx_dma_addr : rxbuf_addr;
+    wire [10:0] rx_cpu_word_addr = {rx_cpu_bank, rx_mux_addr};
 
     always @(posedge clk) begin
         rx_cpu_b0 <= rx_mem0[rx_cpu_word_addr];
@@ -155,30 +159,42 @@ module rmii_nic (
     assign rxbuf_rdata = {rx_cpu_b3, rx_cpu_b2, rx_cpu_b1, rx_cpu_b0};
 
     // -------------------------------------------------------------------------
-    // TX CDC Handshake (clk -> eth_ref_clk -> clk)
+    // TX Ping-Pong CDC Handshake (2 banks: clk -> eth_ref_clk -> clk)
     // -------------------------------------------------------------------------
-    reg        tx_req_toggle_sys;
-    reg [10:0] tx_req_len_sys;
-    reg [2:0]  tx_done_sync_sys;
-    wire       tx_busy_sys = (tx_req_toggle_sys != tx_done_sync_sys[2]);
-
-    reg [2:0]  tx_req_sync_rmii;
-    reg        tx_done_toggle_rmii;
-    wire       tx_start_rmii = (tx_req_sync_rmii[2] != tx_done_toggle_rmii);
+    reg [1:0]  tx_prod_toggle_sys;
+    reg [10:0] tx_bank_len_sys [0:1];
+    reg [1:0]  tx_cons_toggle_rmii;
+    reg [1:0]  tx_prod_sync0_rmii, tx_prod_sync1_rmii, tx_prod_sync2_rmii;
+    reg [1:0]  tx_cons_sync0_sys,  tx_cons_sync1_sys,  tx_cons_sync2_sys;
 
     always @(posedge eth_ref_clk) begin
-        if (rmii_rst)
-            tx_req_sync_rmii <= 3'b000;
-        else
-            tx_req_sync_rmii <= {tx_req_sync_rmii[1:0], tx_req_toggle_sys};
+        if (rmii_rst) begin
+            tx_prod_sync0_rmii <= 2'b00;
+            tx_prod_sync1_rmii <= 2'b00;
+            tx_prod_sync2_rmii <= 2'b00;
+        end else begin
+            tx_prod_sync0_rmii <= tx_prod_toggle_sys;
+            tx_prod_sync1_rmii <= tx_prod_sync0_rmii;
+            tx_prod_sync2_rmii <= tx_prod_sync1_rmii;
+        end
     end
 
     always @(posedge clk) begin
-        if (reset)
-            tx_done_sync_sys <= 3'b000;
-        else
-            tx_done_sync_sys <= {tx_done_sync_sys[1:0], tx_done_toggle_rmii};
+        if (reset) begin
+            tx_cons_sync0_sys <= 2'b00;
+            tx_cons_sync1_sys <= 2'b00;
+            tx_cons_sync2_sys <= 2'b00;
+        end else begin
+            tx_cons_sync0_sys <= tx_cons_toggle_rmii;
+            tx_cons_sync1_sys <= tx_cons_sync0_sys;
+            tx_cons_sync2_sys <= tx_cons_sync1_sys;
+        end
     end
+
+    wire [1:0] tx_bank_full_sys  = tx_prod_toggle_sys ^ tx_cons_sync2_sys;
+    wire [1:0] tx_bank_full_rmii = tx_prod_sync2_rmii ^ tx_cons_toggle_rmii;
+    wire       tx_busy_sys       = tx_bank_full_sys[tx_cpu_bank];
+    wire       tx_start_rmii     = tx_bank_full_rmii[tx_rmii_bank];
 
     // -------------------------------------------------------------------------
     // RMII TX Engine (50 MHz eth_ref_clk domain)
@@ -206,7 +222,8 @@ module rmii_nic (
             tx_state            <= TX_IDLE;
             eth_tx_en           <= 1'b0;
             eth_txd             <= 2'b00;
-            tx_done_toggle_rmii <= 1'b0;
+            tx_rmii_bank        <= 1'b0;
+            tx_cons_toggle_rmii <= 2'b00;
             tx_rd_word_addr     <= 9'd0;
             tx_len_latched      <= 11'd0;
             tx_byte_idx         <= 11'd0;
@@ -221,7 +238,7 @@ module rmii_nic (
                     eth_tx_en <= 1'b0;
                     eth_txd   <= 2'b00;
                     if (tx_start_rmii) begin
-                        tx_len_latched  <= (tx_req_len_sys > 11'd1518) ? 11'd1518 : tx_req_len_sys;
+                        tx_len_latched  <= (tx_bank_len_sys[tx_rmii_bank] > 11'd1518) ? 11'd1518 : tx_bank_len_sys[tx_rmii_bank];
                         tx_rd_word_addr <= 9'd0;
                         tx_byte_idx     <= 11'd0;
                         tx_cnt          <= 6'd0;
@@ -313,8 +330,9 @@ module rmii_nic (
                     eth_tx_en <= 1'b0;
                     eth_txd   <= 2'b00;
                     if (tx_cnt == 6'd47) begin
-                        tx_done_toggle_rmii <= tx_req_sync_rmii[2];
-                        tx_state            <= TX_IDLE;
+                        tx_cons_toggle_rmii[tx_rmii_bank] <= tx_prod_sync2_rmii[tx_rmii_bank];
+                        tx_rmii_bank                      <= ~tx_rmii_bank;
+                        tx_state                          <= TX_IDLE;
                     end else begin
                         tx_cnt <= tx_cnt + 6'd1;
                     end
@@ -326,21 +344,21 @@ module rmii_nic (
     end
 
     // -------------------------------------------------------------------------
-    // RMII RX Engine (50 MHz eth_ref_clk domain) + Ping-Pong Bank CDC
+    // RMII RX Engine (50 MHz eth_ref_clk domain) + 4-Bank Ring CDC
     // -------------------------------------------------------------------------
-    // Two banks (0 and 1): each has a producer toggle (rmii) and consumer toggle (sys).
+    // Four banks (0..3): each has a producer toggle (rmii) and consumer toggle (sys).
     // Bank b is full when prod_toggle[b] != cons_toggle_sync[b].
-    reg [1:0]  rx_prod_toggle_rmii;
-    reg [10:0] rx_bank_len_rmii [0:1];
-    reg [1:0]  rx_cons_toggle_sys;
-    reg [1:0]  rx_cons_sync0_rmii, rx_cons_sync1_rmii, rx_cons_sync2_rmii;
-    reg [1:0]  rx_prod_sync0_sys,  rx_prod_sync1_sys,  rx_prod_sync2_sys;
+    reg [3:0]  rx_prod_toggle_rmii;
+    reg [10:0] rx_bank_len_rmii [0:3];
+    reg [3:0]  rx_cons_toggle_sys;
+    reg [3:0]  rx_cons_sync0_rmii, rx_cons_sync1_rmii, rx_cons_sync2_rmii;
+    reg [3:0]  rx_prod_sync0_sys,  rx_prod_sync1_sys,  rx_prod_sync2_sys;
 
     always @(posedge eth_ref_clk) begin
         if (rmii_rst) begin
-            rx_cons_sync0_rmii <= 2'b00;
-            rx_cons_sync1_rmii <= 2'b00;
-            rx_cons_sync2_rmii <= 2'b00;
+            rx_cons_sync0_rmii <= 4'b0000;
+            rx_cons_sync1_rmii <= 4'b0000;
+            rx_cons_sync2_rmii <= 4'b0000;
         end else begin
             rx_cons_sync0_rmii <= rx_cons_toggle_sys;
             rx_cons_sync1_rmii <= rx_cons_sync0_rmii;
@@ -350,9 +368,9 @@ module rmii_nic (
 
     always @(posedge clk) begin
         if (reset) begin
-            rx_prod_sync0_sys <= 2'b00;
-            rx_prod_sync1_sys <= 2'b00;
-            rx_prod_sync2_sys <= 2'b00;
+            rx_prod_sync0_sys <= 4'b0000;
+            rx_prod_sync1_sys <= 4'b0000;
+            rx_prod_sync2_sys <= 4'b0000;
         end else begin
             rx_prod_sync0_sys <= rx_prod_toggle_rmii;
             rx_prod_sync1_sys <= rx_prod_sync0_sys;
@@ -360,8 +378,8 @@ module rmii_nic (
         end
     end
 
-    wire [1:0] rx_bank_full_rmii = rx_prod_toggle_rmii ^ rx_cons_sync2_rmii;
-    wire [1:0] rx_bank_full_sys  = rx_prod_sync2_sys   ^ rx_cons_toggle_sys;
+    wire [3:0] rx_bank_full_rmii = rx_prod_toggle_rmii ^ rx_cons_sync2_rmii;
+    wire [3:0] rx_bank_full_sys  = rx_prod_sync2_sys   ^ rx_cons_toggle_sys;
 
     // Input pipeline (1-stage buffer for RMII CRS_DV end-of-frame detection)
     reg        crs_dv_r, crs_dv_d1;
@@ -374,7 +392,7 @@ module rmii_nic (
     localparam [1:0] RX_WAIT_END = 2'd3;
 
     reg [1:0]  rx_state;
-    reg        rx_wr_bank;
+    reg [1:0]  rx_wr_bank;
     reg [10:0] rx_byte_cnt;
     reg [1:0]  rx_dibit_cnt;
     reg [7:0]  rx_shift_byte;
@@ -394,10 +412,12 @@ module rmii_nic (
             rx_er_r             <= 1'b0;
             rx_er_d1            <= 1'b0;
             rx_state            <= RX_IDLE;
-            rx_wr_bank          <= 1'b0;
-            rx_prod_toggle_rmii <= 2'b00;
+            rx_wr_bank          <= 2'd0;
+            rx_prod_toggle_rmii <= 4'b0000;
             rx_bank_len_rmii[0] <= 11'd0;
             rx_bank_len_rmii[1] <= 11'd0;
+            rx_bank_len_rmii[2] <= 11'd0;
+            rx_bank_len_rmii[3] <= 11'd0;
             rx_byte_cnt         <= 11'd0;
             rx_dibit_cnt        <= 2'd0;
             rx_shift_byte       <= 8'd0;
@@ -405,7 +425,7 @@ module rmii_nic (
             rx_err_flag         <= 1'b0;
             rx_crc_err_cnt_rmii <= 16'd0;
             rx_drop_cnt_rmii    <= 16'd0;
-            rx_wr_byte_addr     <= 12'd0;
+            rx_wr_byte_addr     <= 13'd0;
             rx_wr_byte_data     <= 8'd0;
         end else begin
             // 2-stage input register for clean timing and CRS_DV lookahead
@@ -451,7 +471,7 @@ module rmii_nic (
                         if (!rx_err_flag && (rx_byte_cnt >= 11'd64) && (rx_byte_cnt <= 11'd1522) && (rx_crc == 32'hDEBB_20E3)) begin
                             rx_bank_len_rmii[rx_wr_bank]    <= rx_byte_cnt - 11'd4; // Strip 4-byte FCS
                             rx_prod_toggle_rmii[rx_wr_bank] <= ~rx_prod_toggle_rmii[rx_wr_bank];
-                            rx_wr_bank                      <= ~rx_wr_bank;
+                            rx_wr_bank                      <= rx_wr_bank + 2'd1;
                         end else if (rx_byte_cnt >= 11'd4) begin
                             rx_crc_err_cnt_rmii <= rx_crc_err_cnt_rmii + 16'd1;
                         end
@@ -582,25 +602,33 @@ module rmii_nic (
 
     always @(posedge clk) begin
         if (reset) begin
-            tx_req_toggle_sys  <= 1'b0;
-            tx_req_len_sys     <= 11'd0;
-            rx_cpu_bank        <= 1'b0;
-            rx_cons_toggle_sys <= 2'b00;
+            tx_cpu_bank        <= 1'b0;
+            tx_prod_toggle_sys <= 2'b00;
+            tx_bank_len_sys[0] <= 11'd0;
+            tx_bank_len_sys[1] <= 11'd0;
+            rx_cpu_bank        <= 2'd0;
+            rx_cons_toggle_sys <= 4'b0000;
             reg_rdata          <= 32'd0;
         end else begin
             // Register writes
             if (reg_valid && (reg_wstrb != 4'b0000)) begin
                 case (reg_addr[5:2])
-                    4'h1: begin // TX_CTRL
-                        if (!tx_busy_sys && (reg_wdata[10:0] >= 11'd14)) begin
-                            tx_req_len_sys    <= reg_wdata[10:0];
-                            tx_req_toggle_sys <= ~tx_req_toggle_sys;
+                    4'h1: begin // TX_CTRL: [31]=replay prev bank, [10:0]=frame_len
+                        if (reg_wdata[31]) begin
+                            if (!tx_bank_full_sys[~tx_cpu_bank] && (reg_wdata[10:0] >= 11'd14)) begin
+                                tx_bank_len_sys[~tx_cpu_bank]    <= reg_wdata[10:0];
+                                tx_prod_toggle_sys[~tx_cpu_bank] <= ~tx_prod_toggle_sys[~tx_cpu_bank];
+                            end
+                        end else if (!tx_busy_sys && (reg_wdata[10:0] >= 11'd14)) begin
+                            tx_bank_len_sys[tx_cpu_bank]    <= reg_wdata[10:0];
+                            tx_prod_toggle_sys[tx_cpu_bank] <= ~tx_prod_toggle_sys[tx_cpu_bank];
+                            tx_cpu_bank                     <= ~tx_cpu_bank;
                         end
                     end
                     4'h2: begin // RX_ACK
                         if (rx_ready_sys) begin
                             rx_cons_toggle_sys[rx_cpu_bank] <= rx_prod_sync2_sys[rx_cpu_bank];
-                            rx_cpu_bank <= ~rx_cpu_bank;
+                            rx_cpu_bank <= rx_cpu_bank + 2'd1;
                         end
                     end
                     default: ;
@@ -609,8 +637,8 @@ module rmii_nic (
 
             // Register reads
             case (reg_addr[5:2])
-                4'h0: reg_rdata <= {28'd0, rx_cpu_bank, mdio_busy, rx_ready_sys, tx_busy_sys};
-                4'h1: reg_rdata <= {21'd0, tx_req_len_sys};
+                4'h0: reg_rdata <= {27'd0, rx_cpu_bank, mdio_busy, rx_ready_sys, tx_busy_sys};
+                4'h1: reg_rdata <= {21'd0, tx_bank_len_sys[tx_cpu_bank]};
                 4'h2: reg_rdata <= {21'd0, rx_cur_len_sys};
                 4'h3: reg_rdata <= {rx_drop_cnt_rmii, rx_crc_err_cnt_rmii};
                 4'h4: reg_rdata <= {mdio_busy, 31'd0};
