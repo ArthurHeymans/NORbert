@@ -5,8 +5,10 @@ module glue #(
     parameter integer FAST_USB_STREAM = 0
 ) (
     input wire clk, reset,
+    input wire rxd_abort,
     input wire rxd_strobe,
     input wire [7:0] rxd_data,
+    output wire rxd_ready,
     input wire txd_ready,
     output wire txd_strobe,
     output wire [7:0] txd_data,
@@ -86,7 +88,8 @@ module glue #(
     wire busy = sdram_access_cmd != 0 || sdram_cmd_busy || sdram_read_busy;
 
     host_protocol #(.FAST_USB_STREAM(FAST_USB_STREAM)) host_i(
-        .clk(clk), .reset(reset), .rxd_strobe(rxd_strobe), .rxd_data(rxd_data),
+        .clk(clk), .reset(reset), .rxd_abort(rxd_abort), .rxd_strobe(rxd_strobe), .rxd_data(rxd_data),
+        .rxd_ready(rxd_ready),
         .txd_ready(txd_ready), .txd_strobe(txd_strobe), .txd_data(txd_data),
         .ft_bus_reset(ft_bus_reset),
         .ft_rx_data_available(ft_rx_data_available), .ft_rx_data(ft_rx_data),
