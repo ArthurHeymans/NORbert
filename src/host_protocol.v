@@ -27,7 +27,9 @@
 
 `default_nettype none
 
-module host_protocol(
+module host_protocol #(
+    parameter integer FAST_USB_STREAM = 0
+) (
     input wire clk,
     input wire reset,
 
@@ -39,7 +41,8 @@ module host_protocol(
     output reg txd_strobe,
     output reg [7:0] txd_data,
 
-    // FT245 byte interface (pull-based via RX FIFO)
+    // FT245 / USB Bulk byte interface (pull-based via RX FIFO)
+    input wire ft_bus_reset,
     input wire ft_rx_data_available,
     input wire [7:0] ft_rx_data,
     output reg ft_rx_pop,
@@ -166,9 +169,13 @@ module host_protocol(
 
     reg [22:0] addr;       // 23-bit burst address
     reg [15:0] len;        // 16-bit burst count (v3: 2 header bytes)
+    reg [15:0] write_rx_len; // Remaining RAMWRITE bursts to receive from RX FIFO
 
     reg [2:0] read_state;
     reg [2:0] read_pos;
+    reg [63:0] read_tx_buf;
+    reg        read_tx_active;
+    reg [2:0]  read_tx_pos;
 
     reg [2:0] write_state;
     reg [2:0] write_pos;
@@ -243,7 +250,7 @@ module host_protocol(
 
     wire cmd_idle = !reply_pending && !stop_ack_pending && !profile_check_active &&
                     (cmd == CMD_NOP) && (in_count == 0) &&
-                    (read_state == 3'd0) && (write_state == 3'd0) &&
+                    (read_state == 3'd0) && !read_tx_active && (write_state == 3'd0) &&
                     !write_buf_full && (log_poll_state == 0);
 
     // SDRAM/configuration commands wait while SPI or accepted program work
@@ -290,9 +297,11 @@ module host_protocol(
     // within the FT245's ~22-cycle byte delivery).
     reg rx_hold;
     wire cmd_ungated = cmd == CMD_HOLDCTL || cmd == CMD_LOGCTL || cmd == CMD_TOCTOU;
+    wire fast_write_rx_ok = (FAST_USB_STREAM != 0) && (cmd == CMD_RAMWRITE) &&
+                            (in_count == 8'd6) && !write_buf_full && (write_rx_len != 16'd0);
     wire rx_waiting_for_byte = (in_count != 0) &&
                                (read_state == 3'd0) &&
-                               (write_state == 3'd0) &&
+                               ((write_state == 3'd0) || fast_write_rx_ok) &&
                                !write_buf_full &&
                                !profile_check_active &&
                                (log_poll_state == 3'd0);
@@ -340,7 +349,7 @@ module host_protocol(
     // multi-byte command's remaining bytes must not wait behind it.
     assign program_allowed = spi_csel_buf[1] && in_count == 0 &&
                              !profile_check_active &&
-                             read_state == 0 && write_state == 0 &&
+                             read_state == 0 && !read_tx_active && write_state == 0 &&
                              !write_buf_full && host_access_cmd == 0 &&
                              !sdram_cmd_busy && !sdram_read_busy;
     assign sdram_access_cmd = host_access_cmd;
@@ -507,9 +516,13 @@ module host_protocol(
             serial_idle_expired_q <= 0;
             addr <= 0;
             len <= 0;
+            write_rx_len <= 0;
 
             read_state <= 0;
             read_pos <= 0;
+            read_tx_buf <= 64'd0;
+            read_tx_active <= 1'b0;
+            read_tx_pos <= 3'd0;
 
             write_state <= 0;
             write_pos <= 0;
@@ -621,10 +634,14 @@ module host_protocol(
             else if (uart_tx_wait != 2'd0)
                 uart_tx_wait <= uart_tx_wait - 2'd1;
 
-            if (txd_strobe_buf && txd_port_buf)
-                ft_tx_wait <= 2'd2;
-            else if (ft_tx_wait != 2'd0)
-                ft_tx_wait <= ft_tx_wait - 2'd1;
+            if (FAST_USB_STREAM == 0) begin
+                if (txd_strobe_buf && txd_port_buf)
+                    ft_tx_wait <= 2'd2;
+                else if (ft_tx_wait != 2'd0)
+                    ft_tx_wait <= ft_tx_wait - 2'd1;
+            end else begin
+                ft_tx_wait <= 2'd0;
+            end
 
             // Route TX using the byte's latched destination port so a
             // subsequent command on the other port cannot hijack it.
@@ -639,6 +656,40 @@ module host_protocol(
             end else begin
                 txd_strobe    <= 1'b0;
                 ft_txd_strobe <= 1'b0;
+            end
+
+            // Abort any active USB/FT245 session command on USB bus reset or
+            // SET_CONFIGURATION (after retiring any accepted DDR operation),
+            // without disturbing UART or SPI state.
+            if ((FAST_USB_STREAM != 0) && ft_bus_reset) begin
+                read_tx_active <= 1'b0;
+                read_tx_pos    <= 3'd0;
+                if (active_port) begin
+                    cmd            <= CMD_NOP;
+                    in_count       <= 8'd0;
+                    read_state     <= 3'd0;
+                    read_pos       <= 3'd0;
+                    write_state    <= 3'd0;
+                    write_pos      <= 3'd0;
+                    write_buf_full <= 1'b0;
+                    write_rx_len   <= 16'd0;
+                    log_poll_state <= 3'd0;
+                    if (reply_port)
+                        reply_pending <= 1'b0;
+                end
+            end
+
+            // Overlapped 1-byte/cycle RAMREAD TX shifter for FAST_USB_STREAM:
+            // drains read_tx_buf into usb_tx_fifo while DDR3 fetches the next 64-bit burst.
+            if ((FAST_USB_STREAM != 0) && !ft_bus_reset && read_tx_active && ft_txd_ready && !txd_strobe_buf && !reply_pending) begin
+                ft_txd_strobe <= 1'b1;
+                ft_txd_data   <= read_tx_buf[read_tx_pos*8 +: 8];
+                if (read_tx_pos == 3'd7) begin
+                    read_tx_active <= 1'b0;
+                    read_tx_pos    <= 3'd0;
+                end else begin
+                    read_tx_pos <= read_tx_pos + 3'd1;
+                end
             end
 
             // Pull-based RX mux (see ft_rx_take/uart_rx_take): FT245 first
@@ -1274,6 +1325,7 @@ module host_protocol(
                         end
                         else if (in_count == 8'd5) begin
                             len[7:0] <= rxd_data_buf;
+                            write_rx_len <= {len[15:8], rxd_data_buf};
                             if (len[15:8] == 8'd0 && rxd_data_buf == 8'd0) begin
                                 // Reject zero-length transfers before starting
                                 // SDRAM work. RAMREAD emits nothing into its
@@ -1289,7 +1341,7 @@ module host_protocol(
                             else begin
                                 in_count <= 8'd6;
                                 if (cmd == CMD_RAMREAD)
-                                    read_state <= 3'd1;
+                                    read_state <= (FAST_USB_STREAM != 0) ? 3'd2 : 3'd1;
                             end
                         end
                         else if (cmd == CMD_RAMWRITE) begin
@@ -1297,6 +1349,8 @@ module host_protocol(
                             if (write_pos == 3'd7) begin
                                 write_buf_full <= 1'b1;
                                 write_pos <= 3'd0;
+                                if (write_rx_len != 16'd0)
+                                    write_rx_len <= write_rx_len - 16'd1;
                             end
                             else begin
                                 write_pos <= write_pos + 1'b1;
@@ -1319,25 +1373,45 @@ module host_protocol(
                             read_state <= 3;
                         end
                         else if ((read_state == 3) && !sdram_busy && !reply_pending) begin
-                            reply_pending <= 1'b1;
-                            reply_port <= active_port;
-                            reply_data <= sdram_read_buffer[read_pos*8 +: 8];
-
-                            if (read_pos == 7) begin
-                                if (len == 1) begin
-                                    read_state <= 0;
-                                    in_count <= 0;
-                                    cmd <= CMD_NOP;
-                                end
-                                else begin
-                                    addr <= addr + 1;
-                                    len <= len - 1;
-                                    read_state <= 1;
-                                    read_pos <= 0;
+                            if ((FAST_USB_STREAM != 0) && active_port) begin
+                                // Latch 64-bit burst into read_tx_buf and immediately start next DDR3 fetch
+                                if (!read_tx_active) begin
+                                    read_tx_buf    <= sdram_read_buffer;
+                                    read_tx_active <= 1'b1;
+                                    read_tx_pos    <= 3'd0;
+                                    if (len == 1) begin
+                                        read_state <= 0;
+                                        in_count <= 0;
+                                        cmd <= CMD_NOP;
+                                    end
+                                    else begin
+                                        addr <= addr + 1;
+                                        len <= len - 1;
+                                        read_state <= 2;
+                                    end
                                 end
                             end
-                            else
-                                read_pos <= read_pos + 1;
+                            else begin
+                                reply_pending <= 1'b1;
+                                reply_port <= active_port;
+                                reply_data <= sdram_read_buffer[read_pos*8 +: 8];
+
+                                if (read_pos == 7) begin
+                                    if (len == 1) begin
+                                        read_state <= 0;
+                                        in_count <= 0;
+                                        cmd <= CMD_NOP;
+                                    end
+                                    else begin
+                                        addr <= addr + 1;
+                                        len <= len - 1;
+                                        read_state <= (FAST_USB_STREAM != 0) ? 3'd2 : 3'd1;
+                                        read_pos <= 0;
+                                    end
+                                end
+                                else
+                                    read_pos <= read_pos + 1;
+                            end
                         end
                     end
                     else if (write_state != 3'd0) begin
@@ -1362,7 +1436,8 @@ module host_protocol(
                                 cmd <= CMD_NOP;
                             end
                             else begin
-                                write_buf_full <= 0;
+                                if (FAST_USB_STREAM == 0)
+                                    write_buf_full <= 0;
                                 write_state <= 0;
                                 addr <= addr + 1;
                                 len <= len - 1;
@@ -1371,7 +1446,12 @@ module host_protocol(
                     end
                     else if (write_buf_full && !sdram_busy) begin
                         host_write_data <= write_buffer;
-                        write_state <= 3'd1;
+                        if (FAST_USB_STREAM != 0) begin
+                            write_buf_full <= 1'b0;
+                            write_state <= 3'd2;
+                        end else begin
+                            write_state <= 3'd1;
+                        end
                     end
                 end
             end

@@ -1,13 +1,16 @@
 // Composition of independent host protocol and SPI program/RMW clients.
 // SDRAM client ownership and acceptance routing live in sdram_client_mux.
 `default_nettype none
-module glue(
+module glue #(
+    parameter integer FAST_USB_STREAM = 0
+) (
     input wire clk, reset,
     input wire rxd_strobe,
     input wire [7:0] rxd_data,
     input wire txd_ready,
     output wire txd_strobe,
     output wire [7:0] txd_data,
+    input wire ft_bus_reset,
     input wire ft_rx_data_available,
     input wire [7:0] ft_rx_data,
     output wire ft_rx_pop,
@@ -82,9 +85,10 @@ module glue(
     wire host_inhibit, program_inhibit, host_accept, program_accept;
     wire busy = sdram_access_cmd != 0 || sdram_cmd_busy || sdram_read_busy;
 
-    host_protocol host_i(
+    host_protocol #(.FAST_USB_STREAM(FAST_USB_STREAM)) host_i(
         .clk(clk), .reset(reset), .rxd_strobe(rxd_strobe), .rxd_data(rxd_data),
         .txd_ready(txd_ready), .txd_strobe(txd_strobe), .txd_data(txd_data),
+        .ft_bus_reset(ft_bus_reset),
         .ft_rx_data_available(ft_rx_data_available), .ft_rx_data(ft_rx_data),
         .ft_rx_pop(ft_rx_pop), .ft_txd_ready(ft_txd_ready),
         .ft_txd_strobe(ft_txd_strobe), .ft_txd_data(ft_txd_data),

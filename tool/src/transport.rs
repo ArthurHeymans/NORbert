@@ -28,7 +28,11 @@ impl FlashDevice {
 
     #[cfg(feature = "ftdi")]
     pub(crate) fn open_usb_bulk(serial: Option<&str>) -> Result<Self> {
-        Self::new(UsbBulkTransport::open(serial)?, ConnectionKind::Ft245, None)
+        Self::new(
+            UsbBulkTransport::open(serial)?,
+            ConnectionKind::UsbBulk,
+            None,
+        )
     }
 }
 
@@ -314,19 +318,70 @@ impl UsbBulkTransport {
 }
 
 #[cfg(feature = "ftdi")]
+impl UsbBulkTransport {
+    fn cancel_and_drain_out(&mut self) {
+        self.ep_out.cancel_all();
+        while self.ep_out.pending() > 0 {
+            if self
+                .ep_out
+                .wait_next_complete(Duration::from_millis(500))
+                .is_none()
+            {
+                break;
+            }
+        }
+    }
+
+    fn cancel_and_drain_in(&mut self) {
+        self.ep_in.cancel_all();
+        while self.ep_in.pending() > 0 {
+            if self
+                .ep_in
+                .wait_next_complete(Duration::from_millis(500))
+                .is_none()
+            {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ftdi")]
 #[maybe_async::maybe_async(?Send)]
 impl Transport for UsbBulkTransport {
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
-        for chunk in data.chunks(16_384) {
-            let buf = nusb::transfer::Buffer::from(chunk.to_vec());
-            let comp = self.ep_out.transfer_blocking(buf, Duration::from_secs(5));
-            comp.status
-                .map_err(|e| anyhow!("USB Bulk OUT failed: {e}"))?;
-            if comp.actual_len != chunk.len() {
+        const URB_SIZE: usize = 65_536;
+        const MAX_IN_FLIGHT: usize = 4;
+
+        let mut chunks = data.chunks(URB_SIZE);
+
+        loop {
+            while self.ep_out.pending() < MAX_IN_FLIGHT {
+                if let Some(chunk) = chunks.next() {
+                    let mut buf = self.ep_out.allocate(chunk.len());
+                    buf.extend_from_slice(chunk);
+                    self.ep_out.submit(buf);
+                } else {
+                    break;
+                }
+            }
+            if self.ep_out.pending() == 0 {
+                break;
+            }
+            let Some(comp) = self.ep_out.wait_next_complete(Duration::from_secs(5)) else {
+                self.cancel_and_drain_out();
+                bail!("USB Bulk OUT timed out");
+            };
+            if let Err(e) = comp.status {
+                self.cancel_and_drain_out();
+                return Err(anyhow!("USB Bulk OUT failed: {e}"));
+            }
+            if comp.actual_len != comp.buffer.len() {
+                self.cancel_and_drain_out();
                 bail!(
                     "Short USB Bulk OUT transfer: wrote {} of {} bytes",
                     comp.actual_len,
-                    chunk.len()
+                    comp.buffer.len()
                 );
             }
         }
@@ -344,8 +399,66 @@ impl Transport for UsbBulkTransport {
 
         // Round request up to actual endpoint max packet size (512 HS / 64 FS)
         let mps = self.ep_in.max_packet_size().max(64);
+        const URB_SIZE: usize = 65_536;
+        const MAX_IN_FLIGHT: usize = 4;
+
+        // Pipeline multiple 64 KiB URBs for large block reads so xHCI keeps streaming.
+        // Never cancel in-flight URBs on a mid-stream short packet (the FPGA's 3 us
+        // flush timer can emit a short packet during a DDR3 refresh pause); instead,
+        // consume completions in submission order and replenish based on actual bytes
+        // received so zero ACKed bytes are ever lost.
+        if buffer.len() >= URB_SIZE {
+            let mut in_flight_bytes: usize = 0;
+            let mut written: usize = 0;
+
+            while written < buffer.len() {
+                while self.ep_in.pending() < MAX_IN_FLIGHT
+                    && (written + in_flight_bytes) < buffer.len()
+                {
+                    let rem = buffer.len() - (written + in_flight_bytes);
+                    let req = rem.min(URB_SIZE).div_ceil(mps) * mps;
+                    self.ep_in.submit(self.ep_in.allocate(req));
+                    in_flight_bytes += req;
+                }
+                if self.ep_in.pending() == 0 {
+                    break;
+                }
+                let Some(comp) = self.ep_in.wait_next_complete(Duration::from_secs(5)) else {
+                    self.cancel_and_drain_in();
+                    bail!("USB Bulk IN timed out");
+                };
+                in_flight_bytes = in_flight_bytes.saturating_sub(comp.buffer.requested_len());
+                if let Err(e) = comp.status {
+                    self.cancel_and_drain_in();
+                    return Err(anyhow!("USB Bulk IN failed: {e}"));
+                }
+                let got = &comp.buffer[..comp.actual_len];
+                let copy = got.len().min(buffer.len() - written);
+                buffer[written..written + copy].copy_from_slice(&got[..copy]);
+                written += copy;
+                if got.len() > copy {
+                    self.pending.extend(&got[copy..]);
+                }
+            }
+            // Drain any leftover in-flight URBs (only possible if a short packet
+            // caused replenishment beyond exact buffer.len()), preserving all bytes.
+            if self.ep_in.pending() > 0 {
+                self.ep_in.cancel_all();
+                while self.ep_in.pending() > 0 {
+                    let Some(rem_comp) = self.ep_in.wait_next_complete(Duration::from_millis(500))
+                    else {
+                        break;
+                    };
+                    if rem_comp.actual_len > 0 {
+                        self.pending.extend(&rem_comp.buffer[..rem_comp.actual_len]);
+                    }
+                }
+            }
+            return Ok(written);
+        }
+
         let req_len = buffer.len().max(mps).div_ceil(mps) * mps;
-        let buf = nusb::transfer::Buffer::new(req_len);
+        let buf = self.ep_in.allocate(req_len);
         let comp = self.ep_in.transfer_blocking(buf, Duration::from_secs(5));
         comp.status
             .map_err(|e| anyhow!("USB Bulk IN failed: {e}"))?;

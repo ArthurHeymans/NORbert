@@ -16,8 +16,9 @@ module ddr3_bridge_tb;
 
     wire        ddr_rd, ddr_wr, ddr_refresh, ddr_act, ddr_rd_open, ddr_auto_pre, ddr_pre;
     wire [25:0] ddr_addr;
-    wire [15:0] ddr_din16;
-    reg  [31:0] ddr_dout32 = 32'd0;
+    wire [63:0] ddr_din64;
+    reg  [63:0] ddr_dout64 = 64'd0;
+    reg         ddr_data_ready_lo = 0;
     reg         ddr_data_ready = 0;
     reg         ddr_busy = 0;
     reg         ddr_row_open = 0;
@@ -48,8 +49,8 @@ module ddr3_bridge_tb;
         .reset(reset),
         .ddr_rd(ddr_rd), .ddr_wr(ddr_wr), .ddr_refresh(ddr_refresh),
         .ddr_act(ddr_act), .ddr_rd_open(ddr_rd_open), .ddr_auto_pre(ddr_auto_pre),
-        .ddr_pre(ddr_pre), .ddr_addr(ddr_addr), .ddr_din16(ddr_din16),
-        .ddr_dout32(ddr_dout32), .ddr_data_ready(ddr_data_ready),
+        .ddr_pre(ddr_pre), .ddr_addr(ddr_addr), .ddr_din64(ddr_din64),
+        .ddr_dout64(ddr_dout64), .ddr_data_ready_lo(ddr_data_ready_lo), .ddr_data_ready(ddr_data_ready),
         .ddr_busy(ddr_busy), .ddr_row_open(ddr_row_open), .ddr_init_done(ddr_init_done),
         .spi_active(spi_active), .spi_activity_toggle(1'b0),
         .spi_inhibit_refresh(spi_inhibit_refresh),
@@ -77,35 +78,44 @@ module ddr3_bridge_tb;
     // 16-bit word DDR3 behavioral model (returns 4 words = 64 bits on one BL8 READ)
     reg [15:0] mem [0:1023];
     integer i, ref_count = 0, rd_open_count = 0;
-    reg [3:0] ddr_cnt = 0;
+    reg [4:0] ddr_cnt = 0;
     reg [2:0] ddr_op  = 0;
     reg [9:0] ddr_waddr = 0;
     reg       ddr_ap = 0;
 
     always @(posedge clk) begin
-        ddr_data_ready <= 0;
+        ddr_data_ready_lo <= 0;
+        ddr_data_ready    <= 0;
         if (!ddr_busy) begin
             if (ddr_rd) begin
-                ddr_busy <= 1; ddr_op <= 1; ddr_cnt <= 8; ddr_waddr <= ddr_addr[9:0];
+                ddr_busy <= 1; ddr_op <= 1; ddr_cnt <= 17; ddr_waddr <= ddr_addr[9:0];
             end else if (ddr_wr) begin
-                ddr_busy <= 1; ddr_op <= 2; ddr_cnt <= 5;
-                mem[ddr_addr[9:0]] <= ddr_din16;
+                ddr_busy <= 1; ddr_op <= 2; ddr_cnt <= 7;
+                mem[ddr_addr[9:0] + 10'd0] <= ddr_din64[15:0];
+                mem[ddr_addr[9:0] + 10'd1] <= ddr_din64[31:16];
+                mem[ddr_addr[9:0] + 10'd2] <= ddr_din64[47:32];
+                mem[ddr_addr[9:0] + 10'd3] <= ddr_din64[63:48];
             end else if (ddr_refresh) begin
                 ddr_busy <= 1; ddr_op <= 3; ddr_cnt <= 12;
                 ref_count <= ref_count + 1;
             end else if (ddr_act) begin
                 ddr_busy <= 1; ddr_op <= 4; ddr_cnt <= 2;
             end else if (ddr_rd_open) begin
-                ddr_busy <= 1; ddr_op <= 5; ddr_cnt <= 7; ddr_waddr <= ddr_addr[9:0]; ddr_ap <= ddr_auto_pre;
+                ddr_busy <= 1; ddr_op <= 5; ddr_cnt <= 15; ddr_waddr <= ddr_addr[9:0]; ddr_ap <= ddr_auto_pre;
                 rd_open_count <= rd_open_count + 1;
             end else if (ddr_pre) begin
                 ddr_busy <= 1; ddr_op <= 6; ddr_cnt <= 2;
             end
         end else begin
+            // Model early lower-32b strobe at cycle 7 (READ_OPEN) / cycle 9 (READ)
+            if ((ddr_op == 5 && ddr_cnt == 9) || (ddr_op == 1 && ddr_cnt == 9)) begin
+                ddr_dout64[31:0]  <= {mem[ddr_waddr + 10'd1], mem[ddr_waddr]};
+                ddr_data_ready_lo <= 1;
+            end
             if (ddr_cnt == 1) begin
                 ddr_busy <= 0;
                 if (ddr_op == 1 || ddr_op == 5) begin
-                    ddr_dout32     <= {mem[ddr_waddr + 10'd1], mem[ddr_waddr]};
+                    ddr_dout64     <= {mem[ddr_waddr + 10'd3], mem[ddr_waddr + 10'd2], mem[ddr_waddr + 10'd1], mem[ddr_waddr]};
                     ddr_data_ready <= 1;
                     if (ddr_op == 1 || ddr_ap) ddr_row_open <= 0;
                 end else if (ddr_op == 4) begin

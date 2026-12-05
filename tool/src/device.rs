@@ -22,6 +22,8 @@ pub(crate) const UART_BAUD_RATE: u32 = 2_000_000;
 // protocol requests at or below the largest size that passes stress tests.
 #[cfg(any(feature = "ftdi", feature = "wasm", test))]
 const FT245_READ_BLOCK_SIZE: usize = 16_384;
+#[cfg(any(feature = "ftdi", feature = "wasm", test))]
+const USB_BULK_BLOCK_SIZE: usize = 262_144;
 
 // UART reads must complete inside the SDRAM refresh window. At 2 Mbaud a
 // 4 KiB read takes about 20 ms, leaving adequate margin.
@@ -33,6 +35,8 @@ pub(crate) const SDRAM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) enum ConnectionKind {
     #[cfg(any(feature = "ftdi", feature = "wasm", test))]
     Ft245,
+    #[cfg(any(feature = "ftdi", feature = "wasm", test))]
+    UsbBulk,
     Uart,
 }
 
@@ -41,7 +45,17 @@ impl ConnectionKind {
         match self {
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::Ft245 => FT245_READ_BLOCK_SIZE,
+            #[cfg(any(feature = "ftdi", feature = "wasm", test))]
+            Self::UsbBulk => USB_BULK_BLOCK_SIZE,
             Self::Uart => UART_READ_BLOCK_SIZE,
+        }
+    }
+
+    fn write_block_size(self) -> usize {
+        match self {
+            #[cfg(any(feature = "ftdi", feature = "wasm", test))]
+            Self::UsbBulk => USB_BULK_BLOCK_SIZE,
+            _ => MAX_WRITE_BLOCK_SIZE,
         }
     }
 }
@@ -86,6 +100,7 @@ pub(crate) trait Transport {
 pub(crate) struct FlashDevice {
     transport: Box<dyn Transport>,
     read_block_size: usize,
+    write_block_size: usize,
     capabilities: Option<ProtocolCapabilities>,
 }
 
@@ -126,6 +141,7 @@ impl FlashDevice {
         Ok(Self {
             transport: Box::new(transport),
             read_block_size: connection.read_block_size(),
+            write_block_size: connection.write_block_size(),
             capabilities,
         })
     }
@@ -438,7 +454,7 @@ impl FlashDevice {
         let bytes_after_initial = data.len() - initial_bytes;
         let aligned_bytes = bytes_after_initial / 8 * 8;
         let total_operations = usize::from(initial_bytes != 0)
-            + aligned_bytes.div_ceil(MAX_WRITE_BLOCK_SIZE)
+            + aligned_bytes.div_ceil(self.write_block_size)
             + usize::from(bytes_after_initial != aligned_bytes);
 
         if start_offset != 0 {
@@ -454,7 +470,7 @@ impl FlashDevice {
         }
 
         while remaining.len() >= 8 {
-            let count = MAX_WRITE_BLOCK_SIZE.min(remaining.len() / 8 * 8);
+            let count = self.write_block_size.min(remaining.len() / 8 * 8);
             self.write_block(current_address, &remaining[..count])
                 .await
                 .with_context(|| {
@@ -702,11 +718,14 @@ impl FlashDevice {
 
     async fn read_block(&mut self, address: u32, length: usize) -> Result<Vec<u8>> {
         if length == 0
-            || length > MAX_WRITE_BLOCK_SIZE
+            || length > self.read_block_size
             || !address.is_multiple_of(8)
             || !length.is_multiple_of(8)
         {
-            bail!("read block must be 8-byte aligned and at most {MAX_WRITE_BLOCK_SIZE} bytes");
+            bail!(
+                "read block must be 8-byte aligned and at most {} bytes",
+                self.read_block_size
+            );
         }
         validate_sdram_range(address, length, "read")?;
         let header = RamHeader::read(address / 8, (length / 8) as u16)
@@ -719,11 +738,14 @@ impl FlashDevice {
 
     async fn write_block(&mut self, address: u32, data: &[u8]) -> Result<()> {
         if data.is_empty()
-            || data.len() > MAX_WRITE_BLOCK_SIZE
+            || data.len() > self.write_block_size
             || !address.is_multiple_of(8)
             || !data.len().is_multiple_of(8)
         {
-            bail!("write block must be 8-byte aligned and at most {MAX_WRITE_BLOCK_SIZE} bytes");
+            bail!(
+                "write block must be 8-byte aligned and at most {} bytes",
+                self.write_block_size
+            );
         }
         validate_sdram_range(address, data.len(), "write")?;
         let header = RamHeader::write(address / 8, (data.len() / 8) as u16)

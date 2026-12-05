@@ -53,7 +53,7 @@ module ulpi_usb2_tb;
         .rx_valid(rx_valid),
         .rx_data(rx_data),
         .rx_ready(1'b1),
-        .rx_fifo_free(11'd1024),
+        .rx_fifo_free(12'd2048),
         .tx_valid(tx_valid),
         .tx_data(tx_data),
         .tx_ready(tx_ready)
@@ -280,12 +280,13 @@ module ulpi_usb2_tb;
         end
 
         // 7. EP1 IN Bulk: push 2 bytes [0x09, 0x80] into TX and read back on EP1 IN
+        //    Wait past SIM_FAST IN_FLUSH_CYCLES (4) so the short packet is sealed.
         tx_valid <= 1; tx_data <= 8'h09;
         wait (tx_ready); @(posedge ulpi_clk);
         tx_data <= 8'h80;
         wait (tx_ready); @(posedge ulpi_clk);
         tx_valid <= 0;
-        repeat (3) @(posedge ulpi_clk);
+        repeat (8) @(posedge ulpi_clk);
 
         send_token(4'h9, 7'd5, 4'd1); // IN EP1
         recv_fpga_pkt();
