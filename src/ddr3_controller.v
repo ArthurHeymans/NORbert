@@ -4,8 +4,8 @@
 // (1Gb = 128MB, x16, 8 banks x 8192 rows x 1024 cols), extended for NORbert:
 //   - Split ACTIVATE / READ_OPEN / PRECHARGE (with tRAS enforcement) to hide
 //     tRCD during SPI address reception.
-//   - 32-bit BL8 reads (dout32 = {dq_in[1], dq_in[0]}) and 16-bit BC4 writes
-//     (din16), two reads per 64-bit NORbert burst with progressive beat publish.
+//   - 64-bit BL8 reads (2x 32-bit back-to-back with early data_ready_lo for
+//     progressive SPI beat publish) and single-shot 64-bit BC4 writes (din64).
 //   - Per-lane write leveling, read calibration, and fail-closed boot-time
 //     write-phase auto-training (WRITE_TRAIN).
 //   - JEDEC-compliant tRFC = 12 pclk (120 ns) for 1Gb DDR3 auto-refresh.
@@ -60,10 +60,11 @@ module ddr3_controller #(
     input  wire                   auto_pre,  // 1: auto-precharge after rd_open (-> IDLE), 0: stay ROW_OPEN
     input  wire                   pre,       // PRECHARGE open bank -> IDLE
 
-    input  wire [BANK_WIDTH+ROW_WIDTH+COL_WIDTH-1:0] addr, // 16-bit word address
-    input  wire [15:0]            din16,     // 16-bit word input (BC4 single-word write)
+    input  wire [BANK_WIDTH+ROW_WIDTH+COL_WIDTH-1:0] addr, // 16-bit word address (BC4 aligned for wr)
+    input  wire [63:0]            din64,     // 64-bit (4 x 16-bit) BC4 burst write data
 
-    output wire [31:0]            dout32,    // 2 x 16-bit words: {word(addr+1), word(addr)}
+    output wire [63:0]            dout64,       // 4 x 16-bit words from BL8: {w(addr+3..2), w(addr+1..0)}
+    output reg                    data_ready_lo = 1'b0, // Early lower-32b strobe (for progressive SPI publish)
     output reg                    data_ready = 1'b0,
     output reg                    busy       = 1'b1,
     output wire                   row_open,  // 1 when in ROW_OPEN and ready for rd_open/pre
@@ -135,14 +136,15 @@ module ddr3_controller #(
     assign fclk_top  = fclk;
     assign fclk_left = fclk;
 `else
+    // Per Gowin UG286 Table 4-1, DHCEN.CE is active-low (CE=0 passes CLKIN, CE=1 stops HCLK).
     DHCEN u_dhcen_top (
         .CLKIN(fclk),
-        .CE(hclk_en),
+        .CE(~hclk_en),
         .CLKOUT(fclk_top)
     );
     DHCEN u_dhcen_left (
         .CLKIN(fclk),
-        .CE(hclk_en),
+        .CE(~hclk_en),
         .CLKOUT(fclk_left)
     );
 `endif
@@ -170,8 +172,11 @@ module ddr3_controller #(
     reg [ROW_WIDTH-1:0] A    [0:3];
     reg [2:0]           BA   [0:3];
 
-    // 2 consecutive 16-bit words from IDES8_MEM FIFO[0]: {word(addr+1), word(addr)}
-    assign dout32 = {dq_in[1], dq_in[0]};
+    // 64-bit BL8 read output:
+    //   - On data_ready_lo (early lower-32b strobe): {dq_in[1], dq_in[0]} holds lower 32 bits
+    //   - On data_ready (full 64-bit strobe):        {dq_in[1], dq_in[0], dout64_lo} holds all 64 bits
+    reg [31:0] dout64_lo = 32'd0;
+    assign dout64 = {dq_in[1], dq_in[0], data_ready_lo ? {dq_in[1], dq_in[0]} : dout64_lo};
 
     // FSM states
     localparam [3:0]
@@ -202,7 +207,7 @@ module ddr3_controller #(
     reg [BANK_WIDTH+ROW_WIDTH+COL_WIDTH-1:0] addr_q = 0;
     reg [2:0]  open_bank = 3'd0;
     reg        rd_open_auto_pre = 1'b0;
-    reg [15:0] din_q = 16'd0;
+    reg [63:0] din64_q = 64'd0;
 
     assign row_open  = (state == ROW_OPEN) && !busy;
     assign init_done = wtrain_ok0 && wtrain_ok1 && wtrain_done;
@@ -309,8 +314,9 @@ module ddr3_controller #(
             dqs_oen1   <= 4'b1111;
             dq_oen0    <= 4'b1111;
             dq_oen1    <= 4'b1111;
-            dqs_hold   <= 1'b0;
-            data_ready <= 1'b0;
+            dqs_hold      <= 1'b0;
+            data_ready_lo <= 1'b0;
+            data_ready    <= 1'b0;
 
             case (state)
                 RST_WAIT: begin
@@ -388,7 +394,7 @@ module ddr3_controller #(
                         A[3]  <= addr[ROW_WIDTH+COL_WIDTH-1 : COL_WIDTH];
                         addr_q    <= addr;
                         open_bank <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
-                        din_q     <= din16;
+                        din64_q   <= din64;
                         cycle     <= 5'd1;
                         busy      <= 1'b1;
                         if (rd) begin
@@ -429,18 +435,19 @@ module ddr3_controller #(
                     if (ras_cnt != 3'd4)
                         ras_cnt <= ras_cnt + 3'd1;
                     if (rd_open) begin
-                        // Issue READ on slot 2 (drive A/BA across all 4 NOP-padded slots for wide CK margin)
+                        // Issue lower-32b READ on slot 2 (drive A/BA across all 4 NOP-padded slots)
                         {nRAS[2], nCAS[2], nWE[2]} <= CMD_Read;
                         BA[0] <= open_bank; BA[1] <= open_bank; BA[2] <= open_bank; BA[3] <= open_bank;
-                        A[0]  <= {1'b1, 1'b0, auto_pre, addr[COL_WIDTH-1:0]};
-                        A[1]  <= {1'b1, 1'b0, auto_pre, addr[COL_WIDTH-1:0]};
-                        A[2]  <= {1'b1, 1'b0, auto_pre, addr[COL_WIDTH-1:0]};
-                        A[3]  <= {1'b1, 1'b0, auto_pre, addr[COL_WIDTH-1:0]};
+                        A[0]  <= {1'b1, 1'b0, 1'b0, addr[COL_WIDTH-1:0]};
+                        A[1]  <= {1'b1, 1'b0, 1'b0, addr[COL_WIDTH-1:0]};
+                        A[2]  <= {1'b1, 1'b0, 1'b0, addr[COL_WIDTH-1:0]};
+                        A[3]  <= {1'b1, 1'b0, 1'b0, addr[COL_WIDTH-1:0]};
+                        addr_q           <= addr;
                         rd_open_auto_pre <= auto_pre;
-                        dqs_hold   <= 1'b1;
-                        busy       <= 1'b1;
-                        cycle      <= 5'd1;
-                        state      <= READ_OPEN;
+                        dqs_hold         <= 1'b1;
+                        busy             <= 1'b1;
+                        cycle            <= 5'd1;
+                        state            <= READ_OPEN;
                     end else if (pre) begin
                         busy <= 1'b1;
                         if (ras_cnt >= 3'd4) begin
@@ -472,20 +479,32 @@ module ddr3_controller #(
                 end
 
                 // ---------------------------------------------------------
-                // READ_OPEN: 7 pclk from rd_open to data_ready
+                // READ_OPEN: back-to-back lower-32b (c0) + upper-32b (c8)
+                //            returns full 64 bits in 15 pclk (50+ MB/s)
                 // ---------------------------------------------------------
                 READ_OPEN: begin
                     if (ras_cnt != 3'd4)
                         ras_cnt <= ras_cnt + 3'd1;
-                    if (cycle == 5'd1) begin
+                    if (cycle == 5'd1 || cycle == 5'd9) begin
                         dqs_hold <= 1'b1;
                     end
-                    if (cycle == 5'((RCD + CAS + SERDES)/4)) begin // cycle 7 (matches READ cycle 8)
-                        data_ready <= 1'b1;
+                    if (cycle == 5'd7) begin
+                        data_ready_lo <= 1'b1;
                     end
-                    if (cycle == 5'((RCD + CAS + SERDES)/4 + 1)) begin // cycle 8
-                        busy  <= 1'b0;
-                        state <= rd_open_auto_pre ? IDLE : ROW_OPEN;
+                    if (cycle == 5'd8) begin
+                        dout64_lo <= {dq_in[1], dq_in[0]};
+                        {nRAS[2], nCAS[2], nWE[2]} <= CMD_Read;
+                        BA[0] <= open_bank; BA[1] <= open_bank; BA[2] <= open_bank; BA[3] <= open_bank;
+                        A[0]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
+                        A[1]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
+                        A[2]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
+                        A[3]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
+                        dqs_hold <= 1'b1;
+                    end
+                    if (cycle == 5'd15) begin
+                        data_ready <= 1'b1;
+                        busy       <= 1'b0;
+                        state      <= rd_open_auto_pre ? IDLE : ROW_OPEN;
                     end
                 end
 
@@ -498,7 +517,8 @@ module ddr3_controller #(
                 end
 
                 // ---------------------------------------------------------
-                // Full READ (ACTIVATE on c0.s2 + BL8 READ on c2.s2 + AP)
+                // Full READ (ACTIVATE on c0.s2 + lower-32b READ on c2.s2 +
+                //            upper-32b READ+AP on c9.s2 when wtrain_done)
                 // ---------------------------------------------------------
                 READ: begin
                     if (cycle == 5'(RCD/4 + 1)) begin // cycle 2 (8 nCK after ACTIVATE)
@@ -507,18 +527,27 @@ module ddr3_controller #(
                         BA[1] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
                         BA[2] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
                         BA[3] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
-                        A[0]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:0]}; // BL8 + auto-precharge
-                        A[1]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:0]};
-                        A[2]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:0]};
-                        A[3]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:0]};
+                        A[0]  <= {1'b1, 1'b0, !wtrain_done, addr_q[COL_WIDTH-1:0]};
+                        A[1]  <= {1'b1, 1'b0, !wtrain_done, addr_q[COL_WIDTH-1:0]};
+                        A[2]  <= {1'b1, 1'b0, !wtrain_done, addr_q[COL_WIDTH-1:0]};
+                        A[3]  <= {1'b1, 1'b0, !wtrain_done, addr_q[COL_WIDTH-1:0]};
                         dqs_hold <= 1'b1;
                     end else if (cycle == 5'((RCD + CAS + SERDES)/4 + 2)) begin // cycle 9
                         if (wtrain_done)
-                            data_ready <= 1'b1;
+                            data_ready_lo <= 1'b1;
                     end else if (cycle == 5'((RCD + CAS + SERDES)/4 + 3)) begin // cycle 10
                         if (wtrain_done) begin
-                            busy  <= 1'b0;
-                            state <= IDLE;
+                            dout64_lo <= {dq_in[1], dq_in[0]};
+                            {nRAS[RCD%4], nCAS[RCD%4], nWE[RCD%4]} <= CMD_Read;
+                            BA[0] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                            BA[1] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                            BA[2] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                            BA[3] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                            A[0]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
+                            A[1]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
+                            A[2]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
+                            A[3]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
+                            dqs_hold <= 1'b1;
                         end else begin
                             if (wtrain_step == 3'd4) begin
                                 wtrain_pass0[0] <= (dq_in[0][7:0]  == (8'h11 ^ {wtrain_tries[2:0], 5'b0}) &&
@@ -535,6 +564,12 @@ module ddr3_controller #(
                             cycle       <= 5'd0;
                             state       <= WRITE_TRAIN;
                         end
+                    end else if (cycle == 5'd11 && wtrain_done) begin
+                        dqs_hold <= 1'b1;
+                    end else if (cycle == 5'd17 && wtrain_done) begin
+                        data_ready <= 1'b1;
+                        busy       <= 1'b0;
+                        state      <= IDLE;
                     end
                 end
 
@@ -562,27 +597,27 @@ module ddr3_controller #(
                             dqs_out0       <= 8'b1111_1010;
                             dqs_oen0       <= 4'b1100;
                             dq_out[4][7:0] <= 8'd0;
-                            dq_out[5][7:0] <= din_q[7:0];
-                            dq_out[6][7:0] <= din_q[7:0];
-                            dq_out[7][7:0] <= din_q[7:0];
+                            dq_out[5][7:0] <= din64_q[7:0];
+                            dq_out[6][7:0] <= din64_q[23:16];
+                            dq_out[7][7:0] <= din64_q[39:32];
                             dq_oen0        <= 4'b1100;
-                            dm_out0[5]     <= !(addr_q[1:0] == 2'b00);
-                            dm_out0[6]     <= !(addr_q[1:0] == 2'b01);
-                            dm_out0[7]     <= !(addr_q[1:0] == 2'b10);
+                            dm_out0[5]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b00);
+                            dm_out0[6]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b01);
+                            dm_out0[7]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b10);
                         end else if (wr_phase0 == 2'd1) begin
                             dqs_out0       <= 8'b1111_1110;
                             dqs_oen0       <= 4'b1110;
                             dq_out[4][7:0] <= 8'd0;
-                            dq_out[5][7:0] <= din_q[7:0];
-                            dq_out[6][7:0] <= din_q[7:0];
-                            dq_out[7][7:0] <= din_q[7:0];
+                            dq_out[5][7:0] <= 8'd0;
+                            dq_out[6][7:0] <= 8'd0;
+                            dq_out[7][7:0] <= din64_q[7:0];
                             dq_oen0        <= 4'b1100;
-                            dm_out0[7]     <= !(addr_q[1:0] == 2'b00);
+                            dm_out0[7]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b00);
                         end else begin
                             dqs_out0       <= 8'b1111_1111;
                             dqs_oen0       <= 4'b1111;
                             dq_out[6][7:0] <= 8'd0;
-                            dq_out[7][7:0] <= din_q[7:0];
+                            dq_out[7][7:0] <= 8'd0;
                             dq_oen0        <= 4'b1110;
                         end
 
@@ -591,27 +626,27 @@ module ddr3_controller #(
                             dqs_out1        <= 8'b1111_1010;
                             dqs_oen1        <= 4'b1100;
                             dq_out[4][15:8] <= 8'd0;
-                            dq_out[5][15:8] <= din_q[15:8];
-                            dq_out[6][15:8] <= din_q[15:8];
-                            dq_out[7][15:8] <= din_q[15:8];
+                            dq_out[5][15:8] <= din64_q[15:8];
+                            dq_out[6][15:8] <= din64_q[31:24];
+                            dq_out[7][15:8] <= din64_q[47:40];
                             dq_oen1         <= 4'b1100;
-                            dm_out1[5]      <= !(addr_q[1:0] == 2'b00);
-                            dm_out1[6]      <= !(addr_q[1:0] == 2'b01);
-                            dm_out1[7]      <= !(addr_q[1:0] == 2'b10);
+                            dm_out1[5]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b00);
+                            dm_out1[6]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b01);
+                            dm_out1[7]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b10);
                         end else if (wr_phase1 == 2'd1) begin
                             dqs_out1        <= 8'b1111_1110;
                             dqs_oen1        <= 4'b1110;
                             dq_out[4][15:8] <= 8'd0;
-                            dq_out[5][15:8] <= din_q[15:8];
-                            dq_out[6][15:8] <= din_q[15:8];
-                            dq_out[7][15:8] <= din_q[15:8];
+                            dq_out[5][15:8] <= 8'd0;
+                            dq_out[6][15:8] <= 8'd0;
+                            dq_out[7][15:8] <= din64_q[15:8];
                             dq_oen1         <= 4'b1100;
-                            dm_out1[7]      <= !(addr_q[1:0] == 2'b00);
+                            dm_out1[7]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b00);
                         end else begin
                             dqs_out1        <= 8'b1111_1111;
                             dqs_oen1        <= 4'b1111;
                             dq_out[6][15:8] <= 8'd0;
-                            dq_out[7][15:8] <= din_q[15:8];
+                            dq_out[7][15:8] <= 8'd0;
                             dq_oen1         <= 4'b1110;
                         end
                     end else if (cycle == 5'((RCD + CWL)/4 + 2)) begin // cycle 4
@@ -619,76 +654,76 @@ module ddr3_controller #(
                         if (wr_phase0 == 2'd0) begin
                             dqs_out0       <= 8'b1000_0000;
                             dqs_oen0       <= 4'b0111;
-                            dq_out[0][7:0] <= din_q[7:0];
-                            dq_out[1][7:0] <= din_q[7:0];
-                            dq_out[2][7:0] <= din_q[7:0];
+                            dq_out[0][7:0] <= din64_q[55:48];
+                            dq_out[1][7:0] <= 8'd0;
+                            dq_out[2][7:0] <= 8'd0;
                             dq_out[3][7:0] <= 8'd0;
                             dq_oen0        <= 4'b0011;
-                            dm_out0[0]     <= !(addr_q[1:0] == 2'b11);
+                            dm_out0[0]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b11);
                         end else if (wr_phase0 == 2'd1) begin
                             dqs_out0       <= 8'b1010_0000;
                             dqs_oen0       <= 4'b0011;
-                            dq_out[0][7:0] <= din_q[7:0];
-                            dq_out[1][7:0] <= din_q[7:0];
-                            dq_out[2][7:0] <= din_q[7:0];
+                            dq_out[0][7:0] <= din64_q[23:16];
+                            dq_out[1][7:0] <= din64_q[39:32];
+                            dq_out[2][7:0] <= din64_q[55:48];
                             dq_out[3][7:0] <= 8'd0;
                             dq_oen0        <= 4'b0011;
-                            dm_out0[0]     <= !(addr_q[1:0] == 2'b01);
-                            dm_out0[1]     <= !(addr_q[1:0] == 2'b10);
-                            dm_out0[2]     <= !(addr_q[1:0] == 2'b11);
+                            dm_out0[0]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b01);
+                            dm_out0[1]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b10);
+                            dm_out0[2]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b11);
                         end else begin
                             dqs_out0       <= 8'b1010_1000;
                             dqs_oen0       <= 4'b0001;
-                            dq_out[0][7:0] <= din_q[7:0];
-                            dq_out[1][7:0] <= din_q[7:0];
-                            dq_out[2][7:0] <= din_q[7:0];
-                            dq_out[3][7:0] <= din_q[7:0];
-                            dq_out[4][7:0] <= din_q[7:0];
-                            dq_out[5][7:0] <= din_q[7:0];
+                            dq_out[0][7:0] <= 8'd0;
+                            dq_out[1][7:0] <= din64_q[7:0];
+                            dq_out[2][7:0] <= din64_q[23:16];
+                            dq_out[3][7:0] <= din64_q[39:32];
+                            dq_out[4][7:0] <= din64_q[55:48];
+                            dq_out[5][7:0] <= 8'd0;
                             dq_out[6][7:0] <= 8'd0;
                             dq_oen0        <= 4'b0001;
-                            dm_out0[1]     <= !(addr_q[1:0] == 2'b00);
-                            dm_out0[2]     <= !(addr_q[1:0] == 2'b01);
-                            dm_out0[3]     <= !(addr_q[1:0] == 2'b10);
-                            dm_out0[4]     <= !(addr_q[1:0] == 2'b11);
+                            dm_out0[1]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b00);
+                            dm_out0[2]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b01);
+                            dm_out0[3]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b10);
+                            dm_out0[4]     <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b11);
                         end
 
                         // Lane 1
                         if (wr_phase1 == 2'd0) begin
                             dqs_out1        <= 8'b1000_0000;
                             dqs_oen1        <= 4'b0111;
-                            dq_out[0][15:8] <= din_q[15:8];
-                            dq_out[1][15:8] <= din_q[15:8];
-                            dq_out[2][15:8] <= din_q[15:8];
+                            dq_out[0][15:8] <= din64_q[63:56];
+                            dq_out[1][15:8] <= 8'd0;
+                            dq_out[2][15:8] <= 8'd0;
                             dq_out[3][15:8] <= 8'd0;
                             dq_oen1         <= 4'b0011;
-                            dm_out1[0]      <= !(addr_q[1:0] == 2'b11);
+                            dm_out1[0]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b11);
                         end else if (wr_phase1 == 2'd1) begin
                             dqs_out1        <= 8'b1010_0000;
                             dqs_oen1        <= 4'b0011;
-                            dq_out[0][15:8] <= din_q[15:8];
-                            dq_out[1][15:8] <= din_q[15:8];
-                            dq_out[2][15:8] <= din_q[15:8];
+                            dq_out[0][15:8] <= din64_q[31:24];
+                            dq_out[1][15:8] <= din64_q[47:40];
+                            dq_out[2][15:8] <= din64_q[63:56];
                             dq_out[3][15:8] <= 8'd0;
                             dq_oen1         <= 4'b0011;
-                            dm_out1[0]      <= !(addr_q[1:0] == 2'b01);
-                            dm_out1[1]      <= !(addr_q[1:0] == 2'b10);
-                            dm_out1[2]      <= !(addr_q[1:0] == 2'b11);
+                            dm_out1[0]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b01);
+                            dm_out1[1]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b10);
+                            dm_out1[2]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b11);
                         end else begin
                             dqs_out1        <= 8'b1010_1000;
                             dqs_oen1        <= 4'b0001;
-                            dq_out[0][15:8] <= din_q[15:8];
-                            dq_out[1][15:8] <= din_q[15:8];
-                            dq_out[2][15:8] <= din_q[15:8];
-                            dq_out[3][15:8] <= din_q[15:8];
-                            dq_out[4][15:8] <= din_q[15:8];
-                            dq_out[5][15:8] <= din_q[15:8];
+                            dq_out[0][15:8] <= 8'd0;
+                            dq_out[1][15:8] <= din64_q[15:8];
+                            dq_out[2][15:8] <= din64_q[31:24];
+                            dq_out[3][15:8] <= din64_q[47:40];
+                            dq_out[4][15:8] <= din64_q[63:56];
+                            dq_out[5][15:8] <= 8'd0;
                             dq_out[6][15:8] <= 8'd0;
                             dq_oen1         <= 4'b0001;
-                            dm_out1[1]      <= !(addr_q[1:0] == 2'b00);
-                            dm_out1[2]      <= !(addr_q[1:0] == 2'b01);
-                            dm_out1[3]      <= !(addr_q[1:0] == 2'b10);
-                            dm_out1[4]      <= !(addr_q[1:0] == 2'b11);
+                            dm_out1[1]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b00);
+                            dm_out1[2]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b01);
+                            dm_out1[3]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b10);
+                            dm_out1[4]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b11);
                         end
                     end else if (cycle == 5'd7) begin // 28 nCK -> full tWR+tRP margin
                         if (wtrain_done) begin
@@ -866,10 +901,10 @@ module ddr3_controller #(
                         A[2]  <= {ROW_WIDTH{1'b0}}; A[3] <= {ROW_WIDTH{1'b0}};
                         addr_q <= {24'd0, wtrain_step[1:0]};
                         case (wtrain_step[1:0])
-                            2'd0: din_q <= {8'hA1 ^ {wtrain_tries[2:0], 5'b0}, 8'h11 ^ {wtrain_tries[2:0], 5'b0}};
-                            2'd1: din_q <= {8'hA2 ^ {wtrain_tries[2:0], 5'b0}, 8'h22 ^ {wtrain_tries[2:0], 5'b0}};
-                            2'd2: din_q <= {8'hA3 ^ {wtrain_tries[2:0], 5'b0}, 8'h33 ^ {wtrain_tries[2:0], 5'b0}};
-                            2'd3: din_q <= {8'hA4 ^ {wtrain_tries[2:0], 5'b0}, 8'h44 ^ {wtrain_tries[2:0], 5'b0}};
+                            2'd0: din64_q <= {4{8'hA1 ^ {wtrain_tries[2:0], 5'b0}, 8'h11 ^ {wtrain_tries[2:0], 5'b0}}};
+                            2'd1: din64_q <= {4{8'hA2 ^ {wtrain_tries[2:0], 5'b0}, 8'h22 ^ {wtrain_tries[2:0], 5'b0}}};
+                            2'd2: din64_q <= {4{8'hA3 ^ {wtrain_tries[2:0], 5'b0}, 8'h33 ^ {wtrain_tries[2:0], 5'b0}}};
+                            2'd3: din64_q <= {4{8'hA4 ^ {wtrain_tries[2:0], 5'b0}, 8'h44 ^ {wtrain_tries[2:0], 5'b0}}};
                         endcase
                         cycle <= 5'd1;
                         state <= WRITE;
@@ -911,8 +946,9 @@ module ddr3_controller #(
                 default: state <= RST_WAIT;
             endcase
         end else begin
-            busy         <= 1'b1;
-            data_ready   <= 1'b0;
+            busy          <= 1'b1;
+            data_ready_lo <= 1'b0;
+            data_ready    <= 1'b0;
             DDR3_CKE     <= 1'b0;
             {nRAS[0], nCAS[0], nWE[0]} <= CMD_NOP;
             {nRAS[1], nCAS[1], nWE[1]} <= CMD_NOP;
@@ -968,22 +1004,24 @@ module ddr3_controller #(
         end
     end
 
-    // DQS READ gate pulses (per-lane aligned for READ [c2], READ_OPEN [c0], READ_CALIB [c2])
+    // DQS READ gate pulses (per-lane aligned for READ [c2 & c10], READ_OPEN [c0 & c8], READ_CALIB [c2])
     always @(posedge pclk) begin
         dqs_read0 <= 4'b0;
         dqs_read1 <= 4'b0;
-        if (state == READ && cycle == 5'(rclkpos0 + RCD/4 + 2))
+        if (state == READ && (cycle == 5'(rclkpos0 + RCD/4 + 2) ||
+                              (wtrain_done && cycle == 5'(rclkpos0 + RCD/4 + 10))))
             dqs_read0 <= 4'b1111;
         else if (state == READ_CALIB && cycle == 5'(rclkpos0 + RCD/4 + 2))
             dqs_read0 <= 4'b1111;
-        else if (state == READ_OPEN && cycle == 5'(rclkpos0 + 1))
+        else if (state == READ_OPEN && (cycle == 5'(rclkpos0 + 1) || cycle == 5'(rclkpos0 + 9)))
             dqs_read0 <= 4'b1111;
 
-        if (state == READ && cycle == 5'(rclkpos1 + RCD/4 + 2))
+        if (state == READ && (cycle == 5'(rclkpos1 + RCD/4 + 2) ||
+                              (wtrain_done && cycle == 5'(rclkpos1 + RCD/4 + 10))))
             dqs_read1 <= 4'b1111;
         else if (state == READ_CALIB && cycle == 5'(rclkpos1 + RCD/4 + 2))
             dqs_read1 <= 4'b1111;
-        else if (state == READ_OPEN && cycle == 5'(rclkpos1 + 1))
+        else if (state == READ_OPEN && (cycle == 5'(rclkpos1 + 1) || cycle == 5'(rclkpos1 + 9)))
             dqs_read1 <= 4'b1111;
     end
 
@@ -1015,6 +1053,31 @@ module ddr3_controller #(
     wire       clk_dqsw    [0:1];
     wire       clk_dqsw270 [0:1];
 
+    // Shift Lane 1 DQSR90 read strobe into the center of the DQ[15] eye (10 distinct
+    // RMOVE pulses, RDIR=1) after READ_CALIB to compensate Tang Primer 20K Lane 1 skew/SSO;
+    // Lane 0 stays at nominal DLLSTEP (RLOADN=0).
+    reg        dqs1_rloadn   = 1'b0;
+    reg        dqs1_rmove    = 1'b0;
+    reg  [4:0] dqs1_rcal_cnt = 5'd0;
+    always @(posedge pclk) begin
+        if (serdes_rst || !rcalib_done) begin
+            dqs1_rloadn   <= 1'b0;
+            dqs1_rmove    <= 1'b0;
+            dqs1_rcal_cnt <= 5'd0;
+        end else if (dqs1_rcal_cnt == 5'd0) begin
+            dqs1_rloadn   <= 1'b1; // Release load 1 cycle before stepping
+            dqs1_rmove    <= 1'b0;
+            dqs1_rcal_cnt <= 5'd1;
+        end else if (dqs1_rcal_cnt <= 5'd20) begin
+            dqs1_rloadn   <= 1'b1;
+            dqs1_rmove    <= dqs1_rcal_cnt[0]; // 10 distinct 1-cycle RMOVE pulses (RDIR=1)
+            dqs1_rcal_cnt <= dqs1_rcal_cnt + 5'd1;
+        end else begin
+            dqs1_rloadn   <= 1'b1;
+            dqs1_rmove    <= 1'b0;
+        end
+    end
+
     genvar i0, i1, i2, i3, i4;
     generate
         for (i0 = 0; i0 < 2; i0 = i0 + 1) begin : gen_dqs_controller
@@ -1027,9 +1090,10 @@ module ddr3_controller #(
                 .DQSIN(DDR3_DQS[i0]),
                 .RESET(serdes_rst),
                 .HOLD(dqs_hold),
-                .RLOADN(1'b0),
+                .RLOADN(i0 == 1 ? dqs1_rloadn : 1'b0),
                 .WLOADN(1'b0),
-                .RMOVE(1'b0),
+                .RMOVE(i0 == 1 ? dqs1_rmove : 1'b0),
+                .RDIR(1'b1),
                 .WMOVE(1'b0),
                 .DLLSTEP(dllstep),
                 .WSTEP(i0 == 0 ? wstep_lane0 : wstep_lane1),

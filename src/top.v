@@ -616,6 +616,7 @@ module top(
         .txd_data(uart_txd),
 
         // FT245 byte interface (pull-based via RX FIFO)
+        .ft_bus_reset(1'b0),
         .ft_rx_data_available(ft_rxfifo_data_available),
         .ft_rx_data(ft_rxfifo_data),
         .ft_rx_pop(ft_rx_pop),

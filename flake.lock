@@ -144,11 +144,11 @@
     "siloom-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796325632,
-        "narHash": "sha256-VbzV3E03MkRmu0cvc2maE1qYZZPw3OEonXxrf5l9eLI=",
+        "lastModified": 1796456109,
+        "narHash": "sha256-9zD3js99Bisp7hIipsZRSrVORVbtbwUsnFRPiLE1Ilw=",
         "owner": "ArthurHeymans",
         "repo": "siloom",
-        "rev": "fdeb91988589a478e9ab13f5cb52de945e6a72b0",
+        "rev": "6329211198be1646c2bd05b316120ae30d6dcddd",
         "type": "github"
       },
       "original": {
