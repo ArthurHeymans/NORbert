@@ -610,6 +610,7 @@ module top(
         // UART byte interface
         .rxd_strobe(uart_rxd_strobe),
         .rxd_data(uart_rxd),
+        .rxd_abort(1'b0),
 
         .txd_ready(uart_txd_ready),
         .txd_strobe(uart_txd_strobe),
