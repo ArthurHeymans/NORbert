@@ -24,11 +24,11 @@ module host_protocol_tb;
     wire [7:0] uart_tx_data, ft_tx_data, sfdp_rdata;
     wire [23:0] cfg_jedec_id;
     wire cfg_4byte, cfg_profile_valid;
-    wire [22:0] cfg_chip_erase_bursts;
+    wire [23:0] cfg_chip_erase_bursts;
     wire log_fifo_pop, redirect_active;
-    wire [22:0] redirect_base;
+    wire [23:0] redirect_base;
     wire [1:0] access;
-    wire [24:0] access_addr;
+    wire [25:0] access_addr;
     wire [63:0] write_buffer;
     wire write_done;
     reg [63:0] read_buffer = 0;
@@ -55,7 +55,7 @@ module host_protocol_tb;
         .sdram_access_accept(accept), .sdram_read_busy(1'b0),
         .sdram_read_buffer(read_buffer), .sdram_write_buffer(write_buffer),
         .spi_reset(!running), .spi_csel(cs), .spi_cmd_write(program_command),
-        .spi_write_type(2'd1), .spi_write_addr(23'h4000), .spi_write_len(23'd400),
+        .spi_write_type(2'd1), .spi_write_addr(24'h4000), .spi_write_len(24'd400),
         .spi_write_partial(1'b0),
         .spi_write_done(write_done), .spi_write_buf_strobe(1'b0),
         .spi_write_buf_offset(8'b0), .spi_write_buf_val(8'b0),
@@ -81,7 +81,7 @@ module host_protocol_tb;
         end
         if (access != 0 && !busy && !accept && !stall_sdram) begin
             accept <= 1; busy <= 1; busy_cycles <= access == 3 ? 3 : 10;
-            if (access_addr[24:10] == 0) begin
+            if (access_addr[25:10] == 0) begin
                 if (access == 1) read_buffer <= memory[access_addr[9:2]];
                 if (access == 2) memory[access_addr[9:2]] <= write_buffer;
             end

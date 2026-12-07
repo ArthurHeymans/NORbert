@@ -7,29 +7,29 @@ module chip_profile_tb;
     reg [23:0] jedec=24'h00471f;
     wire miso, oe, command, byte_strobe, q0oe, q2oe, q3oe;
     wire [1:0] kind;
-    wire [22:0] write_addr, write_len;
+    wire [23:0] write_addr, write_len;
     wire [7:0] byte_value, byte_offset;
     reg done=0, seen=0, valid=1;
     reg [31:0] epoch=0;
     reg [1023:0] profile=0, compiled_snapshot=0;
-    reg [22:0] capacity=23'h07ffff, compiled_capacity=0;
+    reg [23:0] capacity=24'h07ffff, compiled_capacity=0;
     reg [7:0] sfdp_byte=8'hff;
     reg store_reset=1, store_start=0, store_byte_valid=0;
     reg [7:0] store_byte=0;
     wire [459:0] compiled_profile;
     wire store_done, store_bad, erase_wren;
     wire [4:0] erase_waddr;
-    wire [49:0] erase_wdata;
+    wire [51:0] erase_wdata;
     initial begin #20; store_reset=0; end
     chip_profile_store store(
         .clk(clk),.reset(store_reset),.start(store_start),
         .byte_valid(store_byte_valid),.byte_data(store_byte),
-        .capacity({1'b0,capacity,3'b000}+27'd8),.profile(compiled_profile),
+        .capacity({1'b0,capacity,3'b000}+28'd8),.profile(compiled_profile),
         .done(store_done),.bad(store_bad),.erase_wren(erase_wren),
         .erase_waddr(erase_waddr),.erase_wdata(erase_wdata)
     );
     integer mutations=0, bytes_written=0;
-    reg [22:0] last_addr, last_len;
+    reg [23:0] last_addr, last_len;
     reg [7:0] last_byte;
     spi_trx dut(
         .clk(clk),.spi_clk(sck),.spi_reset(reset),.spi_csel(cs),
@@ -134,20 +134,20 @@ module chip_profile_tb;
         end
         // Pipelined compiler must retain all five rows, even when the final
         // row is active and bytes arrive on every system clock.
-        base_profile(3);capacity=23'h03ffff;
+        base_profile(3);capacity=24'h03ffff;
         profile[32*8 +:8]=8'hd8;profile[34*8 +:8]=5;
         region(0,0,13,4);region(0,1,15,1);region(0,2,16,30);region(0,3,15,1);region(0,4,13,4);
         profile[56*8 +:8]=8'h20;profile[58*8 +:8]=1;region(1,0,12,512);
         sector(8'hd8,24'h002345);
-        if(last_addr!==23'h400||last_len!==23'd1023)$fatal(1,"8K geometry");
+        if(last_addr!==24'h400||last_len!==24'd1023)$fatal(1,"8K geometry");
         sector(8'hd8,24'h00a345);
-        if(last_addr!==23'h1000||last_len!==23'd4095)$fatal(1,"32K geometry");
+        if(last_addr!==24'h1000||last_len!==24'd4095)$fatal(1,"32K geometry");
         sector(8'hd8,24'h01a345);
-        if(last_addr!==23'h2000||last_len!==23'd8191)$fatal(1,"64K geometry");
-        sector(8'h20,24'h001234);if(last_addr!==23'h200||last_len!==23'd511)$fatal(1,"next descriptor coverage");
-        base_profile(0);capacity=23'h00ffff;
+        if(last_addr!==24'h2000||last_len!==24'd8191)$fatal(1,"64K geometry");
+        sector(8'h20,24'h001234);if(last_addr!==24'h200||last_len!==24'd511)$fatal(1,"next descriptor coverage");
+        base_profile(0);capacity=24'h00ffff;
         profile[32*8 +:8]=8'h50;profile[34*8 +:8]=1;region(0,0,11,256);
-        sector(8'h50,24'ha00);if(last_addr!==23'h100||last_len!==23'd255)$fatal(1,"50 erase priority");
+        sector(8'h50,24'ha00);if(last_addr!==24'h100||last_len!==24'd255)$fatal(1,"50 erase priority");
 
         base_profile(0);sfdp_byte=8'h42;
         select_spi;send(8'h5a);address(127);send(0);transfer(0,value);
@@ -156,22 +156,31 @@ module chip_profile_tb;
         select_spi;send(8'h5a);address(24'h1000);send(0);transfer(0,value);
         if(value!==8'hff)$fatal(1,"SFDP high address");deselect_spi;
 
-        base_profile(0);capacity=23'h7fffff;profile[10*8 +:8]=8'h08;
+        base_profile(0);capacity=24'h7fffff;profile[10*8 +:8]=8'h08;
         profile[16*8 +:64]=64'h8070605040302010;
         select_spi;send(8'h4b);repeat(4)send(0);
         for(integer i=0;i<8;i++)begin transfer(0,value);
             if(value!==8'(16*(i+1)))$fatal(1,"UID framing");end
         transfer(0,value);if(value!==8'hff)$fatal(1,"UID wraps");deselect_spi;
         select_spi;send(8'hc5);send(2);deselect_spi;
-        pp(24'h1234);if(last_addr!==23'h400240)$fatal(1,"EAR program");
+        pp(24'h1234);if(last_addr!==24'h400240)$fatal(1,"EAR program");
         simple(8'h66);simple(8'h99);read_register(8'hc8,value);if(value!==0)$fatal(1,"reset EAR");
         profile[104*8 +:8]=8'h20;profile[105*8 +:8]=8'h21;profile[106*8 +:8]=1;
         region(3,0,8,24'h040000);epoch=epoch+1'b1;
         select_spi;send(8'hc5);send(2);deselect_spi;
         sector(8'h20,24'h0123ff);
-        if(last_addr!==23'h402460||last_len!==23'd31)$fatal(1,"fourth descriptor EAR");
+        if(last_addr!==24'h402460||last_len!==24'd31)$fatal(1,"fourth descriptor EAR");
         simple(8'h06);select_spi;send(8'h21);send(2);send(1);send(8'h23);#1000;send(8'hff);deselect_spi;
-        if(last_addr!==23'h402460||last_len!==23'd31)$fatal(1,"native paused lookup");
+        if(last_addr!==24'h402460||last_len!==24'd31)$fatal(1,"native paused lookup");
+
+        // 128 MiB profile compilation + upper-64 MiB addressing (bit 23 set).
+        base_profile(0);capacity=24'hffffff;profile[10*8 +:8]=8'h08;
+        profile[32*8 +:8]=8'h20;profile[33*8 +:8]=8'h21;profile[34*8 +:8]=1;
+        region(0,0,12,24'h008000);epoch=epoch+1'b1;
+        select_spi;send(8'hc5);send(4);deselect_spi;
+        pp(24'h1234);if(last_addr!==24'h800240)$fatal(1,"128MiB EAR program");
+        simple(8'h06);select_spi;send(8'h21);send(8'h07);send(8'hff);send(8'hf0);send(8'h00);deselect_spi;
+        if(last_addr!==24'hfffe00||last_len!==24'd511)$fatal(1,"128MiB top-sector erase");
 
         // Quad PP and quad read work even after clearing QE. Program bytes
         // are latched in nibble order; the command remains single-lane.
@@ -185,11 +194,11 @@ module chip_profile_tb;
         // Native 1-1-4 PP and Macronix 1-4-4 PP share the page engine.
         simple(8'h06);select_spi;send(8'h34);send(2);address(24'h0123ff);
         quad_send(8'ha5);quad_send(8'h3c);deselect_spi;
-        if(last_addr!==23'h402460||last_byte!==8'h3c)$fatal(1,"native quad PP");
+        if(last_addr!==24'h402460||last_byte!==8'h3c)$fatal(1,"native quad PP");
         base_profile(0);jedec=24'h1820c2;
         simple(8'h06);select_spi;send(8'h38);quad_send(1);quad_send(2);quad_send(8'h7f);
         quad_send(8'ha5);quad_send(8'h3c);deselect_spi;
-        if(last_addr!==23'h2040||last_byte!==8'h3c)$fatal(1,"Macronix quad address/data PP");
+        if(last_addr!==24'h2040||last_byte!==8'h3c)$fatal(1,"Macronix quad address/data PP");
         select_spi;send(8'h01);send(8'h40);send(8'h47);deselect_spi;
         read_register(8'h15,value);if(value!==8'h47)$fatal(1,"Macronix Config alias");
         simple(8'hb7);read_register(8'h15,value);if(value!==8'h67)$fatal(1,"Macronix mode view");

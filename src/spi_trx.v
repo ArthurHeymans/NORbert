@@ -35,10 +35,10 @@ module spi_trx(
     output wire ram_read,
     output wire ram_continuation,
     output wire ram_post_toggle,
-    output wire [22:0] ram_addr,       // 23-bit burst address for 64MB
+    output wire [23:0] ram_addr,       // 24-bit burst address for up to 128MB
     output wire [1:0] ram_word,        // Start word of the first burst
     output wire ram_pair,              // Address done: fetch ram_addr2 too
-    output wire [22:0] ram_addr2,      // Second burst of an array read
+    output wire [23:0] ram_addr2,      // Second burst of an array read
     input wire [63:0] ram_read_buffer,
     input wire [63:0] ram_read_buffer_b,
     input wire ram_read_valid_a,
@@ -61,8 +61,8 @@ module spi_trx(
     output reg write_cmd = 0,
     output reg write_partial = 0,
     output reg [1:0] write_type,  // 00=page program, 01=erase, 10=AAI RMW
-    output reg [22:0] write_addr,     // 23-bit burst address
-    output reg [22:0] write_len,
+    output reg [23:0] write_addr,     // 24-bit burst address
+    output reg [23:0] write_len,
     input wire write_done,       // Toggles once per completed write/erase
     
     output reg write_buf_strobe,
@@ -73,11 +73,11 @@ module spi_trx(
     // These are stable during SPI transactions (config only applied when CS high).
     input wire [23:0] cfg_jedec_id,
     input wire cfg_4byte,
-    input wire [22:0] cfg_chip_erase_bursts,
+    input wire [23:0] cfg_chip_erase_bursts,
     input wire [459:0] cfg_profile,
     input wire cfg_erase_wren,
     input wire [4:0] cfg_erase_waddr,
-    input wire [49:0] cfg_erase_wdata,
+    input wire [51:0] cfg_erase_wdata,
     input wire cfg_profile_valid,
     input wire [31:0] cfg_profile_epoch,
     
@@ -156,7 +156,7 @@ module spi_trx(
     reg sh_valid = 0;
     reg [23:0] sh_jedec = 0;
     reg sh_4byte = 0;
-    reg [22:0] sh_erase_bursts = 0;
+    reg [23:0] sh_erase_bursts = 0;
     reg [7:0] sh_cmd_flags = 0, sh_addr_flags = 0, sh_p2 = 0, sh_p7 = 0;
     reg sh_is_atmel = 0;
     reg [63:0] sh_uid = 0;
@@ -168,8 +168,8 @@ module spi_trx(
     // mask. SPI NOR capacities are powers of two, and the configured value is
     // (capacity_bytes / 8) - 1. Mask every SDRAM-facing address so unimplemented
     // high address bits alias into the configured flash array like real chips.
-    function [22:0] wrap_burst_addr;
-        input [22:0] burst_addr;
+    function [23:0] wrap_burst_addr;
+        input [23:0] burst_addr;
         begin
             wrap_burst_addr = burst_addr & sh_erase_bursts;
         end
@@ -330,7 +330,7 @@ module spi_trx(
                          !array_read_accepted),
         // Quad: IO3/IO2 carry byte-address bits 11/10 on this clock.
         .first_activate(addr_read && addr_count == (addr_quad ? 11 : 9)),
-        .first_row(addr_quad ? {addr[13:0], spi_io3_in, spi_io2_in} : addr[15:0]),
+        .first_row(addr_quad ? {addr[14:0], spi_io3_in, spi_io2_in} : addr[16:0]),
         .first_read(addr_read && addr_count == 3),
         .first_col({addr[5:0], addr_lane_msb}),
         // Quad: the column clock is the last address clock and IO2/IO1
@@ -582,8 +582,8 @@ module spi_trx(
                                 state <= STA_ADDR; addr <= {extended_address,24'd0};
                                 addr_kind <= ADDR_KIND_ERASE;
                                 addr_count <= (command_native || addr_4byte) ? 31 : 23;
-                                write_len <= command_erase_size == 0 ? 23'h001ff :
-                                    command_erase_size == 1 ? 23'h00fff : 23'h01fff;
+                                write_len <= command_erase_size == 0 ? 24'h001ff :
+                                    command_erase_size == 1 ? 24'h00fff : 24'h01fff;
                             end
                         end
                     end
@@ -595,7 +595,7 @@ module spi_trx(
                             addr_count <= (command_native || addr_4byte) ? 31 : 23;
                             addr_lanes <= command_address_lanes == 2 ? 4 : 1;
                             program_quad <= command_data_lanes == 2;
-                            write_len <= 23'h0001f;
+                            write_len <= 24'h0001f;
                         end
                     end
                     
@@ -633,7 +633,7 @@ module spi_trx(
                                 write_open <= 1;
                                 write_partial <= 0;
                                 write_type <= 2'd2;
-                                write_addr <= wrap_burst_addr(addr[25:3]);
+                                write_addr <= wrap_burst_addr(addr[26:3]);
                                 write_len <= 0;
                                 status_reg[0] <= 1;
                             end
@@ -692,7 +692,7 @@ module spi_trx(
                             // address/dummy framing; no protection state exists.
                             vcr <= is_micron ? {nvcr[15:12],4'hb} : 8'hfb; evcr <= 8'hff;
                             addr_4byte <= is_micron ? !nvcr[0] : is_spansion ? status_reg3[7] : 1'b0;
-                            if (is_micron && !nvcr[1]) extended_address <= {6'b0,sh_erase_bursts[22:21]};
+                            if (is_micron && !nvcr[1]) extended_address <= {5'b0,sh_erase_bursts[23:21]};
                             aai_active <= 0;
                             cont_read <= 0;
                             status_reg[1:0] <= 0;
@@ -769,7 +769,7 @@ module spi_trx(
                                 write_open <= 1;
                                 write_partial <= 0;
                                 write_type <= 2'd1;
-                                write_addr <= wrap_burst_addr(selected_erase_base[25:3]);
+                                write_addr <= wrap_burst_addr(selected_erase_base[26:3]);
                                 write_len <= selected_erase_mask;
                                 status_reg <= (status_reg & ~sh_p7 & 8'hfd) | 8'h01;
                             end else begin
@@ -811,7 +811,7 @@ module spi_trx(
                                 write_open <= 1;
                                 write_partial <= 0;
                                 write_type <= 2'd2;
-                                write_addr <= wrap_burst_addr(addr_next[25:3]);
+                                write_addr <= wrap_burst_addr(addr_next[26:3]);
                                 write_len <= 0;
                                 status_reg[0] <= 1;
                             end else begin
@@ -822,8 +822,8 @@ module spi_trx(
                                 write_type <= 2'd0;
 
                                 // Page-aligned address in 8-byte burst units
-                                // byte_addr[25:3] -> burst address, page = 256 bytes = 32 bursts
-                                write_addr <= wrap_burst_addr({addr_next[25:8], 5'b0});
+                                // byte_addr[26:3] -> burst address, page = 256 bytes = 32 bursts
+                                write_addr <= wrap_burst_addr({addr_next[26:8], 5'b0});
 
                                 status_reg <= (status_reg & ~sh_p7 & 8'hfd) | 8'h01;
                             end

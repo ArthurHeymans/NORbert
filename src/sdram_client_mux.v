@@ -6,11 +6,11 @@
 module sdram_client_mux(
     input wire program_owner, accept,
     input wire [1:0] host_cmd, program_cmd,
-    input wire [24:0] host_addr, program_addr,
+    input wire [25:0] host_addr, program_addr,
     input wire [63:0] host_data, program_data,
     input wire host_inhibit, program_inhibit,
     output wire [1:0] access_cmd,
-    output wire [24:0] access_addr,
+    output wire [25:0] access_addr,
     output wire [63:0] write_data,
     output wire inhibit, host_accept, program_accept
 );

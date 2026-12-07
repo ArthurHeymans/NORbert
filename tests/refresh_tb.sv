@@ -9,7 +9,7 @@ module refresh_tb;
     wire tx_strobe;
     wire [7:0] tx_data;
     wire [1:0] access;
-    wire [24:0] address;
+    wire [25:0] address;
     wire busy, read_busy, inhibit, accept;
     wire [63:0] read_buffer, write_buffer;
     reg spi_active = 0, spi_inhibit = 0, spi_activate = 0, spi_read = 0;
@@ -28,7 +28,7 @@ module refresh_tb;
         .sdram_read_busy(read_busy), .sdram_inhibit_refresh(inhibit),
         .sdram_read_buffer(read_buffer), .sdram_write_buffer(write_buffer),
         .spi_reset(1'b1), .spi_csel(1'b1), .spi_cmd_write(1'b0), .spi_write_type(2'b0),
-        .spi_write_addr(23'b0), .spi_write_len(23'b0), .spi_write_partial(1'b0), .spi_write_buf_strobe(1'b0),
+        .spi_write_addr(24'b0), .spi_write_len(24'b0), .spi_write_partial(1'b0), .spi_write_buf_strobe(1'b0),
         .spi_write_buf_offset(8'b0), .spi_write_buf_val(8'b0),
         .spi_clk(clk), .sfdp_raddr(7'b0), .log_fifo_data_available(1'b0),
         .log_fifo_read_data(8'b0), .log_addr_valid_sync(1'b0), .log_addr_sync(24'b0),
@@ -38,7 +38,7 @@ module refresh_tb;
         .spi_cmd_activate(spi_activate), .spi_cmd_read(spi_read),
         .spi_cmd_post_toggle(1'b0), .spi_addr(23'h001234),
         .spi_cmd_pair(1'b0), .spi_addr2(23'h0),
-        .access_cmd(access), .access_addr(address), .inhibit_refresh(inhibit),
+        .access_cmd(access), .access_addr(address[24:0]), .inhibit_refresh(inhibit),
         .cmd_busy(busy), .access_accept(accept), .read_buffer(read_buffer), .read_busy(read_busy),
         .write_buffer(write_buffer), .ras_o(ras), .cas_o(cas), .we_o(we),
         .cs_o(chip), .ba_o(bank), .a_o(addr_bus));

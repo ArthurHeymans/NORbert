@@ -217,12 +217,12 @@ module top #(
     wire        spi_active, prefetch_underrun, prefetch_thin;
     wire        spi_ram_inhibit_refresh, spi_ram_activate, spi_ram_read;
     wire        spi_ram_continuation, spi_ram_post_toggle, spi_ram_pair;
-    wire [22:0] spi_ram_addr, spi_ram_addr2;
+    wire [23:0] spi_ram_addr, spi_ram_addr2;
     wire [1:0]  spi_ram_word;
 
     wire        spi_write_cmd, spi_write_partial, spi_write_done;
     wire [1:0]  spi_write_type;
-    wire [22:0] spi_write_addr, spi_write_len;
+    wire [23:0] spi_write_addr, spi_write_len;
     wire        spi_write_buf_strobe;
     wire [7:0]  spi_write_buf_offset, spi_write_buf_val;
 
@@ -233,10 +233,10 @@ module top #(
 
     wire [23:0]  cfg_jedec_id;
     wire         cfg_4byte, cfg_erase_wren, cfg_profile_valid;
-    wire [22:0]  cfg_chip_erase_bursts;
+    wire [23:0]  cfg_chip_erase_bursts;
     wire [459:0] cfg_profile;
     wire [4:0]   cfg_erase_waddr;
-    wire [49:0]  cfg_erase_wdata;
+    wire [51:0]  cfg_erase_wdata;
     wire [31:0]  cfg_profile_epoch;
     wire [6:0]   sfdp_raddr;
     wire [7:0]   sfdp_rdata;
@@ -318,13 +318,13 @@ module top #(
     wire redirect_pending = log_addr_valid_pulse_sys || trap_check_pending;
 
     wire        redirect_active;
-    wire [22:0] redirect_mask, redirect_base;
+    wire [23:0] redirect_mask, redirect_base;
 
-    wire [22:0] spi_ram_addr_final = (redirect_active && spi_ram_continuation) ?
+    wire [23:0] spi_ram_addr_final = (redirect_active && spi_ram_continuation) ?
         ((redirect_base & redirect_mask) | (spi_ram_addr & ~redirect_mask)) :
         spi_ram_addr;
 
-    wire [22:0] spi_ram_addr2_final = redirect_active ?
+    wire [23:0] spi_ram_addr2_final = redirect_active ?
         ((redirect_base & redirect_mask) | (spi_ram_addr2 & ~redirect_mask)) :
         spi_ram_addr2;
 
@@ -332,7 +332,7 @@ module top #(
     // 6. DDR3 <-> NORbert Bridge
     // -------------------------------------------------------------------------
     wire [1:0]  ram_access_cmd;
-    wire [24:0] ram_access_addr;
+    wire [25:0] ram_access_addr;
     wire        ram_inhibit_refresh, ram_cmd_busy, ram_access_accept;
 
     reg spi_activity_toggle = 1'b0;
@@ -542,7 +542,7 @@ module top #(
     // -------------------------------------------------------------------------
     wire [7:0] glue_led;
 
-    glue #(.FAST_USB_STREAM(1)) glue_i (
+    glue #(.MAX_BURST_BITS(24)) glue_i (
         .clk(clk),
         .reset(reset),
         .spi_clk(spi_clk_in),

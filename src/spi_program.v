@@ -13,7 +13,7 @@ module spi_program(
     input wire clk, reset, deselected,
     input wire command,
     input wire [1:0] command_type,
-    input wire [22:0] command_addr, command_len,
+    input wire [23:0] command_addr, command_len,
     input wire command_partial,     // CS rose mid-byte: do not execute
     input wire byte_strobe,
     input wire [7:0] byte_offset, byte_value,
@@ -22,7 +22,7 @@ module spi_program(
     output reg writing, done, init_done,
     output wire init_finishing,
     output reg [1:0] access_cmd,
-    output reg [24:0] access_addr,
+    output reg [25:0] access_addr,
     output reg inhibit,
     output reg [63:0] write_data
 );
@@ -30,7 +30,7 @@ module spi_program(
                      READ_ACT=6, READ=7, MERGE=8, DISCARD=9;
     reg [3:0] state;
     reg [1:0] kind;
-    reg [22:0] addr, remaining;
+    reg [23:0] addr, remaining;
     reg [1:0] command_sync;
     reg [2:0] byte_sync;
     reg command_ack;

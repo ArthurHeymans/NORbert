@@ -41,17 +41,17 @@ module ddr3_norbert_bridge #(
     input  wire        spi_inhibit_refresh,
     input  wire        spi_cmd_activate,
     input  wire        spi_cmd_read,
-    input  wire [22:0] spi_addr,
+    input  wire [23:0] spi_addr,
     input  wire  [1:0] spi_word,
     input  wire        spi_cmd_post_toggle,
     input  wire        spi_cmd_continuation,
     input  wire        spi_cmd_pair,
-    input  wire [22:0] spi_addr2,
+    input  wire [23:0] spi_addr2,
     input  wire        spi_redirect_pending,
 
     // Serial / host / spi_program path control (pclk domain)
     input  wire  [1:0] access_cmd,       // 00=nop, 01=read, 10=write, 11=activate
-    input  wire [24:0] access_addr,      // [24:2] = 23-bit 8-byte burst address
+    input  wire [25:0] access_addr,      // [25:2] = 24-bit 8-byte burst address (128 MiB)
     input  wire        inhibit_refresh,
     output wire        cmd_busy,
     output reg         access_accept = 1'b0,
@@ -105,8 +105,8 @@ module ddr3_norbert_bridge #(
     wire spi_cmd_pr    = spi_pair_s[2];
     wire spi_post_edge = (spi_post_tog_s[2] != spi_post_tog_s[1]);
 
-    // Currently open DDR3 bank+row tag = burst_addr[22:8] (15 bits)
-    reg [14:0] open_row_tag      = 15'd0;
+    // Currently open DDR3 bank+row tag = burst_addr[23:8] (16 bits: 3-bit bank + 13-bit row)
+    reg [15:0] open_row_tag      = 16'd0;
     reg        row_opened_by_spi = 1'b0;
     reg  [4:0] host_row_idle_cnt = 5'd0;
 
@@ -167,7 +167,7 @@ module ddr3_norbert_bridge #(
     // Always fetch lower 32 bits (col[1:0]=2'b00) first regardless of spi_word.
     wire fast_spi_rd_open = !reset && (rd_owner == RD_NONE) &&
                             spi_want_rd && ddr_ready && ddr_row_open &&
-                            (open_row_tag == spi_addr[22:8]);
+                            (open_row_tag == spi_addr[23:8]);
 
     reg        ddr_rd_open_r  = 1'b0;
     reg        ddr_auto_pre_r = 1'b0;
@@ -175,7 +175,7 @@ module ddr3_norbert_bridge #(
 
     assign ddr_rd_open  = fast_spi_rd_open || ddr_rd_open_r;
     assign ddr_auto_pre = fast_spi_rd_open ? 1'b0 : ddr_auto_pre_r;
-    assign ddr_addr     = fast_spi_rd_open ? {1'b0, spi_addr, 2'b00} : ddr_addr_r;
+    assign ddr_addr     = fast_spi_rd_open ? {spi_addr, 2'b00} : ddr_addr_r;
 
     // Combinational refresh-issued flag for exact debt accounting
     wire will_issue_refresh = (rd_owner == RD_NONE) &&
@@ -204,7 +204,7 @@ module ddr3_norbert_bridge #(
             read_beats_a   <= 4'd0;
             read_beats_b   <= 4'd0;
             read_busy      <= 1'b0;
-            open_row_tag      <= 15'd0;
+            open_row_tag      <= 16'd0;
             row_opened_by_spi <= 1'b0;
             host_row_idle_cnt <= 5'd0;
             ref_cnt        <= 11'd0;
@@ -361,7 +361,7 @@ module ddr3_norbert_bridge #(
             // -----------------------------------------------------------------
             if (rd_owner == RD_NONE && spi_want_rd && ddr_ready) begin
                 if (ddr_row_open) begin
-                    if (open_row_tag == spi_addr[22:8]) begin
+                    if (open_row_tag == spi_addr[23:8]) begin
                         // Dispatched combinationally on this clock via fast_spi_rd_open
                         cmd_issued     <= 1'b1;
                         rd_owner       <= RD_SPI;
@@ -384,7 +384,7 @@ module ddr3_norbert_bridge #(
                     end
                 end else begin
                     ddr_rd         <= 1'b1;
-                    ddr_addr_r     <= {1'b0, spi_addr, 2'b00};
+                    ddr_addr_r     <= {spi_addr, 2'b00};
                     cmd_issued     <= 1'b1;
                     rd_owner       <= RD_SPI;
                     rd_target_sel  <= fill_sel;
@@ -403,10 +403,10 @@ module ddr3_norbert_bridge #(
                 end
             end else if (rd_owner == RD_NONE && spi_want_pair && ddr_ready) begin
                 if (ddr_row_open) begin
-                    if (open_row_tag == spi_addr2[22:8]) begin
+                    if (open_row_tag == spi_addr2[23:8]) begin
                         ddr_rd_open_r  <= 1'b1;
                         ddr_auto_pre_r <= 1'b0;
-                        ddr_addr_r     <= {1'b0, spi_addr2, 2'b00};
+                        ddr_addr_r     <= {spi_addr2, 2'b00};
                         cmd_issued     <= 1'b1;
                         rd_owner       <= RD_SPI;
                         rd_target_sel  <= fill_sel;
@@ -427,7 +427,7 @@ module ddr3_norbert_bridge #(
                     end
                 end else begin
                     ddr_rd         <= 1'b1;
-                    ddr_addr_r     <= {1'b0, spi_addr2, 2'b00};
+                    ddr_addr_r     <= {spi_addr2, 2'b00};
                     cmd_issued     <= 1'b1;
                     rd_owner       <= RD_SPI;
                     rd_target_sel  <= fill_sel;
@@ -445,7 +445,7 @@ module ddr3_norbert_bridge #(
                 end
             end else if (rd_owner == RD_NONE && spi_want_act && ddr_ready) begin
                 if (ddr_row_open) begin
-                    if (open_row_tag == spi_addr[22:8]) begin
+                    if (open_row_tag == spi_addr[23:8]) begin
                         spi_act_done <= 1'b1;
                     end else begin
                         ddr_pre    <= 1'b1;
@@ -453,8 +453,8 @@ module ddr3_norbert_bridge #(
                     end
                 end else begin
                     ddr_act           <= 1'b1;
-                    ddr_addr_r        <= {1'b0, spi_addr, 2'b00};
-                    open_row_tag      <= spi_addr[22:8];
+                    ddr_addr_r        <= {spi_addr, 2'b00};
+                    open_row_tag      <= spi_addr[23:8];
                     row_opened_by_spi <= 1'b1;
                     cmd_issued        <= 1'b1;
                     spi_act_done      <= 1'b1;
@@ -480,17 +480,17 @@ module ddr3_norbert_bridge #(
                     2'b01: begin
                         if (!ddr_row_open) begin
                             ddr_act           <= 1'b1;
-                            ddr_addr_r        <= {1'b0, access_addr[24:2], 2'b00};
-                            open_row_tag      <= access_addr[24:10];
+                            ddr_addr_r        <= {access_addr[25:2], 2'b00};
+                            open_row_tag      <= access_addr[25:10];
                             row_opened_by_spi <= 1'b0;
                             cmd_issued        <= 1'b1;
-                        end else if (open_row_tag != access_addr[24:10]) begin
+                        end else if (open_row_tag != access_addr[25:10]) begin
                             ddr_pre    <= 1'b1;
                             cmd_issued <= 1'b1;
                         end else begin
                             ddr_rd_open_r  <= 1'b1;
                             ddr_auto_pre_r <= 1'b0;
-                            ddr_addr_r     <= {1'b0, access_addr[24:2], 2'b00};
+                            ddr_addr_r     <= {access_addr[25:2], 2'b00};
                             cmd_issued     <= 1'b1;
                             rd_owner       <= RD_HOST;
                             rd_in_flight   <= 1'b1;
@@ -504,7 +504,7 @@ module ddr3_norbert_bridge #(
                             cmd_issued <= 1'b1;
                         end else begin
                             ddr_wr        <= 1'b1;
-                            ddr_addr_r    <= {1'b0, access_addr[24:2], 2'b00};
+                            ddr_addr_r    <= {access_addr[25:2], 2'b00};
                             ddr_din64     <= write_buffer;
                             cmd_issued    <= 1'b1;
                             access_accept <= 1'b1;

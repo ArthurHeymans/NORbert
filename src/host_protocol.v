@@ -28,7 +28,7 @@
 `default_nettype none
 
 module host_protocol #(
-    parameter integer FAST_USB_STREAM = 0
+    parameter integer MAX_BURST_BITS = 23
 ) (
     input wire clk,
     input wire reset,
@@ -53,7 +53,7 @@ module host_protocol #(
 
     // SDRAM control signals
     output wire [1:0] sdram_access_cmd, // 00=nop 01=read 10=write 11=activate
-    output wire [24:0] sdram_access_addr,  // 25-bit: {chip, row, bank, col}
+    output wire [25:0] sdram_access_addr,  // 26-bit: {24-bit burst addr, 2'b00}
     output reg sdram_inhibit_refresh,
     input wire sdram_cmd_busy,
     input wire sdram_access_accept, // A posted command was actually dispatched
@@ -76,11 +76,11 @@ module host_protocol #(
     // Chip configuration outputs (from CHIPCONFIG command)
     output reg [23:0] cfg_jedec_id,
     output reg cfg_4byte,
-    output reg [22:0] cfg_chip_erase_bursts,
+    output reg [23:0] cfg_chip_erase_bursts,
     output wire [459:0] cfg_profile,
     output wire cfg_erase_wren,
     output wire [4:0] cfg_erase_waddr,
-    output wire [49:0] cfg_erase_wdata,
+    output wire [51:0] cfg_erase_wdata,
     output reg cfg_profile_valid,
     output reg [31:0] cfg_profile_epoch,
     
@@ -128,8 +128,8 @@ module host_protocol #(
     // running. With that event cycle (in top.v) this covers the whole time
     // the redirect decision is not final.
     output reg trap_check_pending,
-    output reg [22:0] redirect_mask,    // Burst address mask bits
-    output reg [22:0] redirect_base,    // Burst address replacement base
+    output reg [23:0] redirect_mask,    // Burst address mask bits
+    output reg [23:0] redirect_base,    // Burst address replacement base
 
     // TOCTOU trap notification (to logger)
     output reg trap_notify_strobe,
@@ -167,7 +167,7 @@ module host_protocol #(
                                     serial_idle_count[22] : serial_idle_count[16];
     reg serial_idle_expired_q;
 
-    reg [22:0] addr;       // 23-bit burst address
+    reg [23:0] addr;       // 24-bit burst address (128 MiB)
     reg [15:0] len;        // 16-bit burst count (v3: 2 header bytes)
     reg [15:0] write_rx_len; // Remaining RAMWRITE bursts to receive from RX FIFO
 
@@ -248,7 +248,8 @@ module host_protocol #(
     reg start_ack_pending;
     reg start_ack_port;
 
-    wire cmd_idle = !reply_pending && !stop_ack_pending && !profile_check_active &&
+    wire cmd_idle = !reply_pending && !stop_ack_pending &&
+                    !profile_check_active &&
                     (cmd == CMD_NOP) && (in_count == 0) &&
                     (read_state == 3'd0) && !read_tx_active && (write_state == 3'd0) &&
                     !write_buf_full && (log_poll_state == 0);
@@ -297,7 +298,7 @@ module host_protocol #(
     // within the FT245's ~22-cycle byte delivery).
     reg rx_hold;
     wire cmd_ungated = cmd == CMD_HOLDCTL || cmd == CMD_LOGCTL || cmd == CMD_TOCTOU;
-    wire fast_write_rx_ok = (FAST_USB_STREAM != 0) && (cmd == CMD_RAMWRITE) &&
+    wire fast_write_rx_ok = (cmd == CMD_RAMWRITE) &&
                             (in_count == 8'd6) && !write_buf_full && (write_rx_len != 16'd0);
     wire rx_waiting_for_byte = (in_count != 0) &&
                                (read_state == 3'd0) &&
@@ -315,16 +316,12 @@ module host_protocol #(
                         (serial_gate || (cmd_idle ? ungated_opcode(uart_rx_data) : cmd_ungated));
 
     // Pipeline-aware per-port TX flow control.
-    // After txd_strobe_buf fires, it takes 2 cycles for ft245 to latch
-    // tx_pending and for ft_txd_ready to go low.  During those 2 cycles
-    // ft_txd_ready is stale (still high), so glue would over-send.
-    // Per-port cooldowns prevent back-pressure on one port from masking
-    // readiness on the other. The !txd_strobe_buf term serializes the
-    // shared output staging register.
+    // UART needs a 2-cycle cooldown after txd_strobe_buf fires; port 1
+    // (USB bulk FIFO or FT245) reports immediate back-pressure via ft_txd_ready.
+    // The !txd_strobe_buf term serializes the shared output staging register.
     reg [1:0] uart_tx_wait;
-    reg [1:0] ft_tx_wait;
     wire uart_can_send = txd_ready && (uart_tx_wait == 2'd0) && !txd_strobe_buf;
-    wire ft_can_send   = ft_txd_ready && (ft_tx_wait == 2'd0) && !txd_strobe_buf;
+    wire ft_can_send   = ft_txd_ready && !txd_strobe_buf;
     wire reply_can_send = reply_port     ? ft_can_send : uart_can_send;
     wire stop_can_send  = stop_ack_port  ? ft_can_send : uart_can_send;
     wire start_can_send = start_ack_port ? ft_can_send : uart_can_send;
@@ -340,7 +337,7 @@ module host_protocol #(
     
 
     reg [1:0] host_access_cmd;
-    reg [24:0] host_access_addr;
+    reg [25:0] host_access_addr;
     reg [63:0] host_write_data;
     reg spi_run_requested;
     assign spi_running = spi_run_requested && pp_init_done;
@@ -372,7 +369,7 @@ module host_protocol #(
     // CHIPCONFIG state
     reg [23:0] cfg_jedec_buf;
     reg cfg_4byte_buf;
-    reg [22:0] cfg_erase_buf;
+    reg [23:0] cfg_erase_buf;
     reg cfg_sfdp_reject;
     reg [6:0] sfdp_wr_pos;
     reg [7:0] cfg_sfdp_remaining;
@@ -382,7 +379,7 @@ module host_protocol #(
     reg profile_start, profile_byte_valid;
     reg [7:0] profile_byte_data;
     wire profile_done, profile_bad;
-    wire [26:0] profile_capacity = {1'b0, cfg_chip_erase_bursts, 3'b000} + 27'd8;
+    wire [27:0] profile_capacity = {1'b0, cfg_chip_erase_bursts, 3'b000} + 28'd8;
     chip_profile_store profile_store(
         .clk(clk), .reset(reset), .start(profile_start),
         .byte_valid(profile_byte_valid), .byte_data(profile_byte_data),
@@ -414,7 +411,7 @@ module host_protocol #(
                 (p[103:96] & (p[23:16] | p[63:56] | 8'h83)) == 0 &&
                 ((p[23:16] | p[63:56]) & 8'h03) == 0 &&
                 (cfg_jedec_id[7:0] == 8'hc2 || (p[111:104] & 8'h41) == 0) &&
-                !p[79] && p[87:85] == 0 && p[199:195] == 0 && profile_capacity >= 27'd256 &&
+                !p[79] && p[87:85] == 0 && p[199:195] == 0 && profile_capacity >= 28'd256 &&
                 (profile_capacity & (profile_capacity - 1'b1)) == 0;
         end
     endfunction
@@ -494,9 +491,8 @@ module host_protocol #(
     
     // Convert 23-bit burst address to 25-bit access_addr for SDRAM controller
     // Burst address: [22]=chip, [21:9]=row, [8:7]=bank, [6:0]=col_burst
-    // Access addr:   [24]=chip, [23:11]=row, [10:9]=bank, [8:0]=col
-    // col = {col_burst[6:0], 2'b00} (burst-4 aligned)
-    wire [24:0] addr_to_access = {addr[22], addr[21:9], addr[8:7], addr[6:0], 2'b00};
+    // Access addr: [25:2]=24-bit burst address (128 MiB), [1:0]=2'b00 (burst-4 aligned)
+    wire [25:0] addr_to_access = {addr, 2'b00};
 
     integer i;
 
@@ -595,7 +591,7 @@ module host_protocol #(
             cfg_profile_epoch <= 0;
             profile_incomplete <= 0;
             profile_check_active <= 0;
-            cfg_chip_erase_bursts <= 23'h0FFFFF;     // 8MB = 1M bursts - 1
+            cfg_chip_erase_bursts <= 24'h0FFFFF;     // 8MB = 1M bursts - 1
             sfdp_wr_pos <= 0;
             cfg_sfdp_remaining <= 0;
 
@@ -615,7 +611,6 @@ module host_protocol #(
             end
             
             uart_tx_wait <= 0;
-            ft_tx_wait <= 0;
 
             sfdp_waddr <= 0;
             sfdp_wdata <= 8'hFF;
@@ -628,20 +623,11 @@ module host_protocol #(
             sfdp_wren <= 0;
             profile_start <= 0; profile_byte_valid <= 0;
 
-            // Per-port TX pipeline cooldowns
+            // UART TX pipeline cooldown
             if (txd_strobe_buf && !txd_port_buf)
                 uart_tx_wait <= 2'd2;
             else if (uart_tx_wait != 2'd0)
                 uart_tx_wait <= uart_tx_wait - 2'd1;
-
-            if (FAST_USB_STREAM == 0) begin
-                if (txd_strobe_buf && txd_port_buf)
-                    ft_tx_wait <= 2'd2;
-                else if (ft_tx_wait != 2'd0)
-                    ft_tx_wait <= ft_tx_wait - 2'd1;
-            end else begin
-                ft_tx_wait <= 2'd0;
-            end
 
             // Route TX using the byte's latched destination port so a
             // subsequent command on the other port cannot hijack it.
@@ -658,10 +644,10 @@ module host_protocol #(
                 ft_txd_strobe <= 1'b0;
             end
 
-            // Abort any active USB/FT245 session command on USB bus reset or
-            // SET_CONFIGURATION (after retiring any accepted DDR operation),
+            // Abort any active USB/port-1 session command on bus reset or
+            // SET_CONFIGURATION (after retiring any accepted memory operation),
             // without disturbing UART or SPI state.
-            if ((FAST_USB_STREAM != 0) && ft_bus_reset) begin
+            if (ft_bus_reset) begin
                 read_tx_active <= 1'b0;
                 read_tx_pos    <= 3'd0;
                 if (active_port) begin
@@ -679,9 +665,10 @@ module host_protocol #(
                 end
             end
 
-            // Overlapped 1-byte/cycle RAMREAD TX shifter for FAST_USB_STREAM:
-            // drains read_tx_buf into usb_tx_fifo while DDR3 fetches the next 64-bit burst.
-            if ((FAST_USB_STREAM != 0) && !ft_bus_reset && read_tx_active && ft_txd_ready && !txd_strobe_buf && !reply_pending) begin
+            // Overlapped 1-byte/cycle RAMREAD TX shifter for port 1:
+            // drains read_tx_buf while memory fetches the next 64-bit burst.
+            if (!ft_bus_reset && read_tx_active && ft_txd_ready &&
+                !txd_strobe_buf && !reply_pending && !start_tx_fire && !stop_tx_fire) begin
                 ft_txd_strobe <= 1'b1;
                 ft_txd_data   <= read_tx_buf[read_tx_pos*8 +: 8];
                 if (read_tx_pos == 3'd7) begin
@@ -823,10 +810,10 @@ module host_protocol #(
                             // byte bits are not expressible: an SDRAM burst
                             // is 8 bytes, so a match finer than that cannot
                             // be redirected to a different offset.
-                            redirect_mask <= {2'b00, trap_mask[i][23:3]};
+                            redirect_mask <= {3'b000, trap_mask[i][23:3]};
                             // Compute replacement burst addr via bitwise mux:
                             // new_burst = (replace & mask) | (original & ~mask)
-                            redirect_base <= {2'b00, trap_replace[i][23:3]};
+                            redirect_base <= {3'b000, trap_replace[i][23:3]};
                             
                             trap_notify_strobe <= 1;
                             trap_notify_index  <= i[1:0];
@@ -1112,7 +1099,7 @@ module host_protocol #(
                             in_count <= 8'd5;
                         end
                         else if (in_count == 8'd5) begin
-                            cfg_erase_buf[22:16] <= rxd_data_buf[6:0];
+                            cfg_erase_buf[23:16] <= rxd_data_buf;
                             in_count <= 8'd6;
                         end
                         else if (in_count == 8'd6) begin
@@ -1126,7 +1113,23 @@ module host_protocol #(
                         else if (in_count == 8'd8) begin
                             sfdp_valid_len <= 0;
                             sfdp_wr_pos <= 0;
-                            if (rxd_data_buf == 8'd0) begin
+                            if ((MAX_BURST_BITS == 23) && cfg_erase_buf[23]) begin
+                                // Configured flash size exceeds 64 MiB backing store:
+                                // drain any declared SFDP bytes without updating config,
+                                // then reply 0x02.
+                                if (rxd_data_buf == 8'd0) begin
+                                    reply_pending <= 1'b1;
+                                    reply_port <= active_port;
+                                    reply_data <= 8'h02;
+                                    in_count <= 0;
+                                    cmd <= CMD_NOP;
+                                end else begin
+                                    cfg_sfdp_remaining <= rxd_data_buf;
+                                    cfg_sfdp_reject <= 1'b1;
+                                    in_count <= 8'd9;
+                                end
+                            end
+                            else if (rxd_data_buf == 8'd0) begin
                                 cfg_jedec_id <= cfg_jedec_buf;
                                 cfg_4byte <= cfg_4byte_buf;
                                 cfg_chip_erase_bursts <= cfg_erase_buf;
@@ -1316,7 +1319,7 @@ module host_protocol #(
                         // RAMREAD / RAMWRITE handling (v3: 6-byte header)
                         // Header: cmd, addr[2], addr[1], addr[0], len_hi, len_lo
                         if (in_count <= 8'd3) begin
-                            addr <= {addr[14:0], rxd_data_buf};
+                            addr <= {addr[15:0], rxd_data_buf};
                             in_count <= in_count + 1'b1;
                         end
                         else if (in_count == 8'd4) begin
@@ -1341,7 +1344,7 @@ module host_protocol #(
                             else begin
                                 in_count <= 8'd6;
                                 if (cmd == CMD_RAMREAD)
-                                    read_state <= (FAST_USB_STREAM != 0) ? 3'd2 : 3'd1;
+                                    read_state <= 3'd2;
                             end
                         end
                         else if (cmd == CMD_RAMWRITE) begin
@@ -1362,19 +1365,14 @@ module host_protocol #(
                 else if (serial_gate) begin
 
                     if (read_state != 3'd0) begin
-                        if ((read_state == 1) && !sdram_busy) begin
-                            // Activate
-                            host_access_cmd <= 2'b11;
-                            read_state <= 2;
-                        end
-                        else if ((read_state == 2) && !sdram_busy) begin
-                            // Read
+                        if ((read_state == 2) && !sdram_busy) begin
+                            // Read (memory controller auto-activates if needed)
                             host_access_cmd <= 2'b01;
                             read_state <= 3;
                         end
                         else if ((read_state == 3) && !sdram_busy && !reply_pending) begin
-                            if ((FAST_USB_STREAM != 0) && active_port) begin
-                                // Latch 64-bit burst into read_tx_buf and immediately start next DDR3 fetch
+                            if (active_port) begin
+                                // Latch 64-bit burst into read_tx_buf and immediately start next fetch
                                 if (!read_tx_active) begin
                                     read_tx_buf    <= sdram_read_buffer;
                                     read_tx_active <= 1'b1;
@@ -1405,7 +1403,7 @@ module host_protocol #(
                                     else begin
                                         addr <= addr + 1;
                                         len <= len - 1;
-                                        read_state <= (FAST_USB_STREAM != 0) ? 3'd2 : 3'd1;
+                                        read_state <= 3'd2;
                                         read_pos <= 0;
                                     end
                                 end
@@ -1415,13 +1413,8 @@ module host_protocol #(
                         end
                     end
                     else if (write_state != 3'd0) begin
-                        if ((write_state == 1) && !sdram_busy) begin
-                            // Activate
-                            host_access_cmd <= 2'b11;
-                            write_state <= 2;
-                        end
-                        else if ((write_state == 2) && !sdram_busy) begin
-                            // Write
+                        if ((write_state == 2) && !sdram_busy) begin
+                            // Write (memory controller auto-activates if needed)
                             host_access_cmd <= 2'b10;
                             write_state <= 3;
                         end
@@ -1436,8 +1429,6 @@ module host_protocol #(
                                 cmd <= CMD_NOP;
                             end
                             else begin
-                                if (FAST_USB_STREAM == 0)
-                                    write_buf_full <= 0;
                                 write_state <= 0;
                                 addr <= addr + 1;
                                 len <= len - 1;
@@ -1446,12 +1437,8 @@ module host_protocol #(
                     end
                     else if (write_buf_full && !sdram_busy) begin
                         host_write_data <= write_buffer;
-                        if (FAST_USB_STREAM != 0) begin
-                            write_buf_full <= 1'b0;
-                            write_state <= 3'd2;
-                        end else begin
-                            write_state <= 3'd1;
-                        end
+                        write_buf_full <= 1'b0;
+                        write_state <= 3'd2;
                     end
                 end
             end

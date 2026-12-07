@@ -30,6 +30,8 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 const UART_READ_BLOCK_SIZE: usize = 4_096;
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
 pub(crate) const SDRAM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(any(feature = "ftdi", feature = "wasm", test))]
+pub(crate) const DDR3_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConnectionKind {
@@ -56,6 +58,16 @@ impl ConnectionKind {
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
             _ => MAX_WRITE_BLOCK_SIZE,
+        }
+    }
+
+    fn ram_size_bytes(self) -> u64 {
+        match self {
+            #[cfg(any(feature = "ftdi", feature = "wasm", test))]
+            Self::Ft245 => SDRAM_SIZE_BYTES,
+            #[cfg(any(feature = "ftdi", feature = "wasm", test))]
+            Self::UsbBulk => DDR3_SIZE_BYTES,
+            Self::Uart => SDRAM_SIZE_BYTES,
         }
     }
 }
@@ -101,6 +113,7 @@ pub(crate) struct FlashDevice {
     transport: Box<dyn Transport>,
     read_block_size: usize,
     write_block_size: usize,
+    ram_size_bytes: u64,
     capabilities: Option<ProtocolCapabilities>,
 }
 
@@ -111,14 +124,19 @@ pub(crate) struct WriteSession<'a> {
     was_running: bool,
 }
 
-pub(crate) fn validate_sdram_range(address: u32, length: usize, what: &str) -> Result<()> {
+pub(crate) fn validate_sdram_range(
+    address: u32,
+    length: usize,
+    max_bytes: u64,
+    what: &str,
+) -> Result<()> {
     let end = (address as u64)
         .checked_add(length as u64)
         .with_context(|| format!("{what} range overflows address arithmetic"))?;
-    if end > SDRAM_SIZE_BYTES {
+    if end > max_bytes {
         bail!(
             "{what} range 0x{address:08x}..0x{end:08x} exceeds {} MiB SDRAM backing store",
-            SDRAM_SIZE_BYTES / (1024 * 1024)
+            max_bytes / (1024 * 1024)
         );
     }
     Ok(())
@@ -142,8 +160,13 @@ impl FlashDevice {
             transport: Box::new(transport),
             read_block_size: connection.read_block_size(),
             write_block_size: connection.write_block_size(),
+            ram_size_bytes: connection.ram_size_bytes(),
             capabilities,
         })
+    }
+
+    pub(crate) fn ram_size_bytes(&self) -> u64 {
+        self.ram_size_bytes
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -323,7 +346,7 @@ impl FlashDevice {
         length: u32,
         mut progress: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        validate_sdram_range(address, length as usize, "read")?;
+        validate_sdram_range(address, length as usize, self.ram_size_bytes, "read")?;
         let mut result = Vec::new();
         result
             .try_reserve_exact(length as usize)
@@ -342,7 +365,7 @@ impl FlashDevice {
         length: u32,
         mut on_chunk: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        validate_sdram_range(address, length as usize, "read")?;
+        validate_sdram_range(address, length as usize, self.ram_size_bytes, "read")?;
         let was_running = self.prepare_stopped().await?;
         let operation = self.read_raw_chunks(address, length, &mut on_chunk).await;
         self.finish_stopped(was_running, operation).await
@@ -370,7 +393,7 @@ impl FlashDevice {
         length: u32,
         mut on_chunk: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        validate_sdram_range(address, length as usize, "read")?;
+        validate_sdram_range(address, length as usize, self.ram_size_bytes, "read")?;
         let mut current = address;
         let mut remaining = length as usize;
 
@@ -410,7 +433,7 @@ impl FlashDevice {
         if length == 0 {
             bail!("no data to write");
         }
-        validate_sdram_range(address, length, "write")?;
+        validate_sdram_range(address, length, self.ram_size_bytes, "write")?;
         let was_running = self.prepare_stopped().await?;
         Ok(WriteSession {
             device: self,
@@ -440,7 +463,7 @@ impl FlashDevice {
         if data.is_empty() {
             bail!("no data to write");
         }
-        validate_sdram_range(address, data.len(), "write")?;
+        validate_sdram_range(address, data.len(), self.ram_size_bytes, "write")?;
 
         let mut current_address = address;
         let mut remaining = data;
@@ -505,6 +528,7 @@ impl FlashDevice {
     ) -> Result<()> {
         let profile = crate::profile::ChipProfile::build(chip, state)?;
         let sfdp = crate::sfdp::generate_sfdp(chip)?;
+        self.validate_chip_config(chip.total_size, &sfdp)?;
         self.require_capability("chip profiles (requires protocol 9)", |c| {
             supports_chip_profile(c.version)
         })
@@ -530,6 +554,22 @@ impl FlashDevice {
         Ok(())
     }
 
+    fn validate_chip_config(&self, total_size: u32, sfdp_table: &[u8]) -> Result<u32> {
+        let erase_bursts = capacity_erase_bursts(total_size)
+            .context("chip size must be a power of two between 8 bytes and 128 MiB")?;
+        if u64::from(total_size) > self.ram_size_bytes {
+            bail!(
+                "chip size {} MiB exceeds {} MiB backing store",
+                total_size / (1024 * 1024),
+                self.ram_size_bytes / (1024 * 1024)
+            );
+        }
+        if sfdp_table.len() > 128 {
+            bail!("SFDP table exceeds 128 bytes");
+        }
+        Ok(erase_bursts)
+    }
+
     /// Explicit legacy/generic configuration, without chip-specific guarantees.
     pub(crate) async fn configure(
         &mut self,
@@ -538,6 +578,7 @@ impl FlashDevice {
         supports_4byte: bool,
         sfdp_table: &[u8],
     ) -> Result<()> {
+        self.validate_chip_config(total_size, sfdp_table)?;
         let was_running = self.prepare_stopped().await?;
         let operation = self
             .configure_raw(jedec_id, total_size, supports_4byte, sfdp_table)
@@ -552,11 +593,7 @@ impl FlashDevice {
         supports_4byte: bool,
         sfdp_table: &[u8],
     ) -> Result<()> {
-        let erase_bursts = capacity_erase_bursts(total_size)
-            .context("chip size must be a power of two between 8 bytes and 64 MiB")?;
-        if sfdp_table.len() > 128 {
-            bail!("SFDP table exceeds 128 bytes");
-        }
+        let erase_bursts = self.validate_chip_config(total_size, sfdp_table)?;
 
         let flags = u8::from(supports_4byte);
         let header = ChipConfigHeader::new(jedec_id, flags, erase_bursts, sfdp_table.len() as u8)
@@ -727,7 +764,7 @@ impl FlashDevice {
                 self.read_block_size
             );
         }
-        validate_sdram_range(address, length, "read")?;
+        validate_sdram_range(address, length, self.ram_size_bytes, "read")?;
         let header = RamHeader::read(address / 8, (length / 8) as u16)
             .context("read address exceeds the protocol field")?;
         self.transport.write_all(header.as_bytes()).await?;
@@ -747,7 +784,7 @@ impl FlashDevice {
                 self.write_block_size
             );
         }
-        validate_sdram_range(address, data.len(), "write")?;
+        validate_sdram_range(address, data.len(), self.ram_size_bytes, "write")?;
         let header = RamHeader::write(address / 8, (data.len() / 8) as u16)
             .context("write address exceeds the protocol field")?;
         let mut request = Vec::with_capacity(size_of::<RamHeader>() + data.len());

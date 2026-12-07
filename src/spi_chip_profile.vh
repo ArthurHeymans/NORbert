@@ -31,7 +31,7 @@ end
 wire [7:0] received_byte = {mosi_byte[7:1], spi_io0_in};
 wire [7:0] command_flags = sh_cmd_flags;
 wire [7:0] address_flags = sh_addr_flags;
-wire [25:0] capacity_mask = {sh_erase_bursts, 3'b111};
+wire [26:0] capacity_mask = {sh_erase_bursts, 3'b111};
 wire is_atmel = sh_is_atmel;
 wire [63:0] profile_uid = sh_uid;
 wire is_macronix = sh_valid && sh_jedec[7:0] == 8'hc2;
@@ -200,12 +200,12 @@ always @* begin
             profile_erase_index = erase_i[1:0];
         end
 end
-reg [49:0] erase_table [0:31];
-reg [49:0] erase_read_data;
-reg [17:0] erase_probe_address;
+reg [51:0] erase_table [0:31];
+reg [51:0] erase_read_data;
+reg [18:0] erase_probe_address;
 reg [2:0] erase_fetch_count = 0;
 reg erase_fetch_active = 0, erase_region_found = 0;
-reg [22:0] erase_burst_mask;
+reg [23:0] erase_burst_mask;
 wire [4:0] erase_read_address = {erase_descriptor, erase_fetch_count};
 always @(posedge clk)
     if (cfg_erase_wren) erase_table[cfg_erase_waddr] <= cfg_erase_wdata;
@@ -214,16 +214,16 @@ always @(posedge spi_clk) begin
     if (reset_cs || reset_power) begin
         erase_fetch_active <= 0; erase_region_found <= 0; erase_fetch_count <= 0;
     end else if (erase_custom && state == STA_ADDR && addr_kind == ADDR_KIND_ERASE && addr_count == 8) begin
-        erase_probe_address <= addr_next[17:0] & capacity_mask[25:8];
+        erase_probe_address <= addr_next[18:0] & capacity_mask[26:8];
         erase_fetch_active <= 1; erase_region_found <= 0; erase_fetch_count <= 0;
     end else if (erase_fetch_active) begin
         erase_fetch_count <= erase_fetch_count + 1'b1;
         if (erase_fetch_count != 0 && !erase_region_found &&
-            {1'b0,erase_probe_address} < erase_read_data[49:31]) begin
-            erase_burst_mask <= erase_read_data[22:0]; erase_region_found <= 1;
+            {1'b0,erase_probe_address} < erase_read_data[51:32]) begin
+            erase_burst_mask <= erase_read_data[23:0]; erase_region_found <= 1;
         end
         if (erase_fetch_count == 5) erase_fetch_active <= 0;
     end
 end
-wire [22:0] selected_erase_mask = erase_custom ? erase_burst_mask : write_len;
-wire [25:0] selected_erase_base = (addr_next[25:0] & capacity_mask) & ~{selected_erase_mask,3'b111};
+wire [23:0] selected_erase_mask = erase_custom ? erase_burst_mask : write_len;
+wire [26:0] selected_erase_base = (addr_next[26:0] & capacity_mask) & ~{selected_erase_mask,3'b111};
