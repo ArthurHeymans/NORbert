@@ -122,7 +122,8 @@ name = "norbert-web"
 path = "src/web_main.rs"
 required-features = ["wasm"]
 
-[profile.release]
+[profile.wasm-release]
+inherits = "release"
 opt-level = "s"
 lto = true
 codegen-units = 1

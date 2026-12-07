@@ -294,6 +294,7 @@ struct RmiiNic {
     fast_arm: Option<http::FastXipArm>,
     fast_ready: Option<FastXipReady>,
     suppress_rst: Option<([u8; 4], u16)>,
+    ws_active: bool,
     tx_buf: [u8; 1536],
 }
 
@@ -316,6 +317,7 @@ impl RmiiNic {
             fast_arm: None,
             fast_ready: None,
             suppress_rst: None,
+            ws_active: false,
             tx_buf: [0; 1536],
         }
     }
@@ -388,8 +390,10 @@ impl RmiiNic {
                 let peer_ip_le = (w6 >> 16) | (w7 << 16);
                 let peer_port_be = (w8 >> 16) as u16;
 
-                if udp_len < 16
+                if self.ws_active
+                    || udp_len < 16
                     || (20 + udp_len) > ip_total
+                    || (14 + ip_total as usize) > frame_len
                     || (34 + udp_len as usize) > frame_len
                     || resp_len > P9_MAX_PAYLOAD as u32
                 {
@@ -567,17 +571,29 @@ impl RmiiNic {
     }
 
     /// Zero-copy, I-Cache-resident `.text.hot` TCP streamer for large immutable XIP
-    /// flash assets (.js / _bg.wasm). Runs right after smoltcp transmits the HTTP 200
+    /// flash assets (.js / _bg.wasm). Runs after the peer ACKs smoltcp's HTTP 200
     /// response header, streaming 1460-byte TCP segments (up to 4 in flight) directly
     /// from XIP flash into hardware TX BRAM without smoltcp per-packet I-Cache thrashing.
+    /// Returns `true` if the transfer and FIN/ACK completed cleanly.
     #[unsafe(link_section = ".text.hot")]
     #[inline(never)]
-    fn run_xip_tcp_stream(&mut self, st: FastXipReady, hz: u64) {
+    fn run_xip_tcp_stream(&mut self, st: FastXipReady, hz: u64) -> bool {
         self.tx_buf_has_once = false;
         let peer_ip_le = u32::from_le_bytes(st.peer_ip);
         let peer_port_be = st.peer_port.to_be();
         let our_ip = self.ip;
+        let our_ip_le = u32::from_le_bytes(our_ip);
         let xip_len = st.xip_len;
+
+        // Precompute static header words (zero stack array, zero memcpy/memset!)
+        let eth_w0 = u32::from_le_bytes([st.peer_mac[0], st.peer_mac[1], st.peer_mac[2], st.peer_mac[3]]);
+        let eth_w1 = u32::from_le_bytes([st.peer_mac[4], st.peer_mac[5], OUR_MAC[0], OUR_MAC[1]]);
+        let eth_w2 = u32::from_le_bytes([OUR_MAC[2], OUR_MAC[3], OUR_MAC[4], OUR_MAC[5]]);
+        let eth_w3: u32 = 0x0045_0008; // ethertype 0x0800 + IPv4 0x45 0x00
+        let ip_w5: u32 = 0x0640_0040;  // flags=DF(0x40,0x00), TTL=64(0x40), proto=TCP(0x06)
+        let ip_w7 = (our_ip_le >> 16) | (peer_ip_le << 16);
+        let ip_w8 = (peer_ip_le >> 16) | (0x5000u32 << 16); // peer_ip[2..4] + src_port=80 BE
+        let ack_be = st.peer_ack.to_be();
 
         // Precompute static IPv4 header checksum base (excluding ip_len, ip_id, ip_csum)
         let ip_base_sum: u32 = 0x4500u32
@@ -610,7 +626,7 @@ impl RmiiNic {
 
         while acked <= xip_len {
             // 1. Transmit next data segment(s) or FIN while window & TX bank allow
-            while sent <= xip_len && sent.saturating_sub(acked) < win_limit {
+            while sent <= xip_len && win_limit > 0 && sent.saturating_sub(acked) < win_limit {
                 if unsafe { (read_volatile(NIC_STATUS) & 1) != 0 } {
                     break;
                 }
@@ -618,7 +634,11 @@ impl RmiiNic {
                 if is_fin && acked < xip_len {
                     break;
                 }
-                let chunk = if is_fin { 0 } else { (xip_len - sent).min(1460) };
+                let rem_win = win_limit.saturating_sub(sent.saturating_sub(acked));
+                let chunk = if is_fin { 0 } else { (xip_len - sent).min(1460).min(rem_win) };
+                if !is_fin && chunk == 0 {
+                    break;
+                }
                 let seq = st.base_seq.wrapping_add(sent as u32);
                 let flags: u8 = if is_fin {
                     0x11 // FIN | ACK
@@ -636,30 +656,6 @@ impl RmiiNic {
                     ip_sum = (ip_sum & 0xFFFF) + (ip_sum >> 16);
                 }
                 let ip_csum = !(ip_sum as u16);
-
-                let mut hdr = [0u8; 54];
-                hdr[0..6].copy_from_slice(&st.peer_mac);
-                hdr[6..12].copy_from_slice(&OUR_MAC);
-                hdr[12] = 0x08;
-                hdr[13] = 0x00;
-                hdr[14] = 0x45;
-                hdr[16..18].copy_from_slice(&ip_len.to_be_bytes());
-                hdr[18..20].copy_from_slice(&ip_id.to_be_bytes());
-                hdr[20] = 0x40;
-                hdr[22] = 64;
-                hdr[23] = 6;
-                hdr[24..26].copy_from_slice(&ip_csum.to_be_bytes());
-                hdr[26..30].copy_from_slice(&our_ip);
-                hdr[30..34].copy_from_slice(&st.peer_ip);
-                hdr[34] = 0;
-                hdr[35] = 80;
-                hdr[36..38].copy_from_slice(&st.peer_port.to_be_bytes());
-                hdr[38..42].copy_from_slice(&seq.to_be_bytes());
-                hdr[42..46].copy_from_slice(&st.peer_ack.to_be_bytes());
-                hdr[46] = 0x50;
-                hdr[47] = flags;
-                hdr[48] = 0x01; // window = 256
-                hdr[49] = 0x00;
 
                 // Stream payload from XIP flash (32-bit lw) -> NIC_TXBUF16 while summing checksum
                 let mut pay_le_sum: u32 = 0;
@@ -705,16 +701,24 @@ impl RmiiNic {
                     while (tcp_sum >> 16) != 0 {
                         tcp_sum = (tcp_sum & 0xFFFF) + (tcp_sum >> 16);
                     }
-                    let tcp_csum = !(tcp_sum as u16);
-                    hdr[50..52].copy_from_slice(&tcp_csum.to_be_bytes());
+                    let tcp_csum_be = (!(tcp_sum as u16)).to_be();
+                    let seq_be = seq.to_be();
 
-                    // Write 54-byte header (13 words + 1 halfword)
-                    for w in 0..13usize {
-                        let o = w << 2;
-                        let word = u32::from_le_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]]);
-                        write_volatile(NIC_TXBUF32.add(w), word);
-                    }
-                    write_volatile(NIC_TXBUF16.add(26), u16::from_le_bytes([hdr[52], hdr[53]]));
+                    // Write 54-byte Ethernet+IPv4+TCP header directly as words (no memcpy/memset!)
+                    write_volatile(NIC_TXBUF32.add(0), eth_w0);
+                    write_volatile(NIC_TXBUF32.add(1), eth_w1);
+                    write_volatile(NIC_TXBUF32.add(2), eth_w2);
+                    write_volatile(NIC_TXBUF32.add(3), eth_w3);
+                    write_volatile(NIC_TXBUF32.add(4), (ip_len.to_be() as u32) | ((ip_id.to_be() as u32) << 16));
+                    write_volatile(NIC_TXBUF32.add(5), ip_w5);
+                    write_volatile(NIC_TXBUF32.add(6), (ip_csum.to_be() as u32) | ((our_ip_le & 0xFFFF) << 16));
+                    write_volatile(NIC_TXBUF32.add(7), ip_w7);
+                    write_volatile(NIC_TXBUF32.add(8), ip_w8);
+                    write_volatile(NIC_TXBUF32.add(9), (peer_port_be as u32) | ((seq_be & 0xFFFF) << 16));
+                    write_volatile(NIC_TXBUF32.add(10), (seq_be >> 16) | ((ack_be & 0xFFFF) << 16));
+                    write_volatile(NIC_TXBUF32.add(11), (ack_be >> 16) | (0x50u32 << 16) | ((flags as u32) << 24));
+                    write_volatile(NIC_TXBUF32.add(12), 0x0001u32 | ((tcp_csum_be as u32) << 16));
+                    write_volatile(NIC_TXBUF16.add(26), 0u16); // urgent pointer
                     write_volatile(NIC_TX_CTRL, (54 + chunk) as u32);
                 }
 
@@ -722,7 +726,7 @@ impl RmiiNic {
                 sent += if is_fin { 1 } else { chunk };
             }
 
-            // 2. Drain RX frames (process ACKs for our stream; keep UDP P9 alive)
+            // 2. Drain RX frames (process ACKs & window updates; keep UDP P9 alive)
             while unsafe { (read_volatile(NIC_STATUS) & 2) != 0 } {
                 unsafe {
                     let rx_len = read_volatile(NIC_RX_LEN) as usize;
@@ -756,18 +760,19 @@ impl RmiiNic {
                             self.rx_frames = self.rx_frames.wrapping_add(1);
 
                             if (tcp_flags & 0x04) != 0 {
-                                // Peer sent RST -> abort cleanly
-                                return;
+                                return false;
                             }
                             if (tcp_flags & 0x10) != 0 {
                                 let delta = ack_num.wrapping_sub(st.base_seq) as usize;
-                                if delta > acked && delta <= xip_len + 1 {
+                                if delta > acked && delta <= sent {
                                     acked = delta;
                                     last_progress = cycles();
                                     retries = 0;
-                                    if peer_win >= 1460 {
-                                        win_limit = peer_win.min(4 * 1460);
-                                    }
+                                }
+                                if peer_win == 0 {
+                                    win_limit = 0;
+                                } else {
+                                    win_limit = 4 * 1460;
                                 }
                             }
                             continue;
@@ -778,7 +783,6 @@ impl RmiiNic {
                         }
                     }
 
-                    // Drop unrelated non-P9 frames during this short (<1s) burst
                     write_volatile(NIC_RX_LEN, 1);
                     self.rx_frames = self.rx_frames.wrapping_add(1);
                 }
@@ -790,12 +794,13 @@ impl RmiiNic {
                 last_progress = now;
                 retries += 1;
                 if retries > 18 {
-                    return;
+                    return false;
                 }
                 sent = acked;
                 win_limit = 1460;
             }
         }
+        true
     }
 }
 
@@ -850,7 +855,12 @@ impl<'a> TxToken for RmiiTxToken<'a> {
 
             *self.tx_buf_has_once = false;
             unsafe {
-                while (read_volatile(NIC_STATUS) & 1) != 0 {}
+                let t0 = cycles();
+                while (read_volatile(NIC_STATUS) & 1) != 0 {
+                    if cycles().wrapping_sub(t0) > 25_000_000 {
+                        return res;
+                    }
+                }
                 // 32-bit word writes into hardware TX BRAM (4x faster than byte writes)
                 let words = n >> 2;
                 for w in 0..words {
@@ -1013,6 +1023,7 @@ static mut HTTP_SLOTS: [http::HttpSlot; http::NUM_HTTP_SOCKETS] = [
     http::HttpSlot::new(),
     http::HttpSlot::new(),
 ];
+static mut NIC_STATE: RmiiNic = RmiiNic::new();
 
 // -----------------------------------------------------------------------------
 // Main Entry Point
@@ -1044,11 +1055,11 @@ pub extern "C" fn rust_main() -> ! {
         }
     };
 
-    let mut nic = RmiiNic::new();
+    let nic = unsafe { &mut *core::ptr::addr_of_mut!(NIC_STATE) };
 
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(OUR_MAC)));
     cfg.random_seed = cycles();
-    let mut iface = Interface::new(cfg, &mut nic, Instant::from_millis(0));
+    let mut iface = Interface::new(cfg, nic, Instant::from_millis(0));
     iface.update_ip_addrs(|addrs| {
         let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
             Ipv4Address::from_octets(FALLBACK_IP),
@@ -1089,6 +1100,7 @@ pub extern "C" fn rust_main() -> ! {
     let mut link_up = false;
     let mut heartbeat = 0u32;
     let mut http_reqs = 0u32;
+    let mut ws_owner: Option<usize> = None;
 
     uprintln!(
         "[HTTP] Web UI + WS(/ws) on http://{}.{}.{}.{}/",
@@ -1097,6 +1109,8 @@ pub extern "C" fn rust_main() -> ! {
     uprintln!("[UART] commands: [s]tatus [p]hy [d]hcp [f]lush-icache [h]elp");
 
     loop {
+        nic.ws_active = ws_owner.is_some();
+
         // 1. Hot path FIRST: drain all consecutive Protocol 9 UDP :5346 packets in `.text.hot`
         if unsafe { (read_volatile(NIC_STATUS) & 2) != 0 } {
             let _ = nic.drain_p9_fast();
@@ -1105,22 +1119,31 @@ pub extern "C" fn rust_main() -> ! {
         // 2. Poll smoltcp (ARP, ICMP, DHCPv4, TCP HTTP + WebSocket /ws)
         let now_cyc = cycles();
         let now_ms = Instant::from_millis((now_cyc.saturating_mul(1000) / hz) as i64);
-        iface.poll(now_ms, &mut nic, &mut sockets);
+        iface.poll(now_ms, nic, &mut sockets);
 
-        // 2b. If smoltcp just sent an HTTP 200 header for a large XIP asset, stream its
-        //     body in `.text.hot` at full XIP flash speed (~1+ MiB/s), then free the socket.
-        if let Some(st) = nic.fast_ready.take() {
-            nic.run_xip_tcp_stream(st, hz);
-            nic.suppress_rst = Some((st.peer_ip, st.peer_port));
-            let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
-            sock.abort();
-            let slots = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_SLOTS) };
-            slots[st.slot_idx].reset();
-            // Flush suppressed RST and immediately re-listen on port 80
-            iface.poll(now_ms, &mut nic, &mut sockets);
-            nic.suppress_rst = None;
-            let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
-            let _ = sock.listen(http::HTTP_PORT);
+        // 2b. Once the peer has ACKed smoltcp's HTTP 200 header (`send_queue() == 0`),
+        //     stream the large XIP asset in `.text.hot` (~1.2 MiB/s), then free the socket.
+        if let Some(st) = nic.fast_ready {
+            let hdr_acked = {
+                let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
+                sock.send_queue() == 0
+            };
+            if hdr_acked {
+                nic.fast_ready = None;
+                let clean = nic.run_xip_tcp_stream(st, hz);
+                if clean {
+                    nic.suppress_rst = Some((st.peer_ip, st.peer_port));
+                }
+                let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
+                sock.abort();
+                let slots = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_SLOTS) };
+                slots[st.slot_idx].reset();
+                // Flush suppressed RST (if clean) or real RST (if aborted) and re-listen
+                iface.poll(now_ms, nic, &mut sockets);
+                nic.suppress_rst = None;
+                let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
+                let _ = sock.listen(http::HTTP_PORT);
+            }
         }
 
         // 3. Handle DHCPv4 state changes
@@ -1143,6 +1166,7 @@ pub extern "C" fn rust_main() -> ! {
                     if nic.dhcp_bound {
                         nic.ip = FALLBACK_IP;
                         nic.dhcp_bound = false;
+                        iface.routes_mut().remove_default_ipv4_route();
                         iface.update_ip_addrs(|addrs| {
                             addrs.clear();
                             let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
@@ -1159,8 +1183,16 @@ pub extern "C" fn rust_main() -> ! {
         // 4. Service HTTP static bundle & WebSocket /ws sockets
         let slots = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_SLOTS) };
         for (i, &h) in tcp_handles.iter().enumerate() {
+            let fast_arm_busy = nic.fast_arm.is_some() || nic.fast_ready.is_some();
             let sock = sockets.get_mut::<tcp::Socket>(h);
-            if let Some(arm) = slots[i].poll(i, sock, &mut http_reqs, |reqs| {
+            if let Some(arm) = slots[i].poll(
+                i,
+                sock,
+                now_ms.total_millis(),
+                fast_arm_busy,
+                &mut ws_owner,
+                &mut http_reqs,
+                |reqs| {
                 let (hits, misses) = icache_stats();
                 let total = hits.saturating_add(misses);
                 let hit_pct = if total > 0 {
@@ -1200,7 +1232,7 @@ pub extern "C" fn rust_main() -> ! {
         // 5. Poll UART debug commands
         if let Some(ch) = Uart::try_get_byte() {
             match ch {
-                b's' | b'S' => print_status(&nic, http_reqs, phy_addr, link_up),
+                b's' | b'S' => print_status(nic, http_reqs, phy_addr, link_up),
                 b'p' | b'P' => {
                     if phy_addr.is_none() {
                         if let Some((addr, id1, id2)) = probe_phy() {
@@ -1221,7 +1253,7 @@ pub extern "C" fn rust_main() -> ! {
                 b'f' | b'F' => {
                     unsafe { core::arch::asm!("fence.i") };
                     uprintln!("[XIP] I-Cache flushed");
-                    print_status(&nic, http_reqs, phy_addr, link_up);
+                    print_status(nic, http_reqs, phy_addr, link_up);
                 }
                 b'h' | b'H' | b'?' => {
                     uprintln!("Commands: s=status, p=phy, d=dhcp, f=flush-icache, h=help");

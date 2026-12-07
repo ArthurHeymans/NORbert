@@ -693,7 +693,16 @@ impl WebSocketTransport {
         }) as Box<dyn FnMut(CloseEvent)>);
         ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
 
-        let s_wait = shared.clone();
+        let transport = Self {
+            ws,
+            shared: shared.clone(),
+            _onopen: onopen,
+            _onmessage: onmessage,
+            _onerror: onerror,
+            _onclose: onclose,
+        };
+
+        let s_wait = shared;
         let wait_open = poll_fn(|cx| {
             let mut st = s_wait.borrow_mut();
             if st.open {
@@ -712,14 +721,7 @@ impl WebSocketTransport {
         });
         timeout(wait_open, IO_TIMEOUT_MS, "WebSocket connect").await??;
 
-        Ok(Self {
-            ws,
-            shared,
-            _onopen: onopen,
-            _onmessage: onmessage,
-            _onerror: onerror,
-            _onclose: onclose,
-        })
+        Ok(transport)
     }
 }
 
@@ -731,12 +733,17 @@ impl Transport for WebSocketTransport {
         }
         // Send in 1024-byte binary frames to match the RV32 TCP socket buffer cleanly.
         for chunk in data.chunks(1024) {
-            // Backpressure if browser TX queue grows large (> 32 KiB)
+            // Backpressure if browser TX queue grows large (> 32 KiB), with bounded deadline
+            let mut waited_ms: u32 = 0;
             while self.ws.buffered_amount() > 32 * 1024 {
                 if !self.is_connected() {
                     bail!("WebSocket closed during write");
                 }
+                if waited_ms >= IO_TIMEOUT_MS {
+                    bail!("WebSocket write backpressure timed out");
+                }
                 TimeoutFuture::new(2).await;
+                waited_ms += 2;
             }
             self.ws
                 .send_with_u8_array(chunk)
@@ -806,7 +813,8 @@ impl WebFlashDevice {
     #[wasm_bindgen(js_name = connectWebSocket)]
     pub async fn connect_websocket(url: &str) -> Result<WebFlashDevice, JsValue> {
         let transport = WebSocketTransport::connect(url).await.map_err(js_error)?;
-        let inner = FlashDevice::new(transport, ConnectionKind::Ft245, None).map_err(js_error)?;
+        let inner =
+            FlashDevice::new(transport, ConnectionKind::WebSocket, None).map_err(js_error)?;
         Ok(Self { inner })
     }
     /// Show the WebUSB picker filtered to FT2232H devices and open channel A.

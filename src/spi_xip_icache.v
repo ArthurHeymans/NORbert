@@ -1,14 +1,14 @@
 /*
  * SPI NOR Flash XIP Controller with Direct-Mapped I-Cache
  *
- * Maps a 2 MiB XIP window (CPU addresses 0x0000_0000 .. 0x001F_FFFF) to
- * physical SPI flash addresses FLASH_BASE .. FLASH_BASE + 0x1F_FFFF
+ * Maps an 8 MiB XIP window (CPU addresses 0x0000_0000 .. 0x007F_FFFF) to
+ * physical SPI flash addresses FLASH_BASE .. FLASH_BASE + 0x7F_FFFF
  * (default FLASH_BASE = 0x200000, safely above the GW2A-18C bitstream).
  *
  * Cache geometry:
  *   - 4 KiB direct-mapped, 256 lines x 16 bytes (4 x 32-bit words/line)
  *   - Data RAM: 1024 x 32-bit (2 BSRAMs)
- *   - Tag RAM:  256 x 10-bit (1 BSRAM: [9]=valid, [8:0]=tag; 256-cycle reset/flush)
+ *   - Tag RAM:  256 x 12-bit (1 BSRAM: [11]=valid, [10:0]=tag; 256-cycle reset/flush)
  *   - Serves both instruction fetches (ibus) and read-only data loads (dbus)
  *   - SPI Mode 0, SCK = clk / 4 (~24.9 MHz @ 99.56 MHz), opcode 0x03 (Read Data)
  */

@@ -225,8 +225,10 @@ module rv32_cpu #(
 
     // CSR read mux & Zicsr write value
     wire [31:0] mstatus_val = {19'd0, 2'b11, 3'd0, mstatus_mpie, 3'd0, mstatus_mie, 3'd0};
+    reg         csr_valid;
     reg  [31:0] csr_rdata;
     always @* begin
+        csr_valid = 1'b1;
         case (csr_id)
             12'h300:          csr_rdata = (ENABLE_TRAPS != 0) ? mstatus_val : 32'd0;
             12'h301:          csr_rdata = (ENABLE_TRAPS != 0) ? 32'h4000_1100 : 32'd0; // RV32IM
@@ -238,12 +240,22 @@ module rv32_cpu #(
             12'hB00, 12'hC00: csr_rdata = mcycle[31:0];
             12'hB80, 12'hC80: csr_rdata = mcycle[63:32];
             12'hF14:          csr_rdata = 32'd0; // mhartid
-            default:          csr_rdata = 32'd0;
+            default: begin
+                csr_valid = 1'b0;
+                csr_rdata = 32'd0;
+            end
         endcase
     end
 
-    wire [31:0] csr_operand = funct3[2] ? {27'd0, rs1} : rs1_val;
+    wire [31:0] csr_operand  = funct3[2] ? {27'd0, rs1} : rs1_val;
     wire        csr_do_write = (ENABLE_TRAPS != 0) && ((funct3[1:0] == 2'b01) || (rs1 != 5'd0));
+    wire        csr_illegal  = (ENABLE_TRAPS != 0) && (!csr_valid || (csr_do_write && (csr_id[11:10] == 2'b11)));
+    wire        alui_illegal = (ENABLE_TRAPS != 0) &&
+                               ((funct3 == 3'b001 && funct7 != 7'b0000000) ||
+                                (funct3 == 3'b101 && funct7 != 7'b0000000 && funct7 != 7'b0100000));
+    wire        alu_illegal  = (ENABLE_TRAPS != 0) && !is_muldiv &&
+                               !((funct7 == 7'b0000000) ||
+                                 (funct7 == 7'b0100000 && (funct3 == 3'b000 || funct3 == 3'b101)));
     reg  [31:0] csr_wval;
     always @* begin
         case (funct3[1:0])
@@ -495,13 +507,32 @@ module rv32_cpu #(
                         end
 
                         OP_ALUI: begin
-                            wb_data <= alu_out;
-                            wb_en   <= 1'b1;
-                            state   <= S_WB;
+                            if (alui_illegal) begin
+                                trap_taken   <= 1'b1;
+                                mepc         <= pc;
+                                mcause       <= 32'd2;
+                                mtval        <= ir;
+                                mstatus_mpie <= mstatus_mie;
+                                mstatus_mie  <= 1'b0;
+                                next_pc      <= mtvec;
+                            end else begin
+                                wb_data <= alu_out;
+                                wb_en   <= 1'b1;
+                            end
+                            state <= S_WB;
                         end
 
                         OP_ALU: begin
-                            if (is_muldiv) begin
+                            if (alu_illegal) begin
+                                trap_taken   <= 1'b1;
+                                mepc         <= pc;
+                                mcause       <= 32'd2;
+                                mtval        <= ir;
+                                mstatus_mpie <= mstatus_mie;
+                                mstatus_mie  <= 1'b0;
+                                next_pc      <= mtvec;
+                                state        <= S_WB;
+                            end else if (is_muldiv) begin
                                 md_is_div     <= funct3[2];
                                 md_cnt        <= 6'd32;
                                 md_div_zero   <= (rs2_val == 32'd0);
@@ -567,7 +598,7 @@ module rv32_cpu #(
                                         next_pc      <= mtvec;
                                     end
                                 end
-                            end else if ((ENABLE_TRAPS != 0) && funct3 == 3'b100) begin
+                            end else if ((ENABLE_TRAPS != 0) && (funct3 == 3'b100 || csr_illegal)) begin
                                 trap_taken   <= 1'b1;
                                 mepc         <= pc;
                                 mcause       <= 32'd2;

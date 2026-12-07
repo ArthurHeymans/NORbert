@@ -10,8 +10,11 @@ const BUNDLE_BASE: usize = 0x0020_0000;
 const BUNDLE_MAX_SIZE: usize = 4 * 1024 * 1024;
 const BUNDLE_ENTRY_SIZE: usize = 96;
 
-/// Direct CPU byte-IO register in eth_p9_bridge (glue Port 0).
+/// Direct CPU byte-IO & non-destructive status registers in eth_p9_bridge (glue Port 0).
 const P9_CPU_IO: *mut u32 = 0x2000_030C as *mut u32;
+const P9_CPU_STAT: *const u32 = 0x2000_0310 as *const u32;
+
+const HTTP_IDLE_TIMEOUT_MS: i64 = 15_000;
 
 const FALLBACK_HTML: &[u8] = b"<!DOCTYPE html><html><head><meta charset=utf-8><title>NORbert 20K</title></head>\
 <body style='font-family:monospace;background:#0d1117;color:#e6edf3;padding:24px'>\
@@ -93,12 +96,15 @@ enum BodySrc {
 struct WsRxFrame {
     in_payload: bool,
     opcode: u8,
+    msg_is_binary: bool,
     masked: bool,
     mask: [u8; 4],
     remaining: usize,
     pos: usize,
     hdr_buf: [u8; 14],
     hdr_len: usize,
+    ping_buf: [u8; 125],
+    ping_len: u8,
 }
 
 impl WsRxFrame {
@@ -106,12 +112,15 @@ impl WsRxFrame {
         Self {
             in_payload: false,
             opcode: 0,
+            msg_is_binary: true,
             masked: false,
             mask: [0; 4],
             remaining: 0,
             pos: 0,
             hdr_buf: [0; 14],
             hdr_len: 0,
+            ping_buf: [0; 125],
+            ping_len: 0,
         }
     }
 }
@@ -171,6 +180,13 @@ pub struct HttpSlot {
     path_len: u8,
     ws_key: [u8; 32],
     ws_key_len: u8,
+    ws_upgrade: bool,
+    host_buf: [u8; 40],
+    host_len: u8,
+    origin_buf: [u8; 48],
+    origin_len: u8,
+    origin_seen: bool,
+    activity_ms: i64,
     hdr_len: usize,
     hdr_sent: usize,
     body: BodySrc,
@@ -178,6 +194,7 @@ pub struct HttpSlot {
     ws: WsRxFrame,
     ws_tx_len: usize,
     ws_tx_sent: usize,
+    ws_closing: bool,
 }
 
 impl HttpSlot {
@@ -193,6 +210,13 @@ impl HttpSlot {
             path_len: 0,
             ws_key: [0; 32],
             ws_key_len: 0,
+            ws_upgrade: false,
+            host_buf: [0; 40],
+            host_len: 0,
+            origin_buf: [0; 48],
+            origin_len: 0,
+            origin_seen: false,
+            activity_ms: 0,
             hdr_len: 0,
             hdr_sent: 0,
             body: BodySrc::Static(b""),
@@ -200,6 +224,7 @@ impl HttpSlot {
             ws: WsRxFrame::new(),
             ws_tx_len: 0,
             ws_tx_sent: 0,
+            ws_closing: false,
         }
     }
 
@@ -211,6 +236,11 @@ impl HttpSlot {
         self.method = 0;
         self.path_len = 0;
         self.ws_key_len = 0;
+        self.ws_upgrade = false;
+        self.host_len = 0;
+        self.origin_len = 0;
+        self.origin_seen = false;
+        self.activity_ms = 0;
         self.hdr_len = 0;
         self.hdr_sent = 0;
         self.body = BodySrc::Static(b"");
@@ -218,12 +248,16 @@ impl HttpSlot {
         self.ws = WsRxFrame::new();
         self.ws_tx_len = 0;
         self.ws_tx_sent = 0;
+        self.ws_closing = false;
     }
 
     pub fn poll<S>(
         &mut self,
         slot_idx: usize,
         sock: &mut tcp::Socket,
+        now_ms: i64,
+        fast_arm_busy: bool,
+        ws_owner: &mut Option<usize>,
         http_reqs: &mut u32,
         mut get_sys: S,
     ) -> Option<FastXipArm>
@@ -231,27 +265,39 @@ impl HttpSlot {
         S: FnMut(u32) -> SysSnapshot,
     {
         if !sock.is_open() {
+            if *ws_owner == Some(slot_idx) {
+                *ws_owner = None;
+                // Disable CPU reply capture and flush FIFO when WebSocket owner disconnects
+                unsafe { write_volatile(P9_CPU_IO, 0x300) };
+            }
             self.reset();
             let _ = sock.listen(HTTP_PORT);
             return None;
         }
 
-        if sock.state() == TcpState::CloseWait
-            && !matches!(self.mode, SlotMode::SendingHttp | SlotMode::FastXipPending)
+        // Enforce idle timeout on ReadingHttp and FastXipPending so stalled clients cannot tie up slots
+        if matches!(self.mode, SlotMode::ReadingHttp | SlotMode::FastXipPending)
+            && sock.state() != TcpState::Listen
         {
-            sock.close();
-            self.reset();
-            return None;
+            if self.activity_ms == 0 {
+                self.activity_ms = now_ms.max(1);
+            } else if now_ms.saturating_sub(self.activity_ms) > HTTP_IDLE_TIMEOUT_MS {
+                sock.abort();
+                self.reset();
+                return None;
+            }
         }
 
         match self.mode {
             SlotMode::ReadingHttp => {
+                // Drain any buffered HTTP request bytes BEFORE checking CloseWait (half-close safe!)
                 while sock.can_recv() && matches!(self.mode, SlotMode::ReadingHttp) {
                     let mut rx_tmp = [0u8; 128];
                     let n = match sock.recv_slice(&mut rx_tmp) {
                         Ok(n) if n > 0 => n,
                         _ => break,
                     };
+                    self.activity_ms = now_ms.max(1);
                     for &b in &rx_tmp[..n] {
                         if b == b'\r' {
                             continue;
@@ -261,9 +307,8 @@ impl HttpSlot {
                                 self.parse_request_line();
                                 self.got_req_line = true;
                             } else if self.line_len == 0 {
-                                // Empty line terminates HTTP headers (handles arbitrarily large browser headers!)
                                 *http_reqs = http_reqs.wrapping_add(1);
-                                self.handle_http_request(*http_reqs, &mut get_sys);
+                                self.handle_http_request(slot_idx, ws_owner, *http_reqs, &mut get_sys);
                                 break;
                             } else if !self.line_overflow {
                                 self.parse_header_line();
@@ -279,18 +324,36 @@ impl HttpSlot {
                     }
                 }
                 if matches!(self.mode, SlotMode::SendingHttp) {
-                    return self.pump_http_tx(slot_idx, sock);
+                    return self.pump_http_tx(slot_idx, sock, fast_arm_busy);
+                }
+                if sock.state() == TcpState::CloseWait && matches!(self.mode, SlotMode::ReadingHttp) {
+                    sock.close();
+                    self.reset();
                 }
             }
 
             SlotMode::SendingHttp => {
-                return self.pump_http_tx(slot_idx, sock);
+                return self.pump_http_tx(slot_idx, sock, fast_arm_busy);
             }
 
-            SlotMode::FastXipPending => {}
+            SlotMode::FastXipPending => {
+                if sock.state() == TcpState::CloseWait {
+                    sock.close();
+                    self.reset();
+                }
+            }
 
             SlotMode::WebSocket => {
-                self.pump_websocket(sock);
+                if sock.state() == TcpState::CloseWait && !sock.can_recv() {
+                    if *ws_owner == Some(slot_idx) {
+                        *ws_owner = None;
+                        unsafe { write_volatile(P9_CPU_IO, 0x300) };
+                    }
+                    sock.close();
+                    self.reset();
+                    return None;
+                }
+                self.pump_websocket(slot_idx, sock, ws_owner);
             }
         }
         None
@@ -318,26 +381,68 @@ impl HttpSlot {
     }
 
     fn parse_header_line(&mut self) {
-        const WS_KEY_HDR: &[u8] = b"sec-websocket-key:";
         let line = &self.buf[..self.line_len as usize];
-        if line.len() >= WS_KEY_HDR.len()
-            && line[..WS_KEY_HDR.len()].eq_ignore_ascii_case(WS_KEY_HDR)
-        {
-            let mut val = &line[WS_KEY_HDR.len()..];
-            while !val.is_empty() && (val[0] == b' ' || val[0] == b'\t') {
-                val = &val[1..];
-            }
-            while !val.is_empty() && (val[val.len() - 1] == b' ' || val[val.len() - 1] == b'\t') {
-                val = &val[..val.len() - 1];
-            }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return;
+        };
+        let name = &line[..colon];
+        let mut val = &line[colon + 1..];
+        while !val.is_empty() && (val[0] == b' ' || val[0] == b'\t') {
+            val = &val[1..];
+        }
+        while !val.is_empty() && (val[val.len() - 1] == b' ' || val[val.len() - 1] == b'\t') {
+            val = &val[..val.len() - 1];
+        }
+
+        if name.eq_ignore_ascii_case(b"sec-websocket-key") {
             let klen = val.len().min(self.ws_key.len());
             self.ws_key[..klen].copy_from_slice(&val[..klen]);
             self.ws_key_len = klen as u8;
+        } else if name.eq_ignore_ascii_case(b"upgrade") {
+            if val.eq_ignore_ascii_case(b"websocket") {
+                self.ws_upgrade = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"host") {
+            let hlen = val.len().min(self.host_buf.len());
+            self.host_buf[..hlen].copy_from_slice(&val[..hlen]);
+            self.host_len = hlen as u8;
+        } else if name.eq_ignore_ascii_case(b"origin") {
+            self.origin_seen = true;
+            let olen = val.len().min(self.origin_buf.len());
+            self.origin_buf[..olen].copy_from_slice(&val[..olen]);
+            self.origin_len = olen as u8;
         }
     }
 
-    fn handle_http_request<S>(&mut self, http_reqs: u32, get_sys: &mut S)
-    where
+    fn origin_matches_host(&self) -> bool {
+        if !self.origin_seen {
+            return true; // Non-browser CLI/test clients omit Origin
+        }
+        if self.host_len == 0 || self.origin_len == 0 {
+            return false;
+        }
+        let origin = &self.origin_buf[..self.origin_len as usize];
+        let rest = if origin.len() > 7 && origin[..7].eq_ignore_ascii_case(b"http://") {
+            &origin[7..]
+        } else if origin.len() > 8 && origin[..8].eq_ignore_ascii_case(b"https://") {
+            &origin[8..]
+        } else {
+            return false;
+        };
+        let authority = match rest.iter().position(|&b| b == b'/') {
+            Some(slash) => &rest[..slash],
+            None => rest,
+        };
+        authority.eq_ignore_ascii_case(&self.host_buf[..self.host_len as usize])
+    }
+
+    fn handle_http_request<S>(
+        &mut self,
+        slot_idx: usize,
+        ws_owner: &mut Option<usize>,
+        http_reqs: u32,
+        get_sys: &mut S,
+    ) where
         S: FnMut(u32) -> SysSnapshot,
     {
         let method = self.method;
@@ -346,9 +451,19 @@ impl HttpSlot {
         path_copy[..path_len].copy_from_slice(&self.path_buf[..path_len]);
         let path = &path_copy[..path_len];
 
-        // 1. WebSocket upgrade on /ws
+        // 1. WebSocket upgrade on /ws (with Origin==Host CSWSH check and single-owner lock)
         if method == 1 && path == b"/ws" {
-            if self.ws_key_len > 0 {
+            if !self.origin_matches_host() {
+                self.prep_http("403 Forbidden", "text/plain", false, false, false, BodySrc::Static(b"Origin mismatch\n"));
+                return;
+            }
+            if let Some(owner) = *ws_owner {
+                if owner != slot_idx {
+                    self.prep_http("409 Conflict", "text/plain", false, false, false, BodySrc::Static(b"WebSocket busy\n"));
+                    return;
+                }
+            }
+            if self.ws_key_len > 0 && self.ws_upgrade {
                 let accept = compute_ws_accept(&self.ws_key[..self.ws_key_len as usize]);
                 let mut w = BufWriter::new(&mut self.buf);
                 let _ = write!(
@@ -361,12 +476,14 @@ impl HttpSlot {
                 self.ws = WsRxFrame::new();
                 self.ws_tx_len = 0;
                 self.ws_tx_sent = 0;
-                // Flush stale glue Port 0 reply bytes and abort any half-command
-                unsafe { write_volatile(P9_CPU_IO, 0x300) };
+                self.ws_closing = false;
+                *ws_owner = Some(slot_idx);
+                // Flush FIFO, abort stale Port 0 command, and enable CPU reply capture (bit 10)
+                unsafe { write_volatile(P9_CPU_IO, 0x700) };
                 self.mode = SlotMode::WebSocket;
                 return;
             }
-            self.prep_http("400 Bad Request", "text/plain", false, false, false, BodySrc::Static(b"Missing Sec-WebSocket-Key\n"));
+            self.prep_http("400 Bad Request", "text/plain", false, false, false, BodySrc::Static(b"Invalid WebSocket upgrade\n"));
             return;
         }
 
@@ -469,7 +586,7 @@ impl HttpSlot {
         self.mode = SlotMode::SendingHttp;
     }
 
-    fn pump_http_tx(&mut self, slot_idx: usize, sock: &mut tcp::Socket) -> Option<FastXipArm> {
+    fn pump_http_tx(&mut self, slot_idx: usize, sock: &mut tcp::Socket, fast_arm_busy: bool) -> Option<FastXipArm> {
         if !sock.can_send() {
             return None;
         }
@@ -483,20 +600,22 @@ impl HttpSlot {
         }
 
         // Large XIP static assets (> 4 KiB, e.g. .js / _bg.wasm) hand off to the
-        // `.text.hot` zero-copy TCP streamer once smoltcp sends the HTTP 200 header.
-        if let BodySrc::Xip { base, len } = self.body {
-            if len > 4096 {
-                if let Some(ep) = sock.remote_endpoint() {
-                    let smoltcp::wire::IpAddress::Ipv4(v4) = ep.addr;
-                    self.mode = SlotMode::FastXipPending;
-                    return Some(FastXipArm {
-                        slot_idx,
-                        peer_ip: v4.octets(),
-                        peer_port: ep.port,
-                        xip_base: base,
-                        xip_len: len,
-                        hdr_len: self.hdr_len,
-                    });
+        // `.text.hot` zero-copy TCP streamer when no other handoff is already armed.
+        if !fast_arm_busy {
+            if let BodySrc::Xip { base, len } = self.body {
+                if len > 4096 {
+                    if let Some(ep) = sock.remote_endpoint() {
+                        let smoltcp::wire::IpAddress::Ipv4(v4) = ep.addr;
+                        self.mode = SlotMode::FastXipPending;
+                        return Some(FastXipArm {
+                            slot_idx,
+                            peer_ip: v4.octets(),
+                            peer_port: ep.port,
+                            xip_base: base,
+                            xip_len: len,
+                            hdr_len: self.hdr_len,
+                        });
+                    }
                 }
             }
         }
@@ -534,7 +653,16 @@ impl HttpSlot {
         None
     }
 
-    fn pump_websocket(&mut self, sock: &mut tcp::Socket) {
+    fn close_websocket(&mut self, slot_idx: usize, sock: &mut tcp::Socket, ws_owner: &mut Option<usize>) {
+        if *ws_owner == Some(slot_idx) {
+            *ws_owner = None;
+            unsafe { write_volatile(P9_CPU_IO, 0x300) };
+        }
+        sock.close();
+        self.reset();
+    }
+
+    fn pump_websocket(&mut self, slot_idx: usize, sock: &mut tcp::Socket, ws_owner: &mut Option<usize>) {
         // 1. Finish sending 101 Switching Protocols response header first
         if self.hdr_sent < self.hdr_len {
             if sock.can_send() {
@@ -552,9 +680,17 @@ impl HttpSlot {
                     self.ws_tx_sent += n;
                 }
             }
+            if self.ws_tx_sent < self.ws_tx_len {
+                return;
+            }
         }
 
-        // 3. Receive client WS binary frames and stream raw Protocol 9 bytes -> glue Port 0
+        if self.ws_closing {
+            self.close_websocket(slot_idx, sock, ws_owner);
+            return;
+        }
+
+        // 3. Receive client WS frames (RFC 6455: masked required, 64-bit len bounded, Ping->Pong, Close->Close)
         if sock.can_recv() {
             let mut rx_tmp = [0u8; 128];
             if let Ok(n) = sock.recv_slice(&mut rx_tmp) {
@@ -570,41 +706,70 @@ impl HttpSlot {
                             let b0 = self.ws.hdr_buf[0];
                             let b1 = self.ws.hdr_buf[1];
                             let masked = (b1 & 0x80) != 0;
+                            if !masked || (b0 & 0x70) != 0 {
+                                // RFC 6455: client frames must be masked and RSV1-3 must be 0
+                                self.buf[0] = 0x88;
+                                self.buf[1] = 0x02;
+                                self.buf[2] = 0x03; // 1002 protocol error
+                                self.buf[3] = 0xEA;
+                                self.ws_tx_sent = 0;
+                                self.ws_tx_len = 4;
+                                self.ws_closing = true;
+                                return;
+                            }
                             let len7 = (b1 & 0x7F) as usize;
                             let need = 2
                                 + if len7 == 126 { 2 } else if len7 == 127 { 8 } else { 0 }
-                                + if masked { 4 } else { 0 };
+                                + 4;
                             if self.ws.hdr_len >= need {
-                                let plen = if len7 < 126 {
-                                    len7
+                                let plen_u64: u64 = if len7 < 126 {
+                                    len7 as u64
                                 } else if len7 == 126 {
-                                    u16::from_be_bytes([self.ws.hdr_buf[2], self.ws.hdr_buf[3]]) as usize
+                                    u16::from_be_bytes([self.ws.hdr_buf[2], self.ws.hdr_buf[3]]) as u64
                                 } else {
                                     u64::from_be_bytes([
                                         self.ws.hdr_buf[2], self.ws.hdr_buf[3],
                                         self.ws.hdr_buf[4], self.ws.hdr_buf[5],
                                         self.ws.hdr_buf[6], self.ws.hdr_buf[7],
                                         self.ws.hdr_buf[8], self.ws.hdr_buf[9],
-                                    ]) as usize
+                                    ])
                                 };
-                                let mask_off = need - 4;
-                                self.ws.opcode = b0 & 0x0F;
-                                self.ws.masked = masked;
-                                if masked {
-                                    self.ws.mask.copy_from_slice(&self.ws.hdr_buf[mask_off..need]);
+                                if plen_u64 > 65536 {
+                                    self.buf[0] = 0x88;
+                                    self.buf[1] = 0x02;
+                                    self.buf[2] = 0x03; // 1009 message too big
+                                    self.buf[3] = 0xF1;
+                                    self.ws_tx_sent = 0;
+                                    self.ws_tx_len = 4;
+                                    self.ws_closing = true;
+                                    return;
                                 }
+                                let plen = plen_u64 as usize;
+                                let mask_off = need - 4;
+                                let op = b0 & 0x0F;
+                                if op == 0x2 {
+                                    self.ws.msg_is_binary = true;
+                                } else if op == 0x1 {
+                                    self.ws.msg_is_binary = false;
+                                }
+                                self.ws.opcode = op;
+                                self.ws.masked = true;
+                                self.ws.mask.copy_from_slice(&self.ws.hdr_buf[mask_off..need]);
                                 self.ws.remaining = plen;
                                 self.ws.pos = 0;
                                 self.ws.hdr_len = 0;
+                                self.ws.ping_len = 0;
                                 self.ws.in_payload = plen > 0;
 
-                                if self.ws.opcode == 0x8 {
-                                    // Close frame
-                                    sock.close();
-                                    self.reset();
+                                if op == 0x8 {
+                                    // Reply with Close frame before closing TCP
+                                    self.buf[0] = 0x88;
+                                    self.buf[1] = 0x00;
+                                    self.ws_tx_sent = 0;
+                                    self.ws_tx_len = 2;
+                                    self.ws_closing = true;
                                     return;
-                                } else if self.ws.opcode == 0x9 && plen == 0 && self.ws_tx_sent >= self.ws_tx_len {
-                                    // Empty Ping -> Pong
+                                } else if op == 0x9 && plen == 0 && self.ws_tx_sent >= self.ws_tx_len {
                                     self.buf[0] = 0x8A;
                                     self.buf[1] = 0x00;
                                     self.ws_tx_len = 2;
@@ -615,15 +780,16 @@ impl HttpSlot {
                     } else {
                         let take = (n - i).min(self.ws.remaining);
                         for k in 0..take {
-                            let raw = rx_tmp[i + k];
-                            let b = if self.ws.masked {
-                                raw ^ self.ws.mask[(self.ws.pos + k) & 3]
-                            } else {
-                                raw
-                            };
-                            if self.ws.opcode == 0x2 || self.ws.opcode == 0x0 {
-                                // Push Protocol 9 byte into glue Port 0
-                                p9_cpu_write(b);
+                            let b = rx_tmp[i + k] ^ self.ws.mask[(self.ws.pos + k) & 3];
+                            if self.ws.opcode == 0x2 || (self.ws.opcode == 0x0 && self.ws.msg_is_binary) {
+                                if !p9_cpu_write(b) {
+                                    // Port 0 stalled — abort cleanly rather than dropping mid-command bytes
+                                    self.close_websocket(slot_idx, sock, ws_owner);
+                                    return;
+                                }
+                            } else if self.ws.opcode == 0x9 && (self.ws.ping_len as usize) < self.ws.ping_buf.len() {
+                                self.ws.ping_buf[self.ws.ping_len as usize] = b;
+                                self.ws.ping_len += 1;
                             }
                         }
                         self.ws.pos += take;
@@ -631,6 +797,14 @@ impl HttpSlot {
                         i += take;
                         if self.ws.remaining == 0 {
                             self.ws.in_payload = false;
+                            if self.ws.opcode == 0x9 && self.ws_tx_sent >= self.ws_tx_len {
+                                let plen = self.ws.ping_len as usize;
+                                self.buf[0] = 0x8A;
+                                self.buf[1] = plen as u8;
+                                self.buf[2..2 + plen].copy_from_slice(&self.ws.ping_buf[..plen]);
+                                self.ws_tx_sent = 0;
+                                self.ws_tx_len = 2 + plen;
+                            }
                         }
                     }
                 }
@@ -639,7 +813,6 @@ impl HttpSlot {
 
         // 4. Drain any reply bytes from glue Port 0 -> send as unmasked binary WS frame
         if self.ws_tx_sent >= self.ws_tx_len && sock.can_send() {
-            // Reserve 4 bytes for WS header (opcode + 16-bit len)
             let mut count = 0usize;
             while count < 508 {
                 if let Some(b) = p9_cpu_try_read() {
@@ -671,24 +844,29 @@ impl HttpSlot {
     }
 }
 
+/// Poll non-destructive `P9_CPU_STAT` bit 1 (`p9_rxd_ready`) before writing a byte
+/// to `P9_CPU_IO`, so reply FIFO bytes are never popped while waiting to transmit.
 #[inline]
-fn p9_cpu_write(b: u8) {
+fn p9_cpu_write(b: u8) -> bool {
     unsafe {
-        // Wait for glue Port 0 rxd_ready (bit 9)
         let mut spins = 0u32;
-        while (read_volatile(P9_CPU_IO) & (1 << 9)) == 0 {
+        while (read_volatile(P9_CPU_STAT) & (1 << 1)) == 0 {
             spins += 1;
-            if spins > 200_000 {
-                break;
+            if spins > 400_000 {
+                return false;
             }
         }
         write_volatile(P9_CPU_IO, b as u32);
+        true
     }
 }
 
 #[inline]
 fn p9_cpu_try_read() -> Option<u8> {
     unsafe {
+        if (read_volatile(P9_CPU_STAT) & 1) == 0 {
+            return None;
+        }
         let v = read_volatile(P9_CPU_IO);
         if (v & (1 << 8)) != 0 {
             Some((v & 0xFF) as u8)
@@ -730,7 +908,8 @@ fn find_bundle_entry(path: &[u8]) -> Option<BundleEntry> {
     }
     let version = read_xip_u32(BUNDLE_BASE + 4);
     let count = read_xip_u32(BUNDLE_BASE + 8);
-    if version != 1 || count == 0 || count > 64 {
+    let total_len = read_xip_u32(BUNDLE_BASE + 12) as usize;
+    if version != 1 || count == 0 || count > 64 || total_len > BUNDLE_MAX_SIZE {
         return None;
     }
 
@@ -745,7 +924,7 @@ fn find_bundle_entry(path: &[u8]) -> Option<BundleEntry> {
             let cache_immutable = read_xip_u32(ea + 84);
             let offset = read_xip_u32(ea + 88);
             let len = read_xip_u32(ea + 92);
-            if (offset as usize).saturating_add(len as usize) <= BUNDLE_MAX_SIZE {
+            if (offset & 3) == 0 && (offset as usize).saturating_add(len as usize) <= total_len {
                 return Some(BundleEntry {
                     content_type: ct,
                     encoding,

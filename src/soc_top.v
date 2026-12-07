@@ -100,8 +100,8 @@ module soc_top #(
     // -------------------------------------------------------------------------
     // 2. Address Decode
     // -------------------------------------------------------------------------
-    wire sel_xip    = (dbus_addr[31:23] == 9'h000);                 // 0x0000_0000 .. 0x007F_FFFF (6 MiB mapped -> flash 0x200000..0x7FFFFF)
-    wire sel_sram   = (dbus_addr[31:16] == 16'h1000);               // 0x1000_0000 .. 0x1000_3FFF (16 KiB SRAM)
+    wire sel_xip    = (dbus_addr[31:23] == 9'h000);                 // 0x0000_0000 .. 0x007F_FFFF (8 MiB window -> flash 0x200000..0x9FFFFF)
+    wire sel_sram   = (dbus_addr[31:14] == 18'h04000);              // 0x1000_0000 .. 0x1000_3FFF (exact 16 KiB SRAM, no aliasing)
     wire sel_uart   = (dbus_addr[31:8]  == 24'h2000_00);            // 0x2000_0000 .. 0x2000_00FF
     wire sel_sys    = (dbus_addr[31:8]  == 24'h2000_01);            // 0x2000_0100 .. 0x2000_01FF
     wire sel_nic    = (dbus_addr[31:8]  == 24'h2000_02);            // 0x2000_0200 .. 0x2000_02FF
@@ -263,7 +263,7 @@ module soc_top #(
         .reset(reset),
         .reg_valid(dbus_valid && sel_p9 && !dbus_ready && !bus_wait_cycle),
         .reg_wstrb(dbus_wstrb),
-        .reg_addr(dbus_addr[3:0]),
+        .reg_addr(dbus_addr[4:0]),
         .reg_wdata(dbus_wdata),
         .reg_rdata(p9_reg_rdata),
         .rx_dma_active(rx_dma_active),
