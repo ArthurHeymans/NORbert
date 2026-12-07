@@ -10,13 +10,17 @@ use ftdi_nusb::{FtdiDevice, Interface};
 use futures_util::{future::Either, pin_mut};
 use gloo_timers::future::TimeoutFuture;
 use js_sys::{Function, Promise, Reflect, Uint8Array};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::future::Future;
-use wasm_bindgen::{JsCast, prelude::*};
+use std::future::{Future, poll_fn};
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    File, ReadableStreamDefaultReader, SerialOptions, SerialPort, UsbDevice, UsbDeviceFilter,
-    UsbDeviceRequestOptions, WritableStreamDefaultWriter,
+    BinaryType, CloseEvent, ErrorEvent, File, MessageEvent, ReadableStreamDefaultReader,
+    SerialOptions, SerialPort, UsbDevice, UsbDeviceFilter, UsbDeviceRequestOptions, WebSocket,
+    WritableStreamDefaultWriter,
 };
 
 const IO_TIMEOUT_MS: u32 = 5_000;
@@ -618,7 +622,193 @@ impl Transport for WebUsbTransport {
     }
 }
 
-/// Browser connection to NORbert over WebUSB or Web Serial.
+struct WsShared {
+    pending: VecDeque<u8>,
+    open: bool,
+    closed: bool,
+    error: Option<String>,
+    waker: Option<Waker>,
+}
+
+impl WsShared {
+    fn wake(&mut self) {
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
+    }
+}
+
+struct WebSocketTransport {
+    ws: WebSocket,
+    shared: Rc<RefCell<WsShared>>,
+    _onopen: Closure<dyn FnMut(JsValue)>,
+    _onmessage: Closure<dyn FnMut(MessageEvent)>,
+    _onerror: Closure<dyn FnMut(ErrorEvent)>,
+    _onclose: Closure<dyn FnMut(CloseEvent)>,
+}
+
+impl WebSocketTransport {
+    async fn connect(url: &str) -> Result<Self> {
+        let ws = WebSocket::new(url)
+            .map_err(|e| anyhow!("WebSocket({url}) failed: {}", js_value_text(&e)))?;
+        ws.set_binary_type(BinaryType::Arraybuffer);
+
+        let shared = Rc::new(RefCell::new(WsShared {
+            pending: VecDeque::new(),
+            open: false,
+            closed: false,
+            error: None,
+            waker: None,
+        }));
+
+        let s_open = shared.clone();
+        let onopen = Closure::wrap(Box::new(move |_ev: JsValue| {
+            let mut st = s_open.borrow_mut();
+            st.open = true;
+            st.wake();
+        }) as Box<dyn FnMut(JsValue)>);
+        ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+
+        let s_msg = shared.clone();
+        let onmessage = Closure::wrap(Box::new(move |ev: MessageEvent| {
+            if let Ok(abuf) = ev.data().dyn_into::<js_sys::ArrayBuffer>() {
+                let arr = Uint8Array::new(&abuf);
+                let mut bytes = vec![0u8; arr.length() as usize];
+                arr.copy_to(&mut bytes);
+                let mut st = s_msg.borrow_mut();
+                st.pending.extend(bytes);
+                st.wake();
+            }
+        }) as Box<dyn FnMut(MessageEvent)>);
+        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+
+        let s_err = shared.clone();
+        let onerror = Closure::wrap(Box::new(move |_ev: ErrorEvent| {
+            let mut st = s_err.borrow_mut();
+            st.error = Some("WebSocket error".to_owned());
+            st.closed = true;
+            st.wake();
+        }) as Box<dyn FnMut(ErrorEvent)>);
+        ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+
+        let s_close = shared.clone();
+        let onclose = Closure::wrap(Box::new(move |_ev: CloseEvent| {
+            let mut st = s_close.borrow_mut();
+            st.closed = true;
+            st.open = false;
+            st.wake();
+        }) as Box<dyn FnMut(CloseEvent)>);
+        ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+        let transport = Self {
+            ws,
+            shared: shared.clone(),
+            _onopen: onopen,
+            _onmessage: onmessage,
+            _onerror: onerror,
+            _onclose: onclose,
+        };
+
+        let s_wait = shared;
+        let wait_open = poll_fn(|cx| {
+            let mut st = s_wait.borrow_mut();
+            if st.open {
+                Poll::Ready(Ok(()))
+            } else if st.closed {
+                Poll::Ready(Err(anyhow!(
+                    "{}",
+                    st.error
+                        .as_deref()
+                        .unwrap_or("WebSocket closed before open")
+                )))
+            } else {
+                st.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        });
+        timeout(wait_open, IO_TIMEOUT_MS, "WebSocket connect").await??;
+
+        Ok(transport)
+    }
+}
+
+#[maybe_async::maybe_async(?Send)]
+impl Transport for WebSocketTransport {
+    async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        if !self.is_connected() {
+            bail!("WebSocket is disconnected");
+        }
+        // Send in 1024-byte binary frames to match the RV32 TCP socket buffer cleanly.
+        for chunk in data.chunks(1024) {
+            // Backpressure if browser TX queue grows large (> 32 KiB), with bounded deadline
+            let mut waited_ms: u32 = 0;
+            while self.ws.buffered_amount() > 32 * 1024 {
+                if !self.is_connected() {
+                    bail!("WebSocket closed during write");
+                }
+                if waited_ms >= IO_TIMEOUT_MS {
+                    bail!("WebSocket write backpressure timed out");
+                }
+                TimeoutFuture::new(2).await;
+                waited_ms += 2;
+            }
+            self.ws
+                .send_with_u8_array(chunk)
+                .map_err(|e| anyhow!("WebSocket send failed: {}", js_value_text(&e)))?;
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let shared = self.shared.clone();
+        let wait_rx = poll_fn(|cx| {
+            let mut st = shared.borrow_mut();
+            if !st.pending.is_empty() {
+                let mut n = 0;
+                while n < buffer.len() {
+                    if let Some(b) = st.pending.pop_front() {
+                        buffer[n] = b;
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Poll::Ready(Ok(n))
+            } else if st.closed {
+                Poll::Ready(Err(anyhow!(
+                    "{}",
+                    st.error.as_deref().unwrap_or("WebSocket closed")
+                )))
+            } else {
+                st.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        });
+        timeout(wait_rx, IO_TIMEOUT_MS, "WebSocket read").await?
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        self.ws.set_onopen(None);
+        self.ws.set_onmessage(None);
+        self.ws.set_onerror(None);
+        self.ws.set_onclose(None);
+        let _ = self.ws.close();
+        let mut st = self.shared.borrow_mut();
+        st.closed = true;
+        st.open = false;
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        let st = self.shared.borrow();
+        st.open && !st.closed
+    }
+}
+
+/// Browser connection to NORbert over WebUSB, Web Serial, or Ethernet WebSocket.
 #[wasm_bindgen]
 pub struct WebFlashDevice {
     inner: FlashDevice,
@@ -626,6 +816,14 @@ pub struct WebFlashDevice {
 
 #[wasm_bindgen]
 impl WebFlashDevice {
+    /// Connect to NORbert's on-device Ethernet WebSocket (`/ws`).
+    #[wasm_bindgen(js_name = connectWebSocket)]
+    pub async fn connect_websocket(url: &str) -> Result<WebFlashDevice, JsValue> {
+        let transport = WebSocketTransport::connect(url).await.map_err(js_error)?;
+        let inner =
+            FlashDevice::new(transport, ConnectionKind::WebSocket, None).map_err(js_error)?;
+        Ok(Self { inner })
+    }
     /// Show the WebUSB picker filtered to FT2232H devices and open channel A.
     #[wasm_bindgen(js_name = requestUsb)]
     pub async fn request_usb() -> Result<WebFlashDevice, JsValue> {

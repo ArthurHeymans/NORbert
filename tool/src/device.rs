@@ -30,6 +30,10 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 const UART_READ_BLOCK_SIZE: usize = 4_096;
 #[cfg(feature = "cli")]
 const ETHERNET_BLOCK_SIZE: usize = 1_440; // 180 x 8-byte DDR bursts; fits in 1500B MTU UDP datagram
+#[cfg(feature = "wasm")]
+const WEBSOCKET_READ_BLOCK_SIZE: usize = 2_048;
+#[cfg(feature = "wasm")]
+const WEBSOCKET_WRITE_BLOCK_SIZE: usize = 1_024;
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
 pub(crate) const SDRAM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(any(feature = "ftdi", feature = "wasm", test))]
@@ -43,6 +47,8 @@ pub(crate) enum ConnectionKind {
     UsbBulk,
     #[cfg(feature = "cli")]
     Ethernet,
+    #[cfg(feature = "wasm")]
+    WebSocket,
     Uart,
 }
 
@@ -55,6 +61,8 @@ impl ConnectionKind {
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
             #[cfg(feature = "cli")]
             Self::Ethernet => ETHERNET_BLOCK_SIZE,
+            #[cfg(feature = "wasm")]
+            Self::WebSocket => WEBSOCKET_READ_BLOCK_SIZE,
             Self::Uart => UART_READ_BLOCK_SIZE,
         }
     }
@@ -65,6 +73,8 @@ impl ConnectionKind {
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
             #[cfg(feature = "cli")]
             Self::Ethernet => ETHERNET_BLOCK_SIZE,
+            #[cfg(feature = "wasm")]
+            Self::WebSocket => WEBSOCKET_WRITE_BLOCK_SIZE,
             _ => MAX_WRITE_BLOCK_SIZE,
         }
     }

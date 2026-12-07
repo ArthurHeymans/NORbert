@@ -509,16 +509,28 @@ pub(crate) struct UdpTransport {
 
 impl UdpTransport {
     pub(crate) fn open(target: &str) -> Result<Self> {
-        let addr = if target.contains(':') {
+        let addr = if target.parse::<std::net::SocketAddr>().is_ok()
+            || (target.starts_with('[') && target.contains("]:"))
+            || target.matches(':').count() == 1
+        {
             target.to_string()
+        } else if target.contains(':') {
+            // Bare IPv6 address without port
+            format!("[{target}]:{P9_UDP_DEFAULT_PORT}")
         } else {
             format!("{target}:{P9_UDP_DEFAULT_PORT}")
         };
-        let socket = UdpSocket::bind("0.0.0.0:0").context("Failed to bind local UDP socket")?;
+        let bind_addr = if addr.starts_with('[') {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(bind_addr).context("Failed to bind local UDP socket")?;
         socket
             .connect(&addr)
             .with_context(|| format!("Failed to connect UDP socket to {addr}"))?;
-        socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        // Exceed eth_p9_bridge's 50 ms hardware abort window so slow STOP/START commands are not resent prematurely.
+        socket.set_read_timeout(Some(Duration::from_millis(65)))?;
         socket.set_write_timeout(Some(Duration::from_secs(1)))?;
         let seed = (std::process::id() as u16)
             ^ (std::time::SystemTime::now()
@@ -571,7 +583,7 @@ impl Transport for UdpTransport {
 
         let mut reply = [0u8; 1500];
         const MAX_ATTEMPTS: u32 = 8;
-        const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(20);
+        const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(65);
         for attempt in 0..MAX_ATTEMPTS {
             self.socket.send(&pkt).context("UDP send failed")?;
             let deadline = std::time::Instant::now() + ATTEMPT_TIMEOUT;
@@ -712,6 +724,7 @@ impl UdpTransport {
     ) -> Result<()> {
         const WINDOW: usize = 4;
         const MAX_ATTEMPTS: u32 = 8;
+        const SLOT_TIMEOUT: Duration = Duration::from_millis(65);
 
         struct Slot {
             seq: u16,
@@ -719,6 +732,7 @@ impl UdpTransport {
             len: usize,
             pkt: [u8; P9_UDP_HDR_LEN + 6],
             attempts: u32,
+            last_sent: std::time::Instant,
             data: Option<Vec<u8>>,
         }
 
@@ -749,6 +763,7 @@ impl UdpTransport {
                     len: count,
                     pkt,
                     attempts: 1,
+                    last_sent: std::time::Instant::now(),
                     data: None,
                 });
                 next_addr += count as u32;
@@ -792,25 +807,27 @@ impl UdpTransport {
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    for slot in in_flight.iter_mut() {
-                        if slot.data.is_none() {
-                            if slot.attempts >= MAX_ATTEMPTS {
-                                bail!(
-                                    "UDP pipelined read timed out after {MAX_ATTEMPTS} attempts (addr=0x{:06x}, seq={})",
-                                    slot.addr,
-                                    slot.seq
-                                );
-                            }
-                            slot.attempts += 1;
-                            self.socket
-                                .send(&slot.pkt)
-                                .context("UDP pipelined read retry failed")?;
-                        }
-                    }
-                }
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) => return Err(e).context("UDP pipelined read recv failed"),
+            }
+
+            // Check per-slot monotonic deadlines even when unrelated/duplicate datagrams arrive
+            let now = std::time::Instant::now();
+            for slot in in_flight.iter_mut() {
+                if slot.data.is_none() && now.duration_since(slot.last_sent) >= SLOT_TIMEOUT {
+                    if slot.attempts >= MAX_ATTEMPTS {
+                        bail!(
+                            "UDP pipelined read timed out after {MAX_ATTEMPTS} attempts (addr=0x{:06x}, seq={})",
+                            slot.addr,
+                            slot.seq
+                        );
+                    }
+                    slot.attempts += 1;
+                    slot.last_sent = now;
+                    self.socket
+                        .send(&slot.pkt)
+                        .context("UDP pipelined read retry failed")?;
+                }
             }
         }
         Ok(())
@@ -825,6 +842,7 @@ impl UdpTransport {
     ) -> Result<()> {
         const WINDOW: usize = 4;
         const MAX_ATTEMPTS: u32 = 8;
+        const SLOT_TIMEOUT: Duration = Duration::from_millis(65);
 
         struct Slot {
             seq: u16,
@@ -832,6 +850,7 @@ impl UdpTransport {
             len: usize,
             pkt: Vec<u8>,
             attempts: u32,
+            last_sent: std::time::Instant,
             acked: bool,
         }
 
@@ -863,6 +882,7 @@ impl UdpTransport {
                     len: count,
                     pkt,
                     attempts: 1,
+                    last_sent: std::time::Instant::now(),
                     acked: false,
                 });
                 next_addr += count as u32;
@@ -899,25 +919,26 @@ impl UdpTransport {
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    for slot in in_flight.iter_mut() {
-                        if !slot.acked {
-                            if slot.attempts >= MAX_ATTEMPTS {
-                                bail!(
-                                    "UDP pipelined write timed out after {MAX_ATTEMPTS} attempts (addr=0x{:06x}, seq={})",
-                                    slot.addr,
-                                    slot.seq
-                                );
-                            }
-                            slot.attempts += 1;
-                            self.socket
-                                .send(&slot.pkt)
-                                .context("UDP pipelined write retry failed")?;
-                        }
-                    }
-                }
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) => return Err(e).context("UDP pipelined write recv failed"),
+            }
+
+            let now = std::time::Instant::now();
+            for slot in in_flight.iter_mut() {
+                if !slot.acked && now.duration_since(slot.last_sent) >= SLOT_TIMEOUT {
+                    if slot.attempts >= MAX_ATTEMPTS {
+                        bail!(
+                            "UDP pipelined write timed out after {MAX_ATTEMPTS} attempts (addr=0x{:06x}, seq={})",
+                            slot.addr,
+                            slot.seq
+                        );
+                    }
+                    slot.attempts += 1;
+                    slot.last_sent = now;
+                    self.socket
+                        .send(&slot.pkt)
+                        .context("UDP pipelined write retry failed")?;
+                }
             }
         }
         Ok(())
