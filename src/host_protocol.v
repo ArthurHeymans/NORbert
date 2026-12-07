@@ -314,7 +314,7 @@ module host_protocol #(
     wire ft_rx_take = rx_parser_ready && ft_rx_data_available &&
                       (cmd_idle || active_port) &&
                       (serial_gate || (cmd_idle ? ungated_opcode(ft_rx_data) : cmd_ungated));
-    wire uart_rx_take = rx_parser_ready && uart_rx_available && !ft_rx_take &&
+    wire uart_rx_take = !uart_rx_flush && rx_parser_ready && uart_rx_available && !ft_rx_take &&
                         (cmd_idle || !active_port) &&
                         (serial_gate || (cmd_idle ? ungated_opcode(uart_rx_data) : cmd_ungated));
 
@@ -1056,7 +1056,7 @@ module host_protocol #(
             // stopped, so the host cannot disturb live emulation.
             // -----------------------------------------------------------
             begin
-                if (rxd_strobe_buf) begin
+                if (rxd_strobe_buf && !(uart_rx_flush && !active_port)) begin
                     serial_idle_count <= 0;
                     serial_idle_expired_q <= 0;
 

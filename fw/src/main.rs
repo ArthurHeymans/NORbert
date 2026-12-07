@@ -6,6 +6,14 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 
+use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+
+mod http;
+
 // -----------------------------------------------------------------------------
 // Startup assembly (placed at 0x0000_0000 in SPI Flash XIP)
 // -----------------------------------------------------------------------------
@@ -70,6 +78,7 @@ const P9_RX_CFG: *mut u32 = 0x2000_0304 as *mut u32;
 const P9_TX_CFG: *mut u32 = 0x2000_0308 as *mut u32;
 
 const NIC_TXBUF: *mut u8 = 0x2000_1000 as *mut u8;
+const NIC_TXBUF16: *mut u16 = 0x2000_1000 as *mut u16;
 const NIC_RXBUF: *const u8 = 0x2000_2000 as *const u8;
 const NIC_TXBUF32: *mut u32 = 0x2000_1000 as *mut u32;
 const NIC_RXBUF32: *const u32 = 0x2000_2000 as *const u32;
@@ -82,7 +91,7 @@ const P9_HDR_OFF: usize = 50;
 const P9_MAX_PAYLOAD: usize = 1464;
 
 const OUR_MAC: [u8; 6] = [0x02, 0x4E, 0x4F, 0x52, 0x20, 0x4B];
-const DHCP_XID: [u8; 4] = [0x4E, 0x4F, 0x52, 0x20];
+const FALLBACK_IP: [u8; 4] = [192, 168, 1, 200];
 
 // -----------------------------------------------------------------------------
 // Debug UART Driver
@@ -162,7 +171,7 @@ fn icache_stats() -> (u32, u32) {
 }
 
 // -----------------------------------------------------------------------------
-// RMII NIC + MDIO Driver
+// MDIO PHY Driver
 // -----------------------------------------------------------------------------
 fn mdio_wait() {
     unsafe {
@@ -193,7 +202,6 @@ fn mdio_write(phy: u8, reg: u8, val: u16) {
     mdio_wait();
 }
 
-/// Advertise 100BASE-TX Full Duplex only (the RMII MAC runs fixed 100M FD) and restart autoneg.
 fn configure_phy_100fd(phy: u8) {
     mdio_write(phy, 4, 0x0101); // ANAR: 100BASE-TX FD + IEEE 802.3 selector
     let bmcr = mdio_read(phy, 0);
@@ -211,37 +219,29 @@ fn probe_phy() -> Option<(u8, u16, u16)> {
     None
 }
 
-fn nic_send(frame: &[u8]) {
-    let len = frame.len().min(1518);
-    if len < 14 {
-        return;
-    }
-    unsafe {
-        while (read_volatile(NIC_STATUS) & 1) != 0 {}
-        for (i, &b) in frame[..len].iter().enumerate() {
-            write_volatile(NIC_TXBUF.add(i), b);
-        }
-        write_volatile(NIC_TX_CTRL, len as u32);
-    }
-}
-
-fn nic_recv(buf: &mut [u8]) -> Option<usize> {
-    unsafe {
-        if (read_volatile(NIC_STATUS) & 2) == 0 {
-            return None;
-        }
-        let len = (read_volatile(NIC_RX_LEN) as usize).min(buf.len());
-        for i in 0..len {
-            buf[i] = read_volatile(NIC_RXBUF.add(i));
-        }
-        // ACK and advance ping-pong bank
-        write_volatile(NIC_RX_LEN, 1);
-        Some(len)
-    }
+fn print_phy_regs(phy: u8) {
+    let bmcr = mdio_read(phy, 0);
+    let _ = mdio_read(phy, 1);
+    let bmsr = mdio_read(phy, 1);
+    let id1 = mdio_read(phy, 2);
+    let id2 = mdio_read(phy, 3);
+    let anar = mdio_read(phy, 4);
+    let anlpar = mdio_read(phy, 5);
+    uprintln!(
+        "[PHY @{}] ID={:04x}:{:04x} BMCR={:04x} BMSR={:04x} ANAR={:04x} ANLPAR={:04x} link={}",
+        phy,
+        id1,
+        id2,
+        bmcr,
+        bmsr,
+        anar,
+        anlpar,
+        if (bmsr & 0x0004) != 0 { "UP" } else { "DOWN" }
+    );
 }
 
 // -----------------------------------------------------------------------------
-// Networking Helpers (Checksum, ARP, IPv4, ICMP, UDP, DHCP)
+// Zero-Copy Protocol 9 UDP Fast Path + smoltcp RMII NIC Device
 // -----------------------------------------------------------------------------
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
@@ -265,42 +265,46 @@ fn put_be16(buf: &mut [u8], off: usize, v: u16) {
     buf[off + 1] = b[1];
 }
 
-fn get_be16(buf: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([buf[off], buf[off + 1]])
+#[derive(Copy, Clone)]
+struct FastXipReady {
+    slot_idx: usize,
+    peer_mac: [u8; 6],
+    peer_ip: [u8; 4],
+    peer_port: u16,
+    base_seq: u32,
+    peer_ack: u32,
+    xip_base: usize,
+    xip_len: usize,
 }
 
-struct NetState {
+struct RmiiNic {
     ip: [u8; 4],
     dhcp_bound: bool,
-    dhcp_server: [u8; 4],
     rx_frames: u32,
     tx_frames: u32,
-    arp_replies: u32,
-    icmp_replies: u32,
-    udp_replies: u32,
     p9_ok: u32,
     p9_err: u32,
     p9_replay: u32,
-    // At-most-once replay tracking (keyed by peer IP + UDP port + seq)
     once_valid: bool,
     once_ip: [u8; 4],
     once_port: u16,
     once_seq: u16,
     once_tx_len: usize,
     tx_buf_has_once: bool,
+    fast_arm: Option<http::FastXipArm>,
+    fast_ready: Option<FastXipReady>,
+    suppress_rst: Option<([u8; 4], u16)>,
+    ws_active: bool,
+    tx_buf: [u8; 1536],
 }
 
-impl NetState {
+impl RmiiNic {
     const fn new() -> Self {
         Self {
-            ip: [192, 168, 1, 200], // Fallback static IP until DHCP binds
+            ip: FALLBACK_IP,
             dhcp_bound: false,
-            dhcp_server: [0, 0, 0, 0],
             rx_frames: 0,
             tx_frames: 0,
-            arp_replies: 0,
-            icmp_replies: 0,
-            udp_replies: 0,
             p9_ok: 0,
             p9_err: 0,
             p9_replay: 0,
@@ -310,15 +314,18 @@ impl NetState {
             once_seq: 0,
             once_tx_len: 0,
             tx_buf_has_once: false,
+            fast_arm: None,
+            fast_ready: None,
+            suppress_rst: None,
+            ws_active: false,
+            tx_buf: [0; 1536],
         }
     }
 
     /// Zero-copy, zero-call, zero-memcpy hot path for NORbert Protocol 9 UDP (port 5346).
     /// Placed in `.text.hot` (< 1 KiB contiguous) so it stays 100% resident in the 4 KiB
     /// direct-mapped I-Cache with zero conflict misses during sustained bulk transfers.
-    /// Drains all consecutive P9 packets from the 4-bank RX ring before returning.
-    /// Returns true if at least one P9 packet was handled, or false if the head packet
-    /// belongs to the slow path (ARP/DHCP/ICMP/UDP echo).
+    /// Intercepts UDP :5346 frames before smoltcp ever sees them.
     #[unsafe(link_section = ".text.hot")]
     #[inline(never)]
     fn drain_p9_fast(&mut self) -> bool {
@@ -326,13 +333,10 @@ impl NetState {
         let our_ip_le = u32::from_le_bytes(self.ip);
         let our_ip_hi = u16::from_be_bytes([self.ip[0], self.ip[1]]) as u32;
         let our_ip_lo = u16::from_be_bytes([self.ip[2], self.ip[3]]) as u32;
-        // Precompute constant portion of IPv4 header checksum:
-        // ver/ihl(0x4500) + ttl/proto(0x4011) + src_ip
         let ip_csum_base: u32 = 0x4500 + 0x4011 + our_ip_hi + our_ip_lo;
 
-        // Constant MAC words (OUR_MAC = [02, 4E, 4F, 52, 20, 4B])
-        const MAC_HI16: u32 = 0x4E02; // bytes [0..2] LE
-        const MAC_LO32: u32 = 0x4B20_524F; // bytes [2..6] LE
+        const MAC_HI16: u32 = 0x4E02;
+        const MAC_LO32: u32 = 0x4B20_524F;
 
         unsafe {
             while (read_volatile(NIC_STATUS) & 2) != 0 {
@@ -341,27 +345,20 @@ impl NetState {
                     break;
                 }
 
-                // Read 13 header words directly into registers (zero stack buffers / memcpy)
-                let w0 = read_volatile(NIC_RXBUF32.add(0)); // dst_mac[0..4]
-                let w1 = read_volatile(NIC_RXBUF32.add(1)); // dst_mac[4..6], src_mac[0..2]
-                let w2 = read_volatile(NIC_RXBUF32.add(2)); // src_mac[2..6]
-                let w3 = read_volatile(NIC_RXBUF32.add(3)); // ethertype[12..14], ip_ver_ihl[14], dscp[15]
-                let w4 = read_volatile(NIC_RXBUF32.add(4)); // ip_len[16..18], ip_id[18..20]
-                let w5 = read_volatile(NIC_RXBUF32.add(5)); // ip_frag[20..22], ttl[22], proto[23]
-                let w6 = read_volatile(NIC_RXBUF32.add(6)); // ip_csum[24..26], src_ip[0..2]
-                let w7 = read_volatile(NIC_RXBUF32.add(7)); // src_ip[2..4], dst_ip[0..2]
-                let w8 = read_volatile(NIC_RXBUF32.add(8)); // dst_ip[2..4], udp_sport[34..36]
-                let w9 = read_volatile(NIC_RXBUF32.add(9)); // udp_dport[36..38], udp_len[38..40]
-                let w10 = read_volatile(NIC_RXBUF32.add(10)); // udp_csum[40..42], magic[42], flags[43]
-                let w11 = read_volatile(NIC_RXBUF32.add(11)); // seq[44..46], resp_len[46..48]
-                let _ = (w0, w4);
+                let w0 = read_volatile(NIC_RXBUF32.add(0));
+                let w1 = read_volatile(NIC_RXBUF32.add(1));
+                let w2 = read_volatile(NIC_RXBUF32.add(2));
+                let w3 = read_volatile(NIC_RXBUF32.add(3));
+                let w4 = read_volatile(NIC_RXBUF32.add(4));
+                let w5 = read_volatile(NIC_RXBUF32.add(5));
+                let w6 = read_volatile(NIC_RXBUF32.add(6));
+                let w7 = read_volatile(NIC_RXBUF32.add(7));
+                let w8 = read_volatile(NIC_RXBUF32.add(8));
+                let w9 = read_volatile(NIC_RXBUF32.add(9));
+                let w10 = read_volatile(NIC_RXBUF32.add(10));
+                let w11 = read_volatile(NIC_RXBUF32.add(11));
+                let _ = w0;
 
-                // Fast filter:
-                //   ethertype == 0x0800 (LE: 0x0008 in w3[15:0]), ver_ihl == 0x45 (w3[23:16])
-                //   non-fragmented (w5[15:0] & 0xFF3F == 0 in LE -> flags_frag BE & 0x3FFF == 0)
-                //   proto == 17 (w5[31:24] == 0x11)
-                //   udp_dport == 5346 = 0x14E2 (LE: 0xE214 in w9[15:0])
-                //   magic == 0x4E (w10[23:16])
                 if (w3 & 0x00FF_FFFF) != 0x0045_0008
                     || (w5 & 0xFF00_FF3F) != 0x1100_0000
                     || (w9 & 0xFFFF) != 0xE214
@@ -370,7 +367,6 @@ impl NetState {
                     break;
                 }
 
-                // Check dst_ip == self.ip (dst_ip bytes [30..34] = w7[31:16] | w8[15:0]<<16)
                 let dst_ip_le = (w7 >> 16) | (w8 << 16);
                 if dst_ip_le != our_ip_le {
                     break;
@@ -379,8 +375,6 @@ impl NetState {
                 handled_any = true;
                 self.rx_frames = self.rx_frames.wrapping_add(1);
 
-                // udp_len is BE in w9[31:16]: hi = w9[23:16], lo = w9[31:24]
-                // ip_total is BE in w4[15:0]: hi = w4[7:0], lo = w4[15:8]
                 let ip_total = ((w4 & 0xFF) << 8) | ((w4 >> 8) & 0xFF);
                 let udp_len = (((w9 >> 16) & 0xFF) << 8) | ((w9 >> 24) & 0xFF);
                 let flags = (w10 >> 24) as u8;
@@ -393,12 +387,13 @@ impl NetState {
                     (w11 >> 16) & 0xFFFF
                 };
 
-                // Peer IP (bytes 26..30 = w6[31:16] | w7[15:0]<<16) & UDP src port (w8[31:16])
                 let peer_ip_le = (w6 >> 16) | (w7 << 16);
-                let peer_port_be = (w8 >> 16) as u16; // raw wire bytes [34, 35]
+                let peer_port_be = (w8 >> 16) as u16;
 
-                if udp_len < 16
+                if self.ws_active
+                    || udp_len < 16
                     || (20 + udp_len) > ip_total
+                    || (14 + ip_total as usize) > frame_len
                     || (34 + udp_len as usize) > frame_len
                     || resp_len > P9_MAX_PAYLOAD as u32
                 {
@@ -415,7 +410,6 @@ impl NetState {
 
                 let p9_req_len = udp_len - 16;
 
-                // At-most-once duplicate check (only for FLAG_ONCE commands)
                 if once {
                     let peer_ip_bytes = peer_ip_le.to_le_bytes();
                     let peer_port = u16::from_be(peer_port_be);
@@ -426,14 +420,12 @@ impl NetState {
                     {
                         write_volatile(NIC_RX_LEN, 1);
                         if self.tx_buf_has_once {
-                            // Wait for the previous TX bank (holding the cached ONCE reply) to be free
                             while (read_volatile(NIC_STATUS) & (1 << 5)) != 0 {}
                             write_volatile(NIC_TX_CTRL, (1u32 << 31) | (self.once_tx_len as u32));
                             self.tx_frames = self.tx_frames.wrapping_add(1);
                             self.p9_replay = self.p9_replay.wrapping_add(1);
                             continue;
                         } else {
-                            // TX bank was clobbered; emit header-only LOST (status=2)
                             let mut hdr = [0u8; 52];
                             hdr[6..8].copy_from_slice(&(w1 >> 16).to_le_bytes()[..2]);
                             hdr[8..12].copy_from_slice(&w2.to_le_bytes());
@@ -446,11 +438,9 @@ impl NetState {
                     }
                 }
 
-                // Wait for a free ping-pong TX bank (usually immediately ready!)
                 while (read_volatile(NIC_STATUS) & 1) != 0 {}
                 self.tx_buf_has_once = false;
 
-                // Kick zero-copy hardware streamer: NIC RX[50..] -> glue -> NIC TX[50..]
                 write_volatile(P9_RX_CFG, (p9_req_len << 16) | (P9_HDR_OFF as u32));
                 write_volatile(P9_TX_CFG, (resp_len << 16) | (P9_HDR_OFF as u32));
                 write_volatile(P9_CTRL_STAT, 1u32 | if term_a0 { 4u32 } else { 0u32 });
@@ -462,7 +452,6 @@ impl NetState {
                     }
                 };
 
-                // Release RX bank immediately so RMII RX can reuse it
                 write_volatile(NIC_RX_LEN, 1);
 
                 let timed_out = (stat & 4) != 0;
@@ -470,11 +459,9 @@ impl NetState {
                 let status: u32 = if timed_out { 1 } else { 0 };
                 let total_len = (P9_HDR_OFF as u32) + tx_cap;
 
-                // Build 50-byte reply header directly in NIC_TXBUF32 (12 word stores + 2 bytes)
                 let reply_udp_len = 16 + tx_cap;
                 let reply_ip_len = 20 + reply_udp_len;
 
-                // Inline IPv4 header checksum (3 additions + 2 folds!)
                 let peer_hi = (((w6 >> 16) & 0xFF) << 8) | ((w6 >> 24) & 0xFF);
                 let peer_lo = ((w7 & 0xFF) << 8) | ((w7 >> 8) & 0xFF);
                 let mut csum = ip_csum_base + reply_ip_len + peer_hi + peer_lo;
@@ -485,19 +472,18 @@ impl NetState {
                 let ip_len_le = ((reply_ip_len & 0xFF) << 8) | (reply_ip_len >> 8);
                 let udp_len_le = ((reply_udp_len & 0xFF) << 8) | (reply_udp_len >> 8);
 
-                // w0..w2: dst_mac = rx src_mac (w1[31:16], w2[31:0]), src_mac = OUR_MAC
                 let tx_w0 = (w1 >> 16) | (w2 << 16);
                 let tx_w1 = (w2 >> 16) | (MAC_HI16 << 16);
                 let tx_w2 = MAC_LO32;
-                let tx_w3 = 0x0045_0008; // ethertype=0x0800, ver_ihl=0x45, dscp=0
-                let tx_w4 = ip_len_le; // ip_len BE, ip_id=0
-                let tx_w5 = 0x1140_0000; // flags_frag=0, ttl=64, proto=17
+                let tx_w3 = 0x0045_0008;
+                let tx_w4 = ip_len_le;
+                let tx_w5 = 0x1140_0000;
                 let tx_w6 = csum_le | ((our_ip_le & 0xFFFF) << 16);
                 let tx_w7 = (our_ip_le >> 16) | ((peer_ip_le & 0xFFFF) << 16);
-                let tx_w8 = (peer_ip_le >> 16) | (0xE214 << 16); // dst_ip[2..4], sport=5346 BE
-                let tx_w9 = (peer_port_be as u32) | (udp_len_le << 16); // dport, udp_len BE
-                let tx_w10 = ((flags as u32) << 24) | ((P9_MAGIC_VER as u32) << 16); // csum=0, magic, flags
-                let tx_w11 = (seq as u32) | (tx_cap << 16); // seq LE, resp_len LE
+                let tx_w8 = (peer_ip_le >> 16) | (0xE214 << 16);
+                let tx_w9 = (peer_port_be as u32) | (udp_len_le << 16);
+                let tx_w10 = ((flags as u32) << 24) | ((P9_MAGIC_VER as u32) << 16);
+                let tx_w11 = (seq as u32) | (tx_cap << 16);
 
                 write_volatile(NIC_TXBUF32.add(0), tx_w0);
                 write_volatile(NIC_TXBUF32.add(1), tx_w1);
@@ -514,7 +500,6 @@ impl NetState {
                 write_volatile(NIC_TXBUF.add(48), status as u8);
                 write_volatile(NIC_TXBUF.add(49), 0);
 
-                // Kick Ethernet TX (immediately advances ping-pong TX bank!)
                 write_volatile(NIC_TX_CTRL, total_len);
                 self.tx_frames = self.tx_frames.wrapping_add(1);
 
@@ -536,24 +521,16 @@ impl NetState {
         handled_any
     }
 
-    fn write_p9_tx_header(
-        &self,
-        rx_hdr: &[u8; 52],
-        flags: u8,
-        seq: u16,
-        resp_len: u16,
-        status: u16,
-    ) {
+    fn send_p9_header_only(&mut self, rx_hdr: &[u8; 52], flags: u8, seq: u16, status: u16) {
+        self.tx_buf_has_once = false;
         let mut out = [0u8; 52];
-        // Ethernet header: swap dst/src
         out[0..6].copy_from_slice(&rx_hdr[6..12]);
         out[6..12].copy_from_slice(&OUR_MAC);
         out[12] = 0x08;
         out[13] = 0x00;
 
-        // IPv4 header
-        let udp_len = (16 + resp_len) as u16;
-        let ip_len = 20 + udp_len;
+        let udp_len: u16 = 16;
+        let ip_len: u16 = 20 + udp_len;
         out[14] = 0x45;
         put_be16(&mut out, 16, ip_len);
         out[22] = 64;
@@ -563,22 +540,20 @@ impl NetState {
         let ip_csum = internet_checksum(&out[14..34]);
         put_be16(&mut out, 24, ip_csum);
 
-        // UDP header (swap ports, checksum = 0 legal on IPv4)
         put_be16(&mut out, 34, P9_UDP_PORT);
         out[36] = rx_hdr[34];
         out[37] = rx_hdr[35];
         put_be16(&mut out, 38, udp_len);
         put_be16(&mut out, 40, 0);
 
-        // 8-byte NORbert UDP envelope
         out[42] = P9_MAGIC_VER;
         out[43] = flags;
         out[44..46].copy_from_slice(&seq.to_le_bytes());
-        out[46..48].copy_from_slice(&resp_len.to_le_bytes());
+        out[46..48].copy_from_slice(&0u16.to_le_bytes());
         out[48..50].copy_from_slice(&status.to_le_bytes());
 
         unsafe {
-            // Write first 48 bytes as 12 x 32-bit words, then bytes 48..49
+            while (read_volatile(NIC_STATUS) & 1) != 0 {}
             for w in 0..12usize {
                 let word = u32::from_le_bytes([
                     out[w * 4],
@@ -590,328 +565,419 @@ impl NetState {
             }
             write_volatile(NIC_TXBUF.add(48), out[48]);
             write_volatile(NIC_TXBUF.add(49), out[49]);
-        }
-    }
-
-    fn send_p9_header_only(&mut self, rx_hdr: &[u8; 52], flags: u8, seq: u16, status: u16) {
-        self.tx_buf_has_once = false;
-        unsafe {
-            while (read_volatile(NIC_STATUS) & 1) != 0 {}
-            self.write_p9_tx_header(rx_hdr, flags, seq, 0, status);
             write_volatile(NIC_TX_CTRL, P9_HDR_OFF as u32);
         }
         self.tx_frames = self.tx_frames.wrapping_add(1);
     }
 
-    fn send_slow_frame(&mut self, frame: &[u8]) {
+    /// Zero-copy, I-Cache-resident `.text.hot` TCP streamer for large immutable XIP
+    /// flash assets (.js / _bg.wasm). Runs after the peer ACKs smoltcp's HTTP 200
+    /// response header, streaming 1460-byte TCP segments (up to 4 in flight) directly
+    /// from XIP flash into hardware TX BRAM without smoltcp per-packet I-Cache thrashing.
+    /// Returns `true` if the transfer and FIN/ACK completed cleanly.
+    #[unsafe(link_section = ".text.hot")]
+    #[inline(never)]
+    fn run_xip_tcp_stream(&mut self, st: FastXipReady, hz: u64) -> bool {
         self.tx_buf_has_once = false;
-        nic_send(frame);
-        self.tx_frames = self.tx_frames.wrapping_add(1);
-    }
+        let peer_ip_le = u32::from_le_bytes(st.peer_ip);
+        let peer_port_be = st.peer_port.to_be();
+        let our_ip = self.ip;
+        let our_ip_le = u32::from_le_bytes(our_ip);
+        let xip_len = st.xip_len;
 
-    fn send_dhcp(&mut self, msg_type: u8, req_ip: Option<[u8; 4]>, server_ip: Option<[u8; 4]>) {
-        let mut pkt = [0u8; 342];
-        // Ethernet header (broadcast)
-        pkt[0..6].copy_from_slice(&[0xFF; 6]);
-        pkt[6..12].copy_from_slice(&OUR_MAC);
-        put_be16(&mut pkt, 12, 0x0800);
+        // Precompute static header words (zero stack array, zero memcpy/memset!)
+        let eth_w0 = u32::from_le_bytes([st.peer_mac[0], st.peer_mac[1], st.peer_mac[2], st.peer_mac[3]]);
+        let eth_w1 = u32::from_le_bytes([st.peer_mac[4], st.peer_mac[5], OUR_MAC[0], OUR_MAC[1]]);
+        let eth_w2 = u32::from_le_bytes([OUR_MAC[2], OUR_MAC[3], OUR_MAC[4], OUR_MAC[5]]);
+        let eth_w3: u32 = 0x0045_0008; // ethertype 0x0800 + IPv4 0x45 0x00
+        let ip_w5: u32 = 0x0640_0040;  // flags=DF(0x40,0x00), TTL=64(0x40), proto=TCP(0x06)
+        let ip_w7 = (our_ip_le >> 16) | (peer_ip_le << 16);
+        let ip_w8 = (peer_ip_le >> 16) | (0x5000u32 << 16); // peer_ip[2..4] + src_port=80 BE
+        let ack_be = st.peer_ack.to_be();
 
-        // BOOTP/DHCP payload starts at offset 42 (14 Eth + 20 IP + 8 UDP)
-        let d = 42;
-        pkt[d] = 1; // BOOTREQUEST
-        pkt[d + 1] = 1; // Ethernet
-        pkt[d + 2] = 6; // MAC len
-        pkt[d + 4..d + 8].copy_from_slice(&DHCP_XID);
-        put_be16(&mut pkt, d + 10, 0x8000); // Broadcast flag
-        pkt[d + 28..d + 34].copy_from_slice(&OUR_MAC);
-        // DHCP magic cookie
-        pkt[d + 236..d + 240].copy_from_slice(&[99, 130, 83, 99]);
+        // Precompute static IPv4 header checksum base (excluding ip_len, ip_id, ip_csum)
+        let ip_base_sum: u32 = 0x4500u32
+            + 0x4000u32
+            + 0x4006u32
+            + u16::from_be_bytes([our_ip[0], our_ip[1]]) as u32
+            + u16::from_be_bytes([our_ip[2], our_ip[3]]) as u32
+            + u16::from_be_bytes([st.peer_ip[0], st.peer_ip[1]]) as u32
+            + u16::from_be_bytes([st.peer_ip[2], st.peer_ip[3]]) as u32;
 
-        let mut o = d + 240;
-        // Option 53: DHCP Message Type
-        pkt[o] = 53;
-        pkt[o + 1] = 1;
-        pkt[o + 2] = msg_type;
-        o += 3;
+        // Precompute static TCP pseudo-header + fixed TCP header words
+        let tcp_base_sum: u32 = u16::from_be_bytes([our_ip[0], our_ip[1]]) as u32
+            + u16::from_be_bytes([our_ip[2], our_ip[3]]) as u32
+            + u16::from_be_bytes([st.peer_ip[0], st.peer_ip[1]]) as u32
+            + u16::from_be_bytes([st.peer_ip[2], st.peer_ip[3]]) as u32
+            + 6u32
+            + 80u32
+            + (st.peer_port as u32)
+            + (st.peer_ack >> 16)
+            + (st.peer_ack & 0xFFFF)
+            + 256u32; // our RX window
 
-        if let Some(ip) = req_ip {
-            pkt[o] = 50; // Requested IP
-            pkt[o + 1] = 4;
-            pkt[o + 2..o + 6].copy_from_slice(&ip);
-            o += 6;
-        }
-        if let Some(srv) = server_ip {
-            pkt[o] = 54; // Server Identifier
-            pkt[o + 1] = 4;
-            pkt[o + 2..o + 6].copy_from_slice(&srv);
-            o += 6;
-        }
-        // Option 55: Parameter Request List (subnet, router)
-        pkt[o] = 55;
-        pkt[o + 1] = 2;
-        pkt[o + 2] = 1;
-        pkt[o + 3] = 3;
-        o += 4;
-        // End option
-        pkt[o] = 255;
-        o += 1;
+        let mut acked: usize = 0;
+        let mut sent: usize = 0;
+        let mut ip_id: u16 = 0x4E00;
+        let mut win_limit: usize = 4 * 1460;
+        let rto_cyc = hz / 6; // ~166 ms retransmit timeout
+        let mut last_progress = cycles();
+        let mut retries: u32 = 0;
 
-        let total_len = o.max(300);
-        let udp_len = (total_len - 34) as u16;
-        let ip_len = (total_len - 14) as u16;
+        while acked <= xip_len {
+            // 1. Transmit next data segment(s) or FIN while window & TX bank allow
+            while sent <= xip_len && win_limit > 0 && sent.saturating_sub(acked) < win_limit {
+                if unsafe { (read_volatile(NIC_STATUS) & 1) != 0 } {
+                    break;
+                }
+                let is_fin = sent == xip_len;
+                if is_fin && acked < xip_len {
+                    break;
+                }
+                let rem_win = win_limit.saturating_sub(sent.saturating_sub(acked));
+                let chunk = if is_fin { 0 } else { (xip_len - sent).min(1460).min(rem_win) };
+                if !is_fin && chunk == 0 {
+                    break;
+                }
+                let seq = st.base_seq.wrapping_add(sent as u32);
+                let flags: u8 = if is_fin {
+                    0x11 // FIN | ACK
+                } else if sent + chunk == xip_len {
+                    0x18 // PSH | ACK
+                } else {
+                    0x10 // ACK
+                };
+                let ip_len = (40 + chunk) as u16;
+                let tcp_len = (20 + chunk) as u16;
+                ip_id = ip_id.wrapping_add(1);
 
-        // IPv4 header (offset 14..34)
-        pkt[14] = 0x45;
-        put_be16(&mut pkt, 16, ip_len);
-        pkt[22] = 64; // TTL
-        pkt[23] = 17; // UDP
-        pkt[26..30].copy_from_slice(&[0, 0, 0, 0]);
-        pkt[30..34].copy_from_slice(&[255, 255, 255, 255]);
-        let ip_csum = internet_checksum(&pkt[14..34]);
-        put_be16(&mut pkt, 24, ip_csum);
+                let mut ip_sum = ip_base_sum + (ip_len as u32) + (ip_id as u32);
+                while (ip_sum >> 16) != 0 {
+                    ip_sum = (ip_sum & 0xFFFF) + (ip_sum >> 16);
+                }
+                let ip_csum = !(ip_sum as u16);
 
-        // UDP header (offset 34..42): 68 -> 67, checksum 0 (optional for IPv4)
-        put_be16(&mut pkt, 34, 68);
-        put_be16(&mut pkt, 36, 67);
-        put_be16(&mut pkt, 38, udp_len);
-        put_be16(&mut pkt, 40, 0);
+                // Stream payload from XIP flash (32-bit lw) -> NIC_TXBUF16 while summing checksum
+                let mut pay_le_sum: u32 = 0;
+                unsafe {
+                    let words = chunk >> 2;
+                    let src_ptr = (st.xip_base + sent) as *const u32;
+                    let mut dst16 = NIC_TXBUF16.add(27); // offset 54 bytes
+                    for k in 0..words {
+                        let w = core::ptr::read(src_ptr.add(k));
+                        let lo = (w & 0xFFFF) as u16;
+                        let hi = (w >> 16) as u16;
+                        write_volatile(dst16, lo);
+                        write_volatile(dst16.add(1), hi);
+                        dst16 = dst16.add(2);
+                        pay_le_sum = pay_le_sum.wrapping_add(lo as u32).wrapping_add(hi as u32);
+                    }
+                    let tail_off = words << 2;
+                    let tail = chunk - tail_off;
+                    if tail > 0 {
+                        let w = core::ptr::read(src_ptr.add(words));
+                        let bytes = w.to_le_bytes();
+                        for t in 0..tail {
+                            write_volatile(NIC_TXBUF.add(54 + tail_off + t), bytes[t]);
+                            if (t & 1) == 0 {
+                                pay_le_sum = pay_le_sum.wrapping_add(bytes[t] as u32);
+                            } else {
+                                pay_le_sum = pay_le_sum.wrapping_add((bytes[t] as u32) << 8);
+                            }
+                        }
+                    }
 
-        self.send_slow_frame(&pkt[..total_len]);
-    }
+                    while (pay_le_sum >> 16) != 0 {
+                        pay_le_sum = (pay_le_sum & 0xFFFF) + (pay_le_sum >> 16);
+                    }
+                    let pay_be = (pay_le_sum as u16).swap_bytes() as u32;
 
-    fn handle_frame(&mut self, rx: &[u8], tx: &mut [u8]) {
-        if rx.len() < 14 {
-            return;
-        }
-        self.rx_frames += 1;
-        let ethertype = get_be16(rx, 12);
+                    let mut tcp_sum = tcp_base_sum
+                        + (tcp_len as u32)
+                        + (seq >> 16)
+                        + (seq & 0xFFFF)
+                        + (0x5000u32 | (flags as u32))
+                        + pay_be;
+                    while (tcp_sum >> 16) != 0 {
+                        tcp_sum = (tcp_sum & 0xFFFF) + (tcp_sum >> 16);
+                    }
+                    let tcp_csum_be = (!(tcp_sum as u16)).to_be();
+                    let seq_be = seq.to_be();
 
-        match ethertype {
-            0x0806 => self.handle_arp(rx, tx),
-            0x0800 => self.handle_ipv4(rx, tx),
-            _ => {}
-        }
-    }
+                    // Write 54-byte Ethernet+IPv4+TCP header directly as words (no memcpy/memset!)
+                    write_volatile(NIC_TXBUF32.add(0), eth_w0);
+                    write_volatile(NIC_TXBUF32.add(1), eth_w1);
+                    write_volatile(NIC_TXBUF32.add(2), eth_w2);
+                    write_volatile(NIC_TXBUF32.add(3), eth_w3);
+                    write_volatile(NIC_TXBUF32.add(4), (ip_len.to_be() as u32) | ((ip_id.to_be() as u32) << 16));
+                    write_volatile(NIC_TXBUF32.add(5), ip_w5);
+                    write_volatile(NIC_TXBUF32.add(6), (ip_csum.to_be() as u32) | ((our_ip_le & 0xFFFF) << 16));
+                    write_volatile(NIC_TXBUF32.add(7), ip_w7);
+                    write_volatile(NIC_TXBUF32.add(8), ip_w8);
+                    write_volatile(NIC_TXBUF32.add(9), (peer_port_be as u32) | ((seq_be & 0xFFFF) << 16));
+                    write_volatile(NIC_TXBUF32.add(10), (seq_be >> 16) | ((ack_be & 0xFFFF) << 16));
+                    write_volatile(NIC_TXBUF32.add(11), (ack_be >> 16) | (0x50u32 << 16) | ((flags as u32) << 24));
+                    write_volatile(NIC_TXBUF32.add(12), 0x0001u32 | ((tcp_csum_be as u32) << 16));
+                    write_volatile(NIC_TXBUF16.add(26), 0u16); // urgent pointer
+                    write_volatile(NIC_TX_CTRL, (54 + chunk) as u32);
+                }
 
-    fn handle_arp(&mut self, rx: &[u8], tx: &mut [u8]) {
-        if rx.len() < 42
-            || get_be16(rx, 14) != 1
-            || get_be16(rx, 16) != 0x0800
-            || rx[18] != 6
-            || rx[19] != 4
-        {
-            return;
-        }
-        let op = get_be16(rx, 20);
-        if op != 1 || rx[38..42] != self.ip {
-            return;
-        }
-
-        // Build 42-byte ARP reply
-        tx[0..6].copy_from_slice(&rx[6..12]);
-        tx[6..12].copy_from_slice(&OUR_MAC);
-        put_be16(tx, 12, 0x0806);
-        put_be16(tx, 14, 1); // Ethernet
-        put_be16(tx, 16, 0x0800); // IPv4
-        tx[18] = 6;
-        tx[19] = 4;
-        put_be16(tx, 20, 2); // ARP Reply
-        tx[22..28].copy_from_slice(&OUR_MAC);
-        tx[28..32].copy_from_slice(&self.ip);
-        tx[32..38].copy_from_slice(&rx[22..28]);
-        tx[38..42].copy_from_slice(&rx[28..32]);
-
-        self.send_slow_frame(&tx[..42]);
-        self.arp_replies += 1;
-        uprintln!(
-            "[ARP] replied to {}.{}.{}.{}",
-            rx[28], rx[29], rx[30], rx[31]
-        );
-    }
-
-    fn handle_ipv4(&mut self, rx: &[u8], tx: &mut [u8]) {
-        if rx.len() < 34 || (rx[14] >> 4) != 4 {
-            return;
-        }
-        let ihl = ((rx[14] & 0x0F) as usize) * 4;
-        if ihl < 20 || rx.len() < 14 + ihl {
-            return;
-        }
-        let ip_total = get_be16(rx, 16) as usize;
-        if ip_total < ihl || rx.len() < 14 + ip_total || (get_be16(rx, 20) & 0x3FFF) != 0 {
-            return;
-        }
-        let proto = rx[23];
-        let dst_ip = [rx[30], rx[31], rx[32], rx[33]];
-        let l4 = 14 + ihl;
-
-        // ICMP Echo Request (Ping)
-        if proto == 1 && dst_ip == self.ip && ip_total >= ihl + 8 && rx[l4] == 8 && rx[l4 + 1] == 0
-        {
-            let frame_len = (14 + ip_total).min(tx.len());
-            tx[0..6].copy_from_slice(&rx[6..12]);
-            tx[6..12].copy_from_slice(&OUR_MAC);
-            put_be16(tx, 12, 0x0800);
-            tx[14..frame_len].copy_from_slice(&rx[14..frame_len]);
-
-            // Swap IP src/dst, reset TTL, recompute IP checksum
-            tx[22] = 64;
-            tx[24] = 0;
-            tx[25] = 0;
-            tx[26..30].copy_from_slice(&self.ip);
-            tx[30..34].copy_from_slice(&rx[26..30]);
-            let ip_csum = internet_checksum(&tx[14..14 + ihl]);
-            put_be16(tx, 24, ip_csum);
-
-            // ICMP Echo Reply (type = 0)
-            tx[l4] = 0;
-            tx[l4 + 2] = 0;
-            tx[l4 + 3] = 0;
-            let icmp_csum = internet_checksum(&tx[l4..frame_len]);
-            put_be16(tx, l4 + 2, icmp_csum);
-
-            self.send_slow_frame(&tx[..frame_len]);
-            self.icmp_replies += 1;
-            let seq = get_be16(rx, l4 + 6);
-            uprintln!(
-                "[ICMP] ping reply -> {}.{}.{}.{} seq={} len={}",
-                rx[26], rx[27], rx[28], rx[29], seq, frame_len
-            );
-            return;
-        }
-
-        // UDP
-        if proto == 17 && ip_total >= ihl + 8 {
-            let src_port = get_be16(rx, l4);
-            let dst_port = get_be16(rx, l4 + 2);
-            let udp_len = get_be16(rx, l4 + 4) as usize;
-            if udp_len < 8 || l4 + udp_len > 14 + ip_total {
-                return;
+                self.tx_frames = self.tx_frames.wrapping_add(1);
+                sent += if is_fin { 1 } else { chunk };
             }
 
-            // DHCP reply (67 -> 68)
-            if src_port == 67 && dst_port == 68 && udp_len >= 248 {
-                self.handle_dhcp(&rx[l4 + 8..l4 + udp_len]);
-                return;
+            // 2. Drain RX frames (process ACKs & window updates; keep UDP P9 alive)
+            while unsafe { (read_volatile(NIC_STATUS) & 2) != 0 } {
+                unsafe {
+                    let rx_len = read_volatile(NIC_RX_LEN) as usize;
+                    let w3 = read_volatile(NIC_RXBUF32.add(3));
+                    let w5 = read_volatile(NIC_RXBUF32.add(5));
+                    let is_ipv4 = (w3 & 0xFFFF) == 0x0008;
+                    let proto = (w5 >> 24) as u8;
+
+                    if rx_len >= 54 && is_ipv4 && proto == 6 {
+                        let w6 = read_volatile(NIC_RXBUF32.add(6));
+                        let w7 = read_volatile(NIC_RXBUF32.add(7));
+                        let src_ip_le = (w6 >> 16) | (w7 << 16);
+                        let w8 = read_volatile(NIC_RXBUF32.add(8));
+                        let w9 = read_volatile(NIC_RXBUF32.add(9));
+                        let src_port_be = (w8 >> 16) as u16;
+                        let dst_port_be = (w9 & 0xFFFF) as u16;
+
+                        if src_ip_le == peer_ip_le && src_port_be == peer_port_be && dst_port_be == 0x5000 {
+                            let w10 = read_volatile(NIC_RXBUF32.add(10));
+                            let w11 = read_volatile(NIC_RXBUF32.add(11));
+                            let w12 = read_volatile(NIC_RXBUF32.add(12));
+                            let ack_num = u32::from_be_bytes([
+                                (w10 >> 16) as u8,
+                                (w10 >> 24) as u8,
+                                (w11 & 0xFF) as u8,
+                                (w11 >> 8) as u8,
+                            ]);
+                            let tcp_flags = (w11 >> 24) as u8;
+                            let peer_win = u16::from_be_bytes([(w12 & 0xFF) as u8, (w12 >> 8) as u8]) as usize;
+                            write_volatile(NIC_RX_LEN, 1);
+                            self.rx_frames = self.rx_frames.wrapping_add(1);
+
+                            if (tcp_flags & 0x04) != 0 {
+                                return false;
+                            }
+                            if (tcp_flags & 0x10) != 0 {
+                                let delta = ack_num.wrapping_sub(st.base_seq) as usize;
+                                if delta > acked && delta <= sent {
+                                    acked = delta;
+                                    last_progress = cycles();
+                                    retries = 0;
+                                }
+                                if peer_win == 0 {
+                                    win_limit = 0;
+                                } else {
+                                    win_limit = 4 * 1460;
+                                }
+                            }
+                            continue;
+                        }
+                    } else if rx_len >= 50 && is_ipv4 && proto == 17 {
+                        if self.drain_p9_fast() {
+                            continue;
+                        }
+                    }
+
+                    write_volatile(NIC_RX_LEN, 1);
+                    self.rx_frames = self.rx_frames.wrapping_add(1);
+                }
             }
 
-            // UDP Echo on port 9000
-            if dst_port == 9000 && dst_ip == self.ip {
-                let frame_len = (14 + ip_total).min(tx.len());
-                tx[0..6].copy_from_slice(&rx[6..12]);
-                tx[6..12].copy_from_slice(&OUR_MAC);
-                put_be16(tx, 12, 0x0800);
-                tx[14..frame_len].copy_from_slice(&rx[14..frame_len]);
-
-                tx[22] = 64;
-                tx[24] = 0;
-                tx[25] = 0;
-                tx[26..30].copy_from_slice(&self.ip);
-                tx[30..34].copy_from_slice(&rx[26..30]);
-                let ip_csum = internet_checksum(&tx[14..14 + ihl]);
-                put_be16(tx, 24, ip_csum);
-
-                put_be16(tx, l4, dst_port);
-                put_be16(tx, l4 + 2, src_port);
-                put_be16(tx, l4 + 6, 0); // UDP checksum 0
-
-                self.send_slow_frame(&tx[..frame_len]);
-                self.udp_replies += 1;
-                uprintln!(
-                    "[UDP] echo {}:{} ({} bytes)",
-                    rx[26],
-                    src_port,
-                    udp_len - 8
-                );
+            // 3. Retransmit timeout if an ACK or segment was lost
+            let now = cycles();
+            if now.wrapping_sub(last_progress) >= rto_cyc {
+                last_progress = now;
+                retries += 1;
+                if retries > 18 {
+                    return false;
+                }
+                sent = acked;
+                win_limit = 1460;
             }
         }
-    }
-
-    fn handle_dhcp(&mut self, payload: &[u8]) {
-        if payload.len() < 244
-            || payload[0] != 2
-            || payload[4..8] != DHCP_XID
-            || payload[28..34] != OUR_MAC
-            || payload[236..240] != [99, 130, 83, 99]
-        {
-            return;
-        }
-        let yiaddr = [payload[16], payload[17], payload[18], payload[19]];
-        let mut msg_type = 0u8;
-        let mut server_id = [0u8; 4];
-
-        let mut i = 240;
-        while i < payload.len() {
-            let opt = payload[i];
-            if opt == 255 {
-                break;
-            }
-            if opt == 0 {
-                i += 1;
-                continue;
-            }
-            if i + 1 >= payload.len() {
-                break;
-            }
-            let len = payload[i + 1] as usize;
-            if i + 2 + len > payload.len() {
-                break;
-            }
-            if opt == 53 && len >= 1 {
-                msg_type = payload[i + 2];
-            } else if opt == 54 && len >= 4 {
-                server_id.copy_from_slice(&payload[i + 2..i + 6]);
-            }
-            i += 2 + len;
-        }
-
-        if msg_type == 2 && !self.dhcp_bound {
-            // DHCPOFFER -> send DHCPREQUEST
-            self.dhcp_server = server_id;
-            uprintln!(
-                "[DHCP] OFFER {}.{}.{}.{} from {}.{}.{}.{}",
-                yiaddr[0], yiaddr[1], yiaddr[2], yiaddr[3],
-                server_id[0], server_id[1], server_id[2], server_id[3]
-            );
-            self.send_dhcp(3, Some(yiaddr), Some(server_id));
-        } else if msg_type == 5 {
-            // DHCPACK -> bound!
-            self.ip = yiaddr;
-            self.dhcp_bound = true;
-            uprintln!(
-                "[DHCP] BOUND IP = {}.{}.{}.{}",
-                yiaddr[0], yiaddr[1], yiaddr[2], yiaddr[3]
-            );
-        } else if msg_type == 6 {
-            // DHCPNAK -> drop lease and rediscover
-            self.dhcp_bound = false;
-            uprintln!("[DHCP] NAK");
-        }
+        true
     }
 }
 
-fn print_phy_regs(phy: u8) {
-    let bmcr = mdio_read(phy, 0);
-    let _ = mdio_read(phy, 1); // clear latched link-down
-    let bmsr = mdio_read(phy, 1);
-    let id1 = mdio_read(phy, 2);
-    let id2 = mdio_read(phy, 3);
-    let anar = mdio_read(phy, 4);
-    let anlpar = mdio_read(phy, 5);
-    uprintln!(
-        "[PHY @{}] ID={:04x}:{:04x} BMCR={:04x} BMSR={:04x} ANAR={:04x} ANLPAR={:04x} link={}",
-        phy,
-        id1,
-        id2,
-        bmcr,
-        bmsr,
-        anar,
-        anlpar,
-        if (bmsr & 0x0004) != 0 { "UP" } else { "DOWN" }
-    );
+struct RmiiRxToken {
+    len: usize,
 }
 
-fn print_status(net: &NetState, phy_addr: Option<u8>, link_up: bool) {
+impl RxToken for RmiiRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        // Zero-copy read directly from hardware RX BRAM (`NIC_RXBUF`), then pop ring slot.
+        let slice = unsafe { core::slice::from_raw_parts(NIC_RXBUF, self.len) };
+        let res = f(slice);
+        unsafe { write_volatile(NIC_RX_LEN, 1) };
+        res
+    }
+}
+
+struct RmiiTxToken<'a> {
+    buf: &'a mut [u8],
+    tx_frames: &'a mut u32,
+    tx_buf_has_once: &'a mut bool,
+    fast_arm: &'a mut Option<http::FastXipArm>,
+    fast_ready: &'a mut Option<FastXipReady>,
+    suppress_rst: &'a mut Option<([u8; 4], u16)>,
+}
+
+impl<'a> TxToken for RmiiTxToken<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let n = len.min(1518);
+        let res = f(&mut self.buf[..n]);
+        if n >= 14 {
+            // Suppress smoltcp's single RST after our `.text.hot` XIP stream already sent FIN/ACK
+            if let Some((sip, sport)) = *self.suppress_rst {
+                if n >= 54
+                    && self.buf[12] == 0x08
+                    && self.buf[13] == 0x00
+                    && self.buf[23] == 6
+                    && self.buf[30..34] == sip
+                    && u16::from_be_bytes([self.buf[36], self.buf[37]]) == sport
+                    && (self.buf[47] & 0x04) != 0
+                {
+                    *self.suppress_rst = None;
+                    return res;
+                }
+            }
+
+            *self.tx_buf_has_once = false;
+            unsafe {
+                let t0 = cycles();
+                while (read_volatile(NIC_STATUS) & 1) != 0 {
+                    if cycles().wrapping_sub(t0) > 25_000_000 {
+                        return res;
+                    }
+                }
+                // 32-bit word writes into hardware TX BRAM (4x faster than byte writes)
+                let words = n >> 2;
+                for w in 0..words {
+                    let off = w << 2;
+                    let word = u32::from_le_bytes([
+                        self.buf[off],
+                        self.buf[off + 1],
+                        self.buf[off + 2],
+                        self.buf[off + 3],
+                    ]);
+                    write_volatile(NIC_TXBUF32.add(w), word);
+                }
+                for i in (words << 2)..n {
+                    write_volatile(NIC_TXBUF.add(i), self.buf[i]);
+                }
+                write_volatile(NIC_TX_CTRL, n as u32);
+            }
+            *self.tx_frames = self.tx_frames.wrapping_add(1);
+
+            // Latch TCP SEQ/ACK/MAC from the outgoing HTTP 200 header for `.text.hot` handoff
+            if let Some(arm) = *self.fast_arm {
+                if n >= 54 + arm.hdr_len
+                    && self.buf[12] == 0x08
+                    && self.buf[13] == 0x00
+                    && self.buf[23] == 6
+                    && self.buf[30..34] == arm.peer_ip
+                    && u16::from_be_bytes([self.buf[36], self.buf[37]]) == arm.peer_port
+                    && (self.buf[47] & 0x07) == 0
+                {
+                    let ip_hdr_len = ((self.buf[14] & 0x0F) as usize) * 4;
+                    let tcp_hdr_len = ((self.buf[14 + ip_hdr_len + 12] >> 4) as usize) * 4;
+                    let ip_tot_len = u16::from_be_bytes([self.buf[16], self.buf[17]]) as usize;
+                    let payload_len = ip_tot_len.saturating_sub(ip_hdr_len + tcp_hdr_len);
+                    if payload_len >= arm.hdr_len {
+                        let seq = u32::from_be_bytes([
+                            self.buf[14 + ip_hdr_len + 4],
+                            self.buf[14 + ip_hdr_len + 5],
+                            self.buf[14 + ip_hdr_len + 6],
+                            self.buf[14 + ip_hdr_len + 7],
+                        ]);
+                        let ack = u32::from_be_bytes([
+                            self.buf[14 + ip_hdr_len + 8],
+                            self.buf[14 + ip_hdr_len + 9],
+                            self.buf[14 + ip_hdr_len + 10],
+                            self.buf[14 + ip_hdr_len + 11],
+                        ]);
+                        let mut pmac = [0u8; 6];
+                        pmac.copy_from_slice(&self.buf[0..6]);
+                        *self.fast_arm = None;
+                        *self.fast_ready = Some(FastXipReady {
+                            slot_idx: arm.slot_idx,
+                            peer_mac: pmac,
+                            peer_ip: arm.peer_ip,
+                            peer_port: arm.peer_port,
+                            base_seq: seq.wrapping_add(payload_len as u32),
+                            peer_ack: ack,
+                            xip_base: arm.xip_base,
+                            xip_len: arm.xip_len,
+                        });
+                    }
+                }
+            }
+        }
+        res
+    }
+}
+
+impl Device for RmiiNic {
+    type RxToken<'a> = RmiiRxToken;
+    type TxToken<'a> = RmiiTxToken<'a>;
+
+    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        // Intercept any UDP :5346 Protocol 9 frames before smoltcp can consume/drop them.
+        if unsafe { (read_volatile(NIC_STATUS) & 2) != 0 } {
+            let _ = self.drain_p9_fast();
+        }
+        unsafe {
+            if (read_volatile(NIC_STATUS) & 2) == 0 {
+                return None;
+            }
+            let len = (read_volatile(NIC_RX_LEN) as usize).min(1536);
+            self.rx_frames = self.rx_frames.wrapping_add(1);
+            Some((
+                RmiiRxToken { len },
+                RmiiTxToken {
+                    buf: &mut self.tx_buf,
+                    tx_frames: &mut self.tx_frames,
+                    tx_buf_has_once: &mut self.tx_buf_has_once,
+                    fast_arm: &mut self.fast_arm,
+                    fast_ready: &mut self.fast_ready,
+                    suppress_rst: &mut self.suppress_rst,
+                },
+            ))
+        }
+    }
+
+    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        Some(RmiiTxToken {
+            buf: &mut self.tx_buf,
+            tx_frames: &mut self.tx_frames,
+            tx_buf_has_once: &mut self.tx_buf_has_once,
+            fast_arm: &mut self.fast_arm,
+            fast_ready: &mut self.fast_ready,
+            suppress_rst: &mut self.suppress_rst,
+        })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = 1514;
+        caps.max_burst_size = Some(4);
+        caps
+    }
+}
+
+fn print_status(nic: &RmiiNic, http_reqs: u32, phy_addr: Option<u8>, link_up: bool) {
     let (hits, misses) = icache_stats();
     let total = hits.saturating_add(misses);
     let hit_pct = if total > 0 {
@@ -926,14 +992,14 @@ fn print_status(net: &NetState, phy_addr: Option<u8>, link_up: bool) {
     let secs = (cycles() / clk_hz().max(1) as u64) as u32;
     let ddr_stat = unsafe { read_volatile(SYS_DDR_STAT) };
     uprintln!(
-        "[STAT] up={}s ip={}.{}.{}.{}({}) link={} phy={:?} ddr={:x} rx={} tx={} p9={}/{}/{} crc_err={} drop={}",
+        "[STAT] up={}s ip={}.{}.{}.{}({}) link={} phy={:?} ddr={:x} rx={} tx={} http={} p9={}/{}/{} crc_err={} drop={}",
         secs,
-        net.ip[0], net.ip[1], net.ip[2], net.ip[3],
-        if net.dhcp_bound { "dhcp" } else { "static" },
+        nic.ip[0], nic.ip[1], nic.ip[2], nic.ip[3],
+        if nic.dhcp_bound { "dhcp" } else { "static" },
         if link_up { "UP" } else { "DOWN" },
         phy_addr,
         ddr_stat,
-        net.rx_frames, net.tx_frames, net.p9_ok, net.p9_err, net.p9_replay,
+        nic.rx_frames, nic.tx_frames, http_reqs, nic.p9_ok, nic.p9_err, nic.p9_replay,
         crc_err, drops
     );
     uprintln!(
@@ -942,13 +1008,30 @@ fn print_status(net: &NetState, phy_addr: Option<u8>, link_up: bool) {
     );
 }
 
+// Static smoltcp socket buffers (4 concurrent HTTP/WS sockets; exact 1 MSS avoids runt packets)
+static mut TCP_RX_0: [u8; 256] = [0; 256];
+static mut TCP_TX_0: [u8; 1460] = [0; 1460];
+static mut TCP_RX_1: [u8; 256] = [0; 256];
+static mut TCP_TX_1: [u8; 1460] = [0; 1460];
+static mut TCP_RX_2: [u8; 256] = [0; 256];
+static mut TCP_TX_2: [u8; 1460] = [0; 1460];
+static mut TCP_RX_3: [u8; 256] = [0; 256];
+static mut TCP_TX_3: [u8; 1460] = [0; 1460];
+static mut HTTP_SLOTS: [http::HttpSlot; http::NUM_HTTP_SOCKETS] = [
+    http::HttpSlot::new(),
+    http::HttpSlot::new(),
+    http::HttpSlot::new(),
+    http::HttpSlot::new(),
+];
+static mut NIC_STATE: RmiiNic = RmiiNic::new();
+
 // -----------------------------------------------------------------------------
 // Main Entry Point
 // -----------------------------------------------------------------------------
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main() -> ! {
     set_led(1);
-    uprintln!("\n=== NORbert 20K RV32IM XIP + RMII NIC ===");
+    uprintln!("\n=== NORbert 20K RV32IM XIP + smoltcp + WebSocket P9 ===");
     uprintln!(
         "clk={} Hz  MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         clk_hz(),
@@ -956,7 +1039,6 @@ pub extern "C" fn rust_main() -> ! {
     );
 
     let hz = clk_hz().max(1) as u64;
-    // Wait ~100 ms for RTL8201F PHY internal startup after hardware reset
     let t_boot = cycles();
     while cycles().wrapping_sub(t_boot) < hz / 10 {}
 
@@ -973,31 +1055,184 @@ pub extern "C" fn rust_main() -> ! {
         }
     };
 
-    let mut net = NetState::new();
-    let mut rx_buf = [0u8; 1536];
-    let mut tx_buf = [0u8; 1536];
+    let nic = unsafe { &mut *core::ptr::addr_of_mut!(NIC_STATE) };
+
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(OUR_MAC)));
+    cfg.random_seed = cycles();
+    let mut iface = Interface::new(cfg, nic, Instant::from_millis(0));
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
+            Ipv4Address::from_octets(FALLBACK_IP),
+            24,
+        )));
+    });
+
+    let mut sock_storage: [SocketStorage; 5] = Default::default();
+    let mut sockets = SocketSet::new(&mut sock_storage[..]);
+
+    let dhcp_handle = sockets.add(dhcpv4::Socket::new());
+    let tcp_handles = unsafe {
+        let s0 = tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_0) as &mut [u8]),
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_0) as &mut [u8]),
+        );
+        let s1 = tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_1) as &mut [u8]),
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_1) as &mut [u8]),
+        );
+        let s2 = tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_2) as &mut [u8]),
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_2) as &mut [u8]),
+        );
+        let s3 = tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_3) as &mut [u8]),
+            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_3) as &mut [u8]),
+        );
+        [
+            sockets.add(s0),
+            sockets.add(s1),
+            sockets.add(s2),
+            sockets.add(s3),
+        ]
+    };
 
     let mut last_poll = cycles();
-    let mut last_dhcp = 0u64;
     let mut link_up = false;
     let mut heartbeat = 0u32;
+    let mut http_reqs = 0u32;
+    let mut ws_owner: Option<usize> = None;
 
+    uprintln!(
+        "[HTTP] Web UI + WS(/ws) on http://{}.{}.{}.{}/",
+        nic.ip[0], nic.ip[1], nic.ip[2], nic.ip[3]
+    );
     uprintln!("[UART] commands: [s]tatus [p]hy [d]hcp [f]lush-icache [h]elp");
 
     loop {
-        // 1. Poll NIC once: drain all consecutive P9 UDP packets in `.text.hot`
+        nic.ws_active = ws_owner.is_some();
+
+        // 1. Hot path FIRST: drain all consecutive Protocol 9 UDP :5346 packets in `.text.hot`
         if unsafe { (read_volatile(NIC_STATUS) & 2) != 0 } {
-            if !net.drain_p9_fast() {
-                if let Some(len) = nic_recv(&mut rx_buf) {
-                    net.handle_frame(&rx_buf[..len], &mut tx_buf);
+            let _ = nic.drain_p9_fast();
+        }
+
+        // 2. Poll smoltcp (ARP, ICMP, DHCPv4, TCP HTTP + WebSocket /ws)
+        let now_cyc = cycles();
+        let now_ms = Instant::from_millis((now_cyc.saturating_mul(1000) / hz) as i64);
+        iface.poll(now_ms, nic, &mut sockets);
+
+        // 2b. Once the peer has ACKed smoltcp's HTTP 200 header (`send_queue() == 0`),
+        //     stream the large XIP asset in `.text.hot` (~1.2 MiB/s), then free the socket.
+        if let Some(st) = nic.fast_ready {
+            let hdr_acked = {
+                let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
+                sock.send_queue() == 0
+            };
+            if hdr_acked {
+                nic.fast_ready = None;
+                let clean = nic.run_xip_tcp_stream(st, hz);
+                if clean {
+                    nic.suppress_rst = Some((st.peer_ip, st.peer_port));
+                }
+                let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
+                sock.abort();
+                let slots = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_SLOTS) };
+                slots[st.slot_idx].reset();
+                // Flush suppressed RST (if clean) or real RST (if aborted) and re-listen
+                iface.poll(now_ms, nic, &mut sockets);
+                nic.suppress_rst = None;
+                let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
+                let _ = sock.listen(http::HTTP_PORT);
+            }
+        }
+
+        // 3. Handle DHCPv4 state changes
+        if let Some(ev) = sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll() {
+            match ev {
+                dhcpv4::Event::Configured(config) => {
+                    let ip = config.address.address().octets();
+                    nic.ip = ip;
+                    nic.dhcp_bound = true;
+                    iface.update_ip_addrs(|addrs| {
+                        addrs.clear();
+                        let _ = addrs.push(IpCidr::Ipv4(config.address));
+                    });
+                    if let Some(router) = config.router {
+                        let _ = iface.routes_mut().add_default_ipv4_route(router);
+                    }
+                    uprintln!("[DHCP] BOUND IP = {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+                }
+                dhcpv4::Event::Deconfigured => {
+                    if nic.dhcp_bound {
+                        nic.ip = FALLBACK_IP;
+                        nic.dhcp_bound = false;
+                        iface.routes_mut().remove_default_ipv4_route();
+                        iface.update_ip_addrs(|addrs| {
+                            addrs.clear();
+                            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                                Ipv4Address::from_octets(FALLBACK_IP),
+                                24,
+                            )));
+                        });
+                        uprintln!("[DHCP] lease lost, fallback 192.168.1.200");
+                    }
                 }
             }
         }
 
-        // 2. Poll UART debug commands
+        // 4. Service HTTP static bundle & WebSocket /ws sockets
+        let slots = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_SLOTS) };
+        for (i, &h) in tcp_handles.iter().enumerate() {
+            let fast_arm_busy = nic.fast_arm.is_some() || nic.fast_ready.is_some();
+            let sock = sockets.get_mut::<tcp::Socket>(h);
+            if let Some(arm) = slots[i].poll(
+                i,
+                sock,
+                now_ms.total_millis(),
+                fast_arm_busy,
+                &mut ws_owner,
+                &mut http_reqs,
+                |reqs| {
+                let (hits, misses) = icache_stats();
+                let total = hits.saturating_add(misses);
+                let hit_pct = if total > 0 {
+                    100u32.saturating_sub((misses.min(40_000_000) * 100) / total)
+                } else {
+                    0
+                };
+                let rx_stats = unsafe { read_volatile(NIC_RX_STATS) };
+                let ddr_stat = unsafe { read_volatile(SYS_DDR_STAT) };
+                let led = unsafe { read_volatile(SYS_LED) } & 0xF;
+                http::SysSnapshot {
+                    uptime_s: (cycles() / hz) as u32,
+                    clk_hz: hz as u32,
+                    ip: nic.ip,
+                    mac: OUR_MAC,
+                    dhcp_bound: nic.dhcp_bound,
+                    link_up,
+                    ddr_stat,
+                    rx_frames: nic.rx_frames,
+                    tx_frames: nic.tx_frames,
+                    crc_err: rx_stats & 0xFFFF,
+                    rx_drops: rx_stats >> 16,
+                    http_reqs: reqs,
+                    p9_ok: nic.p9_ok,
+                    p9_err: nic.p9_err,
+                    p9_replay: nic.p9_replay,
+                    icache_hits: hits,
+                    icache_misses: misses,
+                    icache_hit_pct: hit_pct,
+                    led,
+                }
+            }) {
+                nic.fast_arm = Some(arm);
+            }
+        }
+
+        // 5. Poll UART debug commands
         if let Some(ch) = Uart::try_get_byte() {
             match ch {
-                b's' | b'S' => print_status(&net, phy_addr, link_up),
+                b's' | b'S' => print_status(nic, http_reqs, phy_addr, link_up),
                 b'p' | b'P' => {
                     if phy_addr.is_none() {
                         if let Some((addr, id1, id2)) = probe_phy() {
@@ -1012,15 +1247,13 @@ pub extern "C" fn rust_main() -> ! {
                     }
                 }
                 b'd' | b'D' => {
-                    net.dhcp_bound = false;
-                    uprintln!("[DHCP] sending DISCOVER...");
-                    net.send_dhcp(1, None, None);
-                    last_dhcp = cycles();
+                    uprintln!("[DHCP] resetting client...");
+                    sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).reset();
                 }
                 b'f' | b'F' => {
                     unsafe { core::arch::asm!("fence.i") };
                     uprintln!("[XIP] I-Cache flushed");
-                    print_status(&net, phy_addr, link_up);
+                    print_status(nic, http_reqs, phy_addr, link_up);
                 }
                 b'h' | b'H' | b'?' => {
                     uprintln!("Commands: s=status, p=phy, d=dhcp, f=flush-icache, h=help");
@@ -1029,10 +1262,9 @@ pub extern "C" fn rust_main() -> ! {
             }
         }
 
-        // 3. Periodic 1 Hz link & DHCP maintenance
-        let now = cycles();
-        if now.wrapping_sub(last_poll) >= hz {
-            last_poll = now;
+        // 6. Periodic 1 Hz PHY link check & heartbeat LED
+        if now_cyc.wrapping_sub(last_poll) >= hz {
+            last_poll = now_cyc;
             heartbeat ^= 1;
 
             if let Some(phy) = phy_addr {
@@ -1044,22 +1276,9 @@ pub extern "C" fn rust_main() -> ! {
                     uprintln!("[PHY] link {}", if link_up { "UP" } else { "DOWN" });
                     if link_up {
                         print_phy_regs(phy);
-                        if !net.dhcp_bound {
-                            uprintln!("[DHCP] sending DISCOVER...");
-                            net.send_dhcp(1, None, None);
-                            last_dhcp = now;
-                        }
-                    } else {
-                        net.dhcp_bound = false;
+                        sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).reset();
                     }
                 }
-            }
-
-            // Retry DHCP every 4 seconds while link is up and not yet bound
-            if link_up && !net.dhcp_bound && now.wrapping_sub(last_dhcp) >= hz * 4 {
-                uprintln!("[DHCP] retry DISCOVER...");
-                net.send_dhcp(1, None, None);
-                last_dhcp = now;
             }
 
             set_led((heartbeat & 1) | ((link_up as u32) << 1));
