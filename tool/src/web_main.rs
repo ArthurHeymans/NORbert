@@ -112,6 +112,26 @@ struct NorbertWebApp {
     toctou_start: String,
     toctou_mask: String,
     toctou_replace: String,
+    ws_url: String,
+}
+
+#[derive(Clone, Copy)]
+enum ConnectKind {
+    Usb,
+    Serial,
+    WebSocket,
+}
+
+fn default_ws_url() -> String {
+    if let Some(win) = web_sys::window()
+        && let Ok(host) = win.location().host()
+        && !host.is_empty()
+    {
+        let proto = win.location().protocol().unwrap_or_default();
+        let scheme = if proto == "https:" { "wss" } else { "ws" };
+        return format!("{scheme}://{host}/ws");
+    }
+    "ws://192.168.1.200/ws".to_owned()
 }
 
 impl NorbertWebApp {
@@ -152,18 +172,19 @@ impl NorbertWebApp {
             toctou_start: "0x001000".to_owned(),
             toctou_mask: "0xFFF000".to_owned(),
             toctou_replace: "0x101000".to_owned(),
+            ws_url: default_ws_url(),
         }
     }
 
-    fn connect(&self, usb: bool, ctx: &egui::Context) {
+    fn connect(&self, kind: ConnectKind, ctx: &egui::Context) {
         {
             let mut state = self.state.borrow_mut();
             state.connection = ConnectionState::Connecting;
             state.busy = true;
-            state.status = if usb {
-                "Requesting FT245 device access..."
-            } else {
-                "Requesting UART access..."
+            state.status = match kind {
+                ConnectKind::Usb => "Requesting FT245 device access...",
+                ConnectKind::Serial => "Requesting UART access...",
+                ConnectKind::WebSocket => "Connecting to NORbert Ethernet WebSocket...",
             }
             .to_owned();
             state.status_error = false;
@@ -171,11 +192,12 @@ impl NorbertWebApp {
 
         let state = self.state.clone();
         let repaint = ctx.clone();
+        let ws_url = self.ws_url.clone();
         spawn_local(async move {
-            let result = if usb {
-                WebFlashDevice::request_usb().await
-            } else {
-                WebFlashDevice::request_serial().await
+            let result = match kind {
+                ConnectKind::Usb => WebFlashDevice::request_usb().await,
+                ConnectKind::Serial => WebFlashDevice::request_serial().await,
+                ConnectKind::WebSocket => WebFlashDevice::connect_websocket(&ws_url).await,
             };
 
             match result {
@@ -977,11 +999,26 @@ impl NorbertWebApp {
             if ui
                 .add_enabled(
                     !connected && !connecting && !busy,
+                    egui::Button::new("Connect Ethernet (WebSocket)"),
+                )
+                .clicked()
+            {
+                self.connect(ConnectKind::WebSocket, ctx);
+            }
+            ui.add_enabled(
+                !connected && !connecting && !busy,
+                egui::TextEdit::singleline(&mut self.ws_url)
+                    .desired_width(210.0)
+                    .hint_text("ws://192.168.0.112/ws"),
+            );
+            if ui
+                .add_enabled(
+                    !connected && !connecting && !busy,
                     egui::Button::new("Connect FT245 (WebUSB)"),
                 )
                 .clicked()
             {
-                self.connect(true, ctx);
+                self.connect(ConnectKind::Usb, ctx);
             }
             if ui
                 .add_enabled(
@@ -990,7 +1027,7 @@ impl NorbertWebApp {
                 )
                 .clicked()
             {
-                self.connect(false, ctx);
+                self.connect(ConnectKind::Serial, ctx);
             }
             if ui
                 .add_enabled(connected && !busy, egui::Button::new("Disconnect"))

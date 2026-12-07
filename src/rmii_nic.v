@@ -406,6 +406,18 @@ module rmii_nic (
     reg        rx_err_flag;
     reg [15:0] rx_crc_err_cnt_rmii;
     reg [15:0] rx_drop_cnt_rmii;
+    reg [15:0] rx_crc_err_gray_rmii;
+    reg [15:0] rx_drop_gray_rmii;
+
+    function [15:0] gray2bin16;
+        input [15:0] g;
+        integer k;
+        begin
+            gray2bin16[15] = g[15];
+            for (k = 14; k >= 0; k = k - 1)
+                gray2bin16[k] = gray2bin16[k + 1] ^ g[k];
+        end
+    endfunction
 
     always @(posedge eth_ref_clk) begin
         rx_wr_en <= 1'b0;
@@ -429,11 +441,16 @@ module rmii_nic (
             rx_shift_byte       <= 8'd0;
             rx_crc              <= 32'hFFFF_FFFF;
             rx_err_flag         <= 1'b0;
-            rx_crc_err_cnt_rmii <= 16'd0;
-            rx_drop_cnt_rmii    <= 16'd0;
-            rx_wr_byte_addr     <= 13'd0;
-            rx_wr_byte_data     <= 8'd0;
+            rx_crc_err_cnt_rmii  <= 16'd0;
+            rx_drop_cnt_rmii     <= 16'd0;
+            rx_crc_err_gray_rmii <= 16'd0;
+            rx_drop_gray_rmii    <= 16'd0;
+            rx_wr_byte_addr      <= 13'd0;
+            rx_wr_byte_data      <= 8'd0;
         end else begin
+            // Registered Gray-coded copies for tear-free CDC into clk domain
+            rx_crc_err_gray_rmii <= rx_crc_err_cnt_rmii ^ {1'b0, rx_crc_err_cnt_rmii[15:1]};
+            rx_drop_gray_rmii    <= rx_drop_cnt_rmii    ^ {1'b0, rx_drop_cnt_rmii[15:1]};
             // 2-stage input register for clean timing and CRS_DV lookahead
             crs_dv_r  <= eth_crs_dv;
             rxd_r     <= eth_rxd;
@@ -608,8 +625,16 @@ module rmii_nic (
     wire rx_ready_sys = rx_bank_full_sys[rx_cpu_bank];
     wire [10:0] rx_cur_len_sys = rx_bank_len_rmii[rx_cpu_bank];
 
+    // 2-FF Gray-code synchronizers for RX error/drop counters (eth_ref_clk -> clk)
+    reg [15:0] rx_crc_err_gray_sync1, rx_crc_err_gray_sync2;
+    reg [15:0] rx_drop_gray_sync1,    rx_drop_gray_sync2;
+
     always @(posedge clk) begin
         if (reset) begin
+            rx_crc_err_gray_sync1 <= 16'd0;
+            rx_crc_err_gray_sync2 <= 16'd0;
+            rx_drop_gray_sync1    <= 16'd0;
+            rx_drop_gray_sync2    <= 16'd0;
             tx_cpu_bank        <= 1'b0;
             tx_prod_toggle_sys <= 2'b00;
             tx_bank_len_sys[0] <= 11'd0;
@@ -618,6 +643,11 @@ module rmii_nic (
             rx_cons_toggle_sys <= 4'b0000;
             reg_rdata          <= 32'd0;
         end else begin
+            rx_crc_err_gray_sync1 <= rx_crc_err_gray_rmii;
+            rx_crc_err_gray_sync2 <= rx_crc_err_gray_sync1;
+            rx_drop_gray_sync1    <= rx_drop_gray_rmii;
+            rx_drop_gray_sync2    <= rx_drop_gray_sync1;
+
             // Register writes
             if (reg_valid && (reg_wstrb != 4'b0000)) begin
                 case (reg_addr[5:2])
@@ -643,12 +673,12 @@ module rmii_nic (
                 endcase
             end
 
-            // Register reads
+            // Register reads (Gray-synchronized RX error/drop counters)
             case (reg_addr[5:2])
                 4'h0: reg_rdata <= {26'd0, tx_prev_busy_sys, rx_cpu_bank, mdio_busy, rx_ready_sys, tx_busy_sys};
                 4'h1: reg_rdata <= {21'd0, tx_bank_len_sys[tx_cpu_bank]};
                 4'h2: reg_rdata <= {21'd0, rx_cur_len_sys};
-                4'h3: reg_rdata <= {rx_drop_cnt_rmii, rx_crc_err_cnt_rmii};
+                4'h3: reg_rdata <= {gray2bin16(rx_drop_gray_sync2), gray2bin16(rx_crc_err_gray_sync2)};
                 4'h4: reg_rdata <= {mdio_busy, 31'd0};
                 4'h5: reg_rdata <= {mdio_busy, 15'd0, mdio_rdata};
                 default: reg_rdata <= 32'd0;
