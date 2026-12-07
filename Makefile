@@ -190,6 +190,11 @@ VERILOG_20K_FILES := \
 	src/ddr3_norbert_bridge.v \
 	src/ulpi_usb2_bulk.v \
 	src/async_fifo.v \
+	src/rv32_cpu.v \
+	src/spi_xip_icache.v \
+	src/rmii_nic.v \
+	src/eth_p9_bridge.v \
+	src/soc_top.v \
 	src/uart.v \
 	src/fifo.v \
 	src/util.v \
@@ -220,7 +225,7 @@ $(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangp
 $(BITSTREAM_20K): $(PNR_20K_JSON)
 	$(if $(APICULA_DIR),PYTHONPATH=$(APICULA_DIR)) gowin_pack \
 		-d GW2A-18C \
-		--sspi_as_gpio --done_as_gpio --ready_as_gpio \
+		--mspi_as_gpio --sspi_as_gpio --done_as_gpio --ready_as_gpio \
 		-o $(BITSTREAM_20K) \
 		$(PNR_20K_JSON)
 
@@ -241,6 +246,25 @@ test-20k:
 	iverilog -g2012 -I src -o "$$build/ulpi_usb2_tb" \
 		src/ulpi_usb2_bulk.v src/async_fifo.v tests/ulpi_usb2_tb.sv; \
 	vvp "$$build/ulpi_usb2_tb"
+
+.PHONY: fw-build fw-flash test-soc
+fw-build:
+	cd fw && RUSTC_BOOTSTRAP=1 cargo build --release -Z build-std=core
+	llvm-objcopy -O binary fw/target/riscv32im-unknown-none-elf/release/norbert20k-fw fw/target/norbert20k-fw.bin
+
+fw-flash: fw-build
+	openFPGALoader -b tangprimer20k $(if $(BUSDEV_20K),--busdev-num $(BUSDEV_20K)) -f --external-flash -o 0x200000 fw/target/norbert20k-fw.bin
+
+test-soc: fw-build
+	@set -eu; build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
+	python3 -c 'data = open("fw/target/norbert20k-fw.bin","rb").read(); open("fw/target/norbert20k-fw.hex","w").write("".join(f"{b:02x}\n" for b in data))'; \
+	verilator --binary --timing -j 4 --top-module rv32_soc_tb -Isrc \
+		-Wno-CASEINCOMPLETE -Wno-PINMISSING -Wno-TIMESCALEMOD \
+		--Mdir "$$build/rv32_soc_tb" \
+		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v src/soc_top.v \
+		src/uart.v src/fifo.v src/util.v tests/rv32_soc_tb.sv >"$$build/rv32_soc_tb.log" 2>&1 \
+		|| { cat "$$build/rv32_soc_tb.log"; exit 1; }; \
+	"$$build/rv32_soc_tb/Vrv32_soc_tb"
 
 clean:
 	rm -rf impl
