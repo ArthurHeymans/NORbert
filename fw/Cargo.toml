@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+embedded-sdmmc = { version = "0.8", default-features = false }
+norbert-sd-config = { path = "../sd-config" }
 smoltcp = { version = "0.12", default-features = false, features = ["medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-dhcpv4"] }
+zerocopy = { version = "=0.8.55", default-features = false }
 
 [profile.release]
 opt-level = "s"

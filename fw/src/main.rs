@@ -13,6 +13,7 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 
 mod http;
+mod sd;
 
 // -----------------------------------------------------------------------------
 // Startup assembly (placed at 0x0000_0000 in SPI Flash XIP)
@@ -452,10 +453,20 @@ impl RmiiNic {
                     }
                 };
 
-                write_volatile(NIC_RX_LEN, 1);
-
                 let timed_out = (stat & 4) != 0;
                 let tx_cap = (stat >> 16) & 0x7FF;
+                if !timed_out
+                    && tx_cap >= 1
+                    && p9_req_len >= 9
+                    && read_volatile(NIC_TXBUF.add(P9_HDR_OFF)) == 0x01
+                {
+                    let op = read_volatile(NIC_RXBUF.add(P9_HDR_OFF));
+                    if op == 0x33 || op == 0x3C {
+                        sniff_rxbuf_p9(p9_req_len as usize);
+                    }
+                }
+
+                write_volatile(NIC_RX_LEN, 1);
                 let status: u32 = if timed_out { 1 } else { 0 };
                 let total_len = (P9_HDR_OFF as u32) + tx_cap;
 
@@ -1008,15 +1019,28 @@ fn print_status(nic: &RmiiNic, http_reqs: u32, phy_addr: Option<u8>, link_up: bo
     );
 }
 
-// Static smoltcp socket buffers (4 concurrent HTTP/WS sockets; exact 1 MSS avoids runt packets)
+// Static smoltcp socket buffers (4 concurrent HTTP/WS sockets; large XIP assets bypass smoltcp via .text.hot)
 static mut TCP_RX_0: [u8; 256] = [0; 256];
-static mut TCP_TX_0: [u8; 1460] = [0; 1460];
+static mut TCP_TX_0: [u8; 512] = [0; 512];
 static mut TCP_RX_1: [u8; 256] = [0; 256];
-static mut TCP_TX_1: [u8; 1460] = [0; 1460];
+static mut TCP_TX_1: [u8; 512] = [0; 512];
 static mut TCP_RX_2: [u8; 256] = [0; 256];
-static mut TCP_TX_2: [u8; 1460] = [0; 1460];
+static mut TCP_TX_2: [u8; 512] = [0; 512];
 static mut TCP_RX_3: [u8; 256] = [0; 256];
-static mut TCP_TX_3: [u8; 1460] = [0; 1460];
+static mut TCP_TX_3: [u8; 512] = [0; 512];
+static mut SD_STATUS: sd::SdRuntimeStatus = sd::SdRuntimeStatus::new();
+
+#[inline(never)]
+unsafe fn sniff_rxbuf_p9(len: usize) {
+    let n = len.min(137);
+    let mut tmp = [0u8; 137];
+    for (i, slot) in tmp[..n].iter_mut().enumerate() {
+        *slot = unsafe { read_volatile(NIC_RXBUF.add(P9_HDR_OFF + i)) };
+    }
+    let sd_status = unsafe { &mut *core::ptr::addr_of_mut!(SD_STATUS) };
+    sd::sniff_p9_command(&tmp[..n], sd_status);
+}
+
 static mut HTTP_SLOTS: [http::HttpSlot; http::NUM_HTTP_SOCKETS] = [
     http::HttpSlot::new(),
     http::HttpSlot::new(),
@@ -1041,6 +1065,40 @@ pub extern "C" fn rust_main() -> ! {
     let hz = clk_hz().max(1) as u64;
     let t_boot = cycles();
     while cycles().wrapping_sub(t_boot) < hz / 10 {}
+
+    // Wait briefly for DDR3 init before applying SD card defaults on reset
+    let t_ddr = cycles();
+    let mut ddr_ready = false;
+    loop {
+        if (unsafe { read_volatile(SYS_DDR_STAT) } & 1) != 0 {
+            ddr_ready = true;
+            break;
+        }
+        if cycles().wrapping_sub(t_ddr) >= hz * 2 {
+            uprintln!("[DDR] init timeout before SD load");
+            break;
+        }
+    }
+
+    let sd_status = unsafe { &mut *core::ptr::addr_of_mut!(SD_STATUS) };
+    if !ddr_ready {
+        sd_status.last_error = "ddr timeout";
+        uprintln!("[SD] skipping boot defaults (DDR3 not ready)");
+    } else if sd::card_present() {
+        uprintln!("[SD] card detected, applying defaults...");
+        match sd::apply_sd_defaults(sd_status, false) {
+            Ok(bytes) => uprintln!(
+                "[SD] loaded {} B (chip='{}', img='{}' @ 0x{:08x})",
+                bytes,
+                sd_status.active_cfg.chip_name_str(),
+                sd_status.active_cfg.image_filename_str(),
+                sd_status.active_cfg.image_offset.get(),
+            ),
+            Err(e) => uprintln!("[SD] boot defaults skipped: {}", e),
+        }
+    } else {
+        uprintln!("[SD] no card present");
+    }
 
     let mut phy_addr = match probe_phy() {
         Some((addr, id1, id2)) => {
@@ -1106,7 +1164,7 @@ pub extern "C" fn rust_main() -> ! {
         "[HTTP] Web UI + WS(/ws) on http://{}.{}.{}.{}/",
         nic.ip[0], nic.ip[1], nic.ip[2], nic.ip[3]
     );
-    uprintln!("[UART] commands: [s]tatus [p]hy [d]hcp [f]lush-icache [h]elp");
+    uprintln!("[UART] commands: [s]tatus [p]hy [d]hcp [f]lush-icache [r]eload-sd [w]rite-sd [h]elp");
 
     loop {
         nic.ws_active = ws_owner.is_some();
@@ -1184,14 +1242,25 @@ pub extern "C" fn rust_main() -> ! {
         let slots = unsafe { &mut *core::ptr::addr_of_mut!(HTTP_SLOTS) };
         for (i, &h) in tcp_handles.iter().enumerate() {
             let fast_arm_busy = nic.fast_arm.is_some() || nic.fast_ready.is_some();
+            let api_sys_busy = slots
+                .iter()
+                .enumerate()
+                .any(|(j, s)| j != i && s.is_sending_api_sys());
+            let sd_cfg_busy = slots
+                .iter()
+                .enumerate()
+                .any(|(j, s)| j != i && s.is_sending_sd_cfg());
             let sock = sockets.get_mut::<tcp::Socket>(h);
             if let Some(arm) = slots[i].poll(
                 i,
                 sock,
                 now_ms.total_millis(),
                 fast_arm_busy,
+                api_sys_busy,
+                sd_cfg_busy,
                 &mut ws_owner,
                 &mut http_reqs,
+                sd_status,
                 |reqs| {
                 let (hits, misses) = icache_stats();
                 let total = hits.saturating_add(misses);
@@ -1227,6 +1296,16 @@ pub extern "C" fn rust_main() -> ! {
             }) {
                 nic.fast_arm = Some(arm);
             }
+            // If a FastXipPending slot timed out or closed, clear any orphaned fast handoff
+            // so other large assets are never stranded waiting on fast_arm_busy.
+            if !slots[i].is_fast_xip_pending() {
+                if nic.fast_arm.map(|a| a.slot_idx == i).unwrap_or(false) {
+                    nic.fast_arm = None;
+                }
+                if nic.fast_ready.map(|s| s.slot_idx == i).unwrap_or(false) {
+                    nic.fast_ready = None;
+                }
+            }
         }
 
         // 5. Poll UART debug commands
@@ -1255,8 +1334,20 @@ pub extern "C" fn rust_main() -> ! {
                     uprintln!("[XIP] I-Cache flushed");
                     print_status(nic, http_reqs, phy_addr, link_up);
                 }
+                b'r' | b'R' => {
+                    match sd::apply_sd_defaults(sd_status, ws_owner.is_some()) {
+                        Ok(bytes) => uprintln!("[SD] reloaded {} B", bytes),
+                        Err(e) => uprintln!("[SD] reload failed: {}", e),
+                    }
+                }
+                b'w' | b'W' => {
+                    match sd::save_sd_defaults(None, sd_status, ws_owner.is_some()) {
+                        Ok(bytes) => uprintln!("[SD] saved {} B", bytes),
+                        Err(e) => uprintln!("[SD] save failed: {}", e),
+                    }
+                }
                 b'h' | b'H' | b'?' => {
-                    uprintln!("Commands: s=status, p=phy, d=dhcp, f=flush-icache, h=help");
+                    uprintln!("Commands: s=status, p=phy, d=dhcp, f=flush-icache, r=reload-sd, w=save-sd, h=help");
                 }
                 _ => {}
             }

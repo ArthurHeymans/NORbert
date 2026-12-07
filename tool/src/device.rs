@@ -85,6 +85,10 @@ impl ConnectionKind {
             Self::Ft245 => SDRAM_SIZE_BYTES,
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => DDR3_SIZE_BYTES,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => DDR3_SIZE_BYTES,
+            #[cfg(feature = "wasm")]
+            Self::WebSocket => DDR3_SIZE_BYTES,
             Self::Uart => SDRAM_SIZE_BYTES,
         }
     }

@@ -18,6 +18,7 @@
  *       0x18 SYS_DDR_STAT    (R: [0]=init_done, [1]=wl_done, [2]=rc_done)
  *   0x2000_0200 .. 0x2000_02FF : RMII NIC Control / Status / MDIO
  *   0x2000_0300 .. 0x2000_03FF : Zero-Copy Protocol 9 Hardware Streamer
+ *   0x2000_0400 .. 0x2000_04FF : SD/TF Card SPI Mode 0 Master
  *   0x2000_1000 .. 0x2000_17FF : RMII NIC TX Packet Buffer (2048 B, W)
  *   0x2000_2000 .. 0x2000_27FF : RMII NIC RX Packet Buffer (2048 B, R)
  */
@@ -63,6 +64,13 @@ module soc_top #(
     // DDR3 status diagnostics (optional read-only inputs)
     input  wire [2:0]  ddr_status,
 
+    // SD/TF Card SPI interface
+    output wire        sd_clk,
+    output wire        sd_mosi,
+    input  wire        sd_miso,
+    output wire        sd_cs_n,
+    input  wire        sd_det_n,
+
     // Status output
     output reg  [3:0]  soc_led
 );
@@ -106,6 +114,7 @@ module soc_top #(
     wire sel_sys    = (dbus_addr[31:8]  == 24'h2000_01);            // 0x2000_0100 .. 0x2000_01FF
     wire sel_nic    = (dbus_addr[31:8]  == 24'h2000_02);            // 0x2000_0200 .. 0x2000_02FF
     wire sel_p9     = (dbus_addr[31:8]  == 24'h2000_03);            // 0x2000_0300 .. 0x2000_03FF
+    wire sel_sd     = (dbus_addr[31:8]  == 24'h2000_04);            // 0x2000_0400 .. 0x2000_04FF
     wire sel_txbuf  = (dbus_addr[31:11] == 21'h0400_02);            // 0x2000_1000 .. 0x2000_17FF
     wire sel_rxbuf  = (dbus_addr[31:11] == 21'h0400_04);            // 0x2000_2000 .. 0x2000_27FF
 
@@ -282,6 +291,23 @@ module soc_top #(
         .p9_txd_data(p9_txd_data)
     );
 
+    wire [31:0] sd_reg_rdata;
+
+    sd_spi sd_spi_i (
+        .clk(clk),
+        .reset(reset),
+        .reg_valid(dbus_valid && sel_sd && !dbus_ready && !bus_wait_cycle),
+        .reg_wstrb(dbus_wstrb),
+        .reg_addr(dbus_addr[3:0]),
+        .reg_wdata(dbus_wdata),
+        .reg_rdata(sd_reg_rdata),
+        .sd_clk(sd_clk),
+        .sd_mosi(sd_mosi),
+        .sd_miso(sd_miso),
+        .sd_cs_n(sd_cs_n),
+        .sd_det_n(sd_det_n)
+    );
+
     // -------------------------------------------------------------------------
     // 7. System Timer & Bus Response Mux
     // -------------------------------------------------------------------------
@@ -352,6 +378,15 @@ module soc_top #(
                     bus_wait_cycle <= 1'b0;
                     dbus_ready     <= 1'b1;
                     dbus_rdata     <= p9_reg_rdata;
+                end
+            end else if (sel_sd) begin
+                // 1-cycle registered read/write to SD SPI controller registers
+                if (!bus_wait_cycle) begin
+                    bus_wait_cycle <= 1'b1;
+                end else begin
+                    bus_wait_cycle <= 1'b0;
+                    dbus_ready     <= 1'b1;
+                    dbus_rdata     <= sd_reg_rdata;
                 end
             end else if (sel_uart) begin
                 dbus_ready <= 1'b1;

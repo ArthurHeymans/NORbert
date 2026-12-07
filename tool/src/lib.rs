@@ -33,7 +33,7 @@ mod protocol;
 mod web;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
-pub use protocol::{PrefetchFaults, supports_chip_profile};
+pub use protocol::{PrefetchFaults, capacity_erase_bursts, supports_chip_profile};
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub use web::WebFlashDevice;

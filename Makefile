@@ -194,6 +194,7 @@ VERILOG_20K_FILES := \
 	src/spi_xip_icache.v \
 	src/rmii_nic.v \
 	src/eth_p9_bridge.v \
+	src/sd_spi.v \
 	src/soc_top.v \
 	src/uart.v \
 	src/fifo.v \
@@ -262,10 +263,11 @@ webui-flash-20k: webui-bundle-20k
 test-soc: fw-build
 	@set -eu; build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
 	python3 -c 'data = open("fw/target/norbert20k-fw.bin","rb").read(); open("fw/target/norbert20k-fw.hex","w").write("".join(f"{b:02x}\n" for b in data))'; \
+	python3 tests/gen_sd_test_img.py fw/target/sd_test.hex; \
 	verilator --binary --timing -j 4 --top-module rv32_soc_tb -Isrc \
 		-Wno-CASEINCOMPLETE -Wno-PINMISSING -Wno-TIMESCALEMOD \
 		--Mdir "$$build/rv32_soc_tb" \
-		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v src/soc_top.v \
+		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v src/sd_spi.v src/soc_top.v \
 		src/uart.v src/fifo.v src/util.v tests/rv32_soc_tb.sv >"$$build/rv32_soc_tb.log" 2>&1 \
 		|| { cat "$$build/rv32_soc_tb.log"; exit 1; }; \
 	"$$build/rv32_soc_tb/Vrv32_soc_tb"

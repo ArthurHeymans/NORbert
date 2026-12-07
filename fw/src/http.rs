@@ -1,6 +1,10 @@
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
+use norbert_sd_config::{SD_CFG_MAGIC, SD_CFG_SIZE, SD_CFG_VERSION, SdDefaultsConfig};
 use smoltcp::socket::tcp::{self, State as TcpState};
+use zerocopy::FromBytes;
+
+use crate::sd::{self, SdRuntimeStatus};
 
 pub const HTTP_PORT: u16 = 80;
 pub const NUM_HTTP_SOCKETS: usize = 4;
@@ -81,15 +85,23 @@ pub struct FastXipArm {
 #[derive(Copy, Clone)]
 enum SlotMode {
     ReadingHttp,
+    ReadingBody,
     SendingHttp,
     FastXipPending,
     WebSocket,
 }
 
+/// Shared staging buffer for `/api/sys` JSON responses so headers + JSON never
+/// exceed the 512-byte per-slot `HttpSlot::buf` (and keeps the JSON off stack).
+/// Sized to 600 B so even 10-digit counters + 31-char chip/image names never truncate.
+static mut API_SYS_BUF: [u8; 600] = [0u8; 600];
+
 #[derive(Copy, Clone)]
 enum BodySrc {
     Static(&'static [u8]),
     Xip { base: usize, len: usize },
+    SdConfig,
+    ApiSys { len: usize },
 }
 
 #[derive(Copy, Clone)]
@@ -165,17 +177,23 @@ fn copy_from_xip(src_addr: usize, dst: &mut [u8]) {
     }
 }
 
+/// Single shared WebSocket RX state (at most one active `/ws` owner at a time).
+static mut WS_RX: WsRxFrame = WsRxFrame::new();
+
 pub struct HttpSlot {
     mode: SlotMode,
-    /// Shared scratch buffer:
+    /// Shared scratch buffer (256 B per slot; 512 B POST bodies use `sd::post_body_buf_mut()`):
     /// - ReadingHttp: line buffer (`buf[0..96]`)
-    /// - SendingHttp: HTTP response headers (+ inline `/api/sys` JSON body)
+    /// - SendingHttp: HTTP response headers (+ small inline JSON)
     /// - WebSocket:   101 response header first, then outgoing WS TX frame
-    buf: [u8; 512],
+    buf: [u8; 256],
     line_len: u8,
     line_overflow: bool,
     got_req_line: bool,
-    method: u8, // 0 = other, 1 = GET, 2 = HEAD
+    method: u8, // 0 = other, 1 = GET, 2 = HEAD, 3 = POST
+    content_len: u16,
+    bad_content_len: bool,
+    body_rx_got: u16,
     path_buf: [u8; 64],
     path_len: u8,
     ws_key: [u8; 32],
@@ -191,7 +209,6 @@ pub struct HttpSlot {
     hdr_sent: usize,
     body: BodySrc,
     body_sent: usize,
-    ws: WsRxFrame,
     ws_tx_len: usize,
     ws_tx_sent: usize,
     ws_closing: bool,
@@ -201,11 +218,14 @@ impl HttpSlot {
     pub const fn new() -> Self {
         Self {
             mode: SlotMode::ReadingHttp,
-            buf: [0; 512],
+            buf: [0; 256],
             line_len: 0,
             line_overflow: false,
             got_req_line: false,
             method: 0,
+            content_len: 0,
+            bad_content_len: false,
+            body_rx_got: 0,
             path_buf: [0; 64],
             path_len: 0,
             ws_key: [0; 32],
@@ -221,7 +241,6 @@ impl HttpSlot {
             hdr_sent: 0,
             body: BodySrc::Static(b""),
             body_sent: 0,
-            ws: WsRxFrame::new(),
             ws_tx_len: 0,
             ws_tx_sent: 0,
             ws_closing: false,
@@ -234,6 +253,9 @@ impl HttpSlot {
         self.line_overflow = false;
         self.got_req_line = false;
         self.method = 0;
+        self.content_len = 0;
+        self.bad_content_len = false;
+        self.body_rx_got = 0;
         self.path_len = 0;
         self.ws_key_len = 0;
         self.ws_upgrade = false;
@@ -245,20 +267,36 @@ impl HttpSlot {
         self.hdr_sent = 0;
         self.body = BodySrc::Static(b"");
         self.body_sent = 0;
-        self.ws = WsRxFrame::new();
         self.ws_tx_len = 0;
         self.ws_tx_sent = 0;
         self.ws_closing = false;
     }
 
+    pub fn is_fast_xip_pending(&self) -> bool {
+        matches!(self.mode, SlotMode::FastXipPending)
+    }
+
+    pub fn is_sending_api_sys(&self) -> bool {
+        matches!(self.mode, SlotMode::SendingHttp) && matches!(self.body, BodySrc::ApiSys { .. })
+    }
+
+    pub fn is_sending_sd_cfg(&self) -> bool {
+        matches!(self.mode, SlotMode::ReadingBody)
+            || (matches!(self.mode, SlotMode::SendingHttp) && matches!(self.body, BodySrc::SdConfig))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn poll<S>(
         &mut self,
         slot_idx: usize,
         sock: &mut tcp::Socket,
         now_ms: i64,
         fast_arm_busy: bool,
+        api_sys_busy: bool,
+        sd_cfg_busy: bool,
         ws_owner: &mut Option<usize>,
         http_reqs: &mut u32,
+        sd_status: &mut SdRuntimeStatus,
         mut get_sys: S,
     ) -> Option<FastXipArm>
     where
@@ -275,9 +313,12 @@ impl HttpSlot {
             return None;
         }
 
-        // Enforce idle timeout on ReadingHttp and FastXipPending so stalled clients cannot tie up slots
-        if matches!(self.mode, SlotMode::ReadingHttp | SlotMode::FastXipPending)
-            && sock.state() != TcpState::Listen
+        // Enforce idle timeout on ReadingHttp, ReadingBody, and FastXipPending
+        // so stalled clients or slow-loris POSTs cannot pin slots indefinitely.
+        if matches!(
+            self.mode,
+            SlotMode::ReadingHttp | SlotMode::ReadingBody | SlotMode::FastXipPending
+        ) && sock.state() != TcpState::Listen
         {
             if self.activity_ms == 0 {
                 self.activity_ms = now_ms.max(1);
@@ -298,7 +339,10 @@ impl HttpSlot {
                         _ => break,
                     };
                     self.activity_ms = now_ms.max(1);
-                    for &b in &rx_tmp[..n] {
+                    let mut idx = 0usize;
+                    while idx < n {
+                        let b = rx_tmp[idx];
+                        idx += 1;
                         if b == b'\r' {
                             continue;
                         }
@@ -307,8 +351,69 @@ impl HttpSlot {
                                 self.parse_request_line();
                                 self.got_req_line = true;
                             } else if self.line_len == 0 {
+                                // Empty line terminates HTTP headers
                                 *http_reqs = http_reqs.wrapping_add(1);
-                                self.handle_http_request(slot_idx, ws_owner, *http_reqs, &mut get_sys);
+                                if self.bad_content_len {
+                                    self.prep_http(
+                                        "400 Bad Request",
+                                        "text/plain",
+                                        false,
+                                        false,
+                                        false,
+                                        BodySrc::Static(b"Bad Content-Length\n"),
+                                    );
+                                } else if self.method == 3 && self.content_len > 0 {
+                                    if (self.content_len as usize) > SD_CFG_SIZE {
+                                        self.prep_http(
+                                            "413 Payload Too Large",
+                                            "text/plain",
+                                            false,
+                                            false,
+                                            false,
+                                            BodySrc::Static(b"Body too large\n"),
+                                        );
+                                    } else if sd_cfg_busy {
+                                        self.prep_http(
+                                            "503 Service Unavailable",
+                                            "text/plain",
+                                            false,
+                                            false,
+                                            false,
+                                            BodySrc::Static(b"Busy\n"),
+                                        );
+                                    } else {
+                                        self.body_rx_got = 0;
+                                        self.mode = SlotMode::ReadingBody;
+                                        let rem = n - idx;
+                                        if rem > 0 {
+                                            let take = rem.min(self.content_len as usize);
+                                            sd::post_body_buf_mut()[..take]
+                                                .copy_from_slice(&rx_tmp[idx..idx + take]);
+                                            self.body_rx_got = take as u16;
+                                        }
+                                        if self.body_rx_got >= self.content_len {
+                                            self.handle_http_request(
+                                                slot_idx,
+                                                ws_owner,
+                                                *http_reqs,
+                                                api_sys_busy,
+                                                sd_cfg_busy,
+                                                sd_status,
+                                                &mut get_sys,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    self.handle_http_request(
+                                        slot_idx,
+                                        ws_owner,
+                                        *http_reqs,
+                                        api_sys_busy,
+                                        sd_cfg_busy,
+                                        sd_status,
+                                        &mut get_sys,
+                                    );
+                                }
                                 break;
                             } else if !self.line_overflow {
                                 self.parse_header_line();
@@ -323,10 +428,44 @@ impl HttpSlot {
                         }
                     }
                 }
+                if matches!(self.mode, SlotMode::ReadingBody) {
+                    self.pump_body_rx(
+                        slot_idx,
+                        sock,
+                        now_ms,
+                        ws_owner,
+                        *http_reqs,
+                        api_sys_busy,
+                        sd_cfg_busy,
+                        sd_status,
+                        &mut get_sys,
+                    );
+                }
                 if matches!(self.mode, SlotMode::SendingHttp) {
                     return self.pump_http_tx(slot_idx, sock, fast_arm_busy);
                 }
                 if sock.state() == TcpState::CloseWait && matches!(self.mode, SlotMode::ReadingHttp) {
+                    sock.close();
+                    self.reset();
+                }
+            }
+
+            SlotMode::ReadingBody => {
+                self.pump_body_rx(
+                    slot_idx,
+                    sock,
+                    now_ms,
+                    ws_owner,
+                    *http_reqs,
+                    api_sys_busy,
+                    sd_cfg_busy,
+                    sd_status,
+                    &mut get_sys,
+                );
+                if matches!(self.mode, SlotMode::SendingHttp) {
+                    return self.pump_http_tx(slot_idx, sock, fast_arm_busy);
+                }
+                if sock.state() == TcpState::CloseWait && matches!(self.mode, SlotMode::ReadingBody) {
                     sock.close();
                     self.reset();
                 }
@@ -359,6 +498,45 @@ impl HttpSlot {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn pump_body_rx<S>(
+        &mut self,
+        slot_idx: usize,
+        sock: &mut tcp::Socket,
+        now_ms: i64,
+        ws_owner: &mut Option<usize>,
+        http_reqs: u32,
+        api_sys_busy: bool,
+        sd_cfg_busy: bool,
+        sd_status: &mut SdRuntimeStatus,
+        get_sys: &mut S,
+    ) where
+        S: FnMut(u32) -> SysSnapshot,
+    {
+        while sock.can_recv() && self.body_rx_got < self.content_len {
+            let start = self.body_rx_got as usize;
+            let end = self.content_len as usize;
+            match sock.recv_slice(&mut sd::post_body_buf_mut()[start..end]) {
+                Ok(n) if n > 0 => {
+                    self.activity_ms = now_ms.max(1);
+                    self.body_rx_got += n as u16;
+                }
+                _ => break,
+            }
+        }
+        if self.body_rx_got >= self.content_len {
+            self.handle_http_request(
+                slot_idx,
+                ws_owner,
+                http_reqs,
+                api_sys_busy,
+                sd_cfg_busy,
+                sd_status,
+                get_sys,
+            );
+        }
+    }
+
     fn parse_request_line(&mut self) {
         let line = &self.buf[..self.line_len as usize];
         let mut parts = line.split(|&b| b == b' ');
@@ -368,6 +546,8 @@ impl HttpSlot {
             1
         } else if method == b"HEAD" {
             2
+        } else if method == b"POST" {
+            3
         } else {
             0
         };
@@ -411,6 +591,27 @@ impl HttpSlot {
             let olen = val.len().min(self.origin_buf.len());
             self.origin_buf[..olen].copy_from_slice(&val[..olen]);
             self.origin_len = olen as u8;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            if val.is_empty() {
+                self.bad_content_len = true;
+            } else {
+                let mut n: u16 = 0;
+                for &b in val {
+                    if b.is_ascii_digit() {
+                        match n.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u16)) {
+                            Some(v) => n = v,
+                            None => {
+                                self.bad_content_len = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        self.bad_content_len = true;
+                        break;
+                    }
+                }
+                self.content_len = n;
+            }
         }
     }
 
@@ -436,11 +637,38 @@ impl HttpSlot {
         authority.eq_ignore_ascii_case(&self.host_buf[..self.host_len as usize])
     }
 
+    fn prep_inline(&mut self, status: &str, ct: &str, body: &[u8], head_only: bool) {
+        let mut w = BufWriter::new(&mut self.buf);
+        let _ = write!(
+            w,
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            status,
+            ct,
+            body.len()
+        );
+        let hlen = w.len();
+        if !head_only {
+            let copy = body.len().min(self.buf.len().saturating_sub(hlen));
+            self.buf[hlen..hlen + copy].copy_from_slice(&body[..copy]);
+            self.hdr_len = hlen + copy;
+        } else {
+            self.hdr_len = hlen;
+        }
+        self.hdr_sent = 0;
+        self.body = BodySrc::Static(b"");
+        self.body_sent = 0;
+        self.mode = SlotMode::SendingHttp;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_http_request<S>(
         &mut self,
         slot_idx: usize,
         ws_owner: &mut Option<usize>,
         http_reqs: u32,
+        api_sys_busy: bool,
+        sd_cfg_busy: bool,
+        sd_status: &mut SdRuntimeStatus,
         get_sys: &mut S,
     ) where
         S: FnMut(u32) -> SysSnapshot,
@@ -473,7 +701,9 @@ impl HttpSlot {
                 );
                 self.hdr_len = w.len();
                 self.hdr_sent = 0;
-                self.ws = WsRxFrame::new();
+                unsafe {
+                    *core::ptr::addr_of_mut!(WS_RX) = WsRxFrame::new();
+                }
                 self.ws_tx_len = 0;
                 self.ws_tx_sent = 0;
                 self.ws_closing = false;
@@ -487,43 +717,41 @@ impl HttpSlot {
             return;
         }
 
-        // 2. SoC telemetry JSON
+        // 2. SoC telemetry JSON (includes SD defaults status)
         if (method == 1 || method == 2) && path == b"/api/sys" {
-            let st = get_sys(http_reqs);
-            let mut json_tmp = [0u8; 384];
-            let jlen = {
-                let mut w = BufWriter::new(&mut json_tmp);
-                let _ = write!(
-                    w,
-                    "{{\"uptime_s\":{},\"clk_hz\":{},\"ip\":\"{}.{}.{}.{}\",\"mac\":\"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\",\"dhcp\":{},\"link_up\":{},\"ddr_stat\":{},\"rx_frames\":{},\"tx_frames\":{},\"crc_err\":{},\"rx_drops\":{},\"http_reqs\":{},\"p9_ok\":{},\"p9_err\":{},\"p9_replay\":{},\"icache_hits\":{},\"icache_misses\":{},\"icache_hit_pct\":{},\"led\":{}}}",
-                    st.uptime_s, st.clk_hz,
-                    st.ip[0], st.ip[1], st.ip[2], st.ip[3],
-                    st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
-                    st.dhcp_bound, st.link_up, st.ddr_stat,
-                    st.rx_frames, st.tx_frames, st.crc_err, st.rx_drops,
-                    st.http_reqs, st.p9_ok, st.p9_err, st.p9_replay,
-                    st.icache_hits, st.icache_misses, st.icache_hit_pct, st.led
-                );
-                w.len()
-            };
-            let mut w = BufWriter::new(&mut self.buf);
-            let _ = write!(
-                w,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-                jlen
-            );
-            let hlen = w.len();
-            if method == 1 {
-                let copy = jlen.min(self.buf.len().saturating_sub(hlen));
-                self.buf[hlen..hlen + copy].copy_from_slice(&json_tmp[..copy]);
-                self.hdr_len = hlen + copy;
-            } else {
-                self.hdr_len = hlen;
+            if api_sys_busy {
+                self.prep_http("503 Service Unavailable", "text/plain", false, false, method == 2, BodySrc::Static(b"Busy\n"));
+                return;
             }
-            self.hdr_sent = 0;
-            self.body = BodySrc::Static(b"");
-            self.body_sent = 0;
-            self.mode = SlotMode::SendingHttp;
+            self.handle_api_sys(method == 2, http_reqs, sd_status, get_sys);
+            return;
+        }
+
+        // 2b. SD card defaults API (cold #[inline(never)] helpers to keep handle_http_request stack tiny)
+        if (method == 1 || method == 2) && path == b"/api/sd/config" {
+            if sd_cfg_busy {
+                self.prep_http("503 Service Unavailable", "text/plain", false, false, method == 2, BodySrc::Static(b"Busy\n"));
+                return;
+            }
+            self.handle_sd_config(method == 2);
+            return;
+        }
+
+        if method == 3 && path == b"/api/sd/load" {
+            if !self.origin_matches_host() {
+                self.prep_http("403 Forbidden", "text/plain", false, false, false, BodySrc::Static(b"Origin mismatch\n"));
+                return;
+            }
+            self.handle_sd_load(sd_status, ws_owner.is_some());
+            return;
+        }
+
+        if method == 3 && path == b"/api/sd/save" {
+            if !self.origin_matches_host() {
+                self.prep_http("403 Forbidden", "text/plain", false, false, false, BodySrc::Static(b"Origin mismatch\n"));
+                return;
+            }
+            self.handle_sd_save(sd_status, ws_owner.is_some());
             return;
         }
 
@@ -559,10 +787,165 @@ impl HttpSlot {
         self.prep_http("404 Not Found", "text/plain", false, false, method == 2, BodySrc::Static(b"Not Found\n"));
     }
 
+    #[inline(never)]
+    fn handle_api_sys<S>(
+        &mut self,
+        head_only: bool,
+        http_reqs: u32,
+        sd_status: &mut SdRuntimeStatus,
+        get_sys: &mut S,
+    ) where
+        S: FnMut(u32) -> SysSnapshot,
+    {
+        let st = get_sys(http_reqs);
+        sd_status.card_present = sd::card_present();
+        let jlen = {
+            // Single-threaded bare-metal firmware: no concurrent access to API_SYS_BUF.
+            let buf = unsafe { &mut *core::ptr::addr_of_mut!(API_SYS_BUF) };
+            let mut w = BufWriter::new(buf);
+            let _ = write!(
+                w,
+                "{{\"uptime_s\":{},\"clk_hz\":{},\"ip\":\"{}.{}.{}.{}\",\"mac\":\"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\",\"dhcp\":{},\"link_up\":{},\"ddr_stat\":{},\"rx_frames\":{},\"tx_frames\":{},\"crc_err\":{},\"rx_drops\":{},\"http_reqs\":{},\"p9_ok\":{},\"p9_err\":{},\"p9_replay\":{},\"icache_hits\":{},\"icache_misses\":{},\"icache_hit_pct\":{},\"led\":{},\"sd_present\":{},\"sd_loaded\":{},\"sd_bytes\":{},\"sd_chip\":\"{}\",\"sd_image\":\"{}\",\"sd_err\":\"{}\"}}",
+                st.uptime_s, st.clk_hz,
+                st.ip[0], st.ip[1], st.ip[2], st.ip[3],
+                st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
+                st.dhcp_bound, st.link_up, st.ddr_stat,
+                st.rx_frames, st.tx_frames, st.crc_err, st.rx_drops,
+                st.http_reqs, st.p9_ok, st.p9_err, st.p9_replay,
+                st.icache_hits, st.icache_misses, st.icache_hit_pct, st.led,
+                sd_status.card_present,
+                sd_status.loaded,
+                sd_status.image_bytes_loaded,
+                sd_status.active_cfg.chip_name_str(),
+                sd_status.active_cfg.image_filename_str(),
+                sd_status.last_error
+            );
+            w.len()
+        };
+        self.prep_http(
+            "200 OK",
+            "application/json",
+            false,
+            false,
+            head_only,
+            BodySrc::ApiSys { len: jlen },
+        );
+    }
+
+    #[inline(never)]
+    fn handle_sd_config(&mut self, head_only: bool) {
+        match sd::read_sd_config_raw() {
+            Ok(()) => {
+                self.prep_http(
+                    "200 OK",
+                    "application/octet-stream",
+                    false,
+                    false,
+                    head_only,
+                    BodySrc::SdConfig,
+                );
+            }
+            Err(msg) => {
+                let mut json_tmp = [0u8; 96];
+                let jlen = {
+                    let mut w = BufWriter::new(&mut json_tmp);
+                    let _ = write!(w, "{{\"ok\":false,\"error\":\"{}\"}}", msg);
+                    w.len()
+                };
+                self.prep_inline("404 Not Found", "application/json", &json_tmp[..jlen], head_only);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn handle_sd_load(&mut self, sd_status: &mut SdRuntimeStatus, ws_active: bool) {
+        let mut json_tmp = [0u8; 128];
+        let (status_line, jlen) = match sd::apply_sd_defaults(sd_status, ws_active) {
+            Ok(bytes) => {
+                let mut w = BufWriter::new(&mut json_tmp);
+                let _ = write!(w, "{{\"ok\":true,\"bytes\":{}}}", bytes);
+                ("200 OK", w.len())
+            }
+            Err(msg) => {
+                let mut w = BufWriter::new(&mut json_tmp);
+                let _ = write!(w, "{{\"ok\":false,\"error\":\"{}\"}}", msg);
+                ("500 Internal Server Error", w.len())
+            }
+        };
+        self.prep_inline(status_line, "application/json", &json_tmp[..jlen], false);
+    }
+
+    #[inline(never)]
+    fn handle_sd_save(&mut self, sd_status: &mut SdRuntimeStatus, ws_active: bool) {
+        let body_len = self.body_rx_got as usize;
+        let save_res = if body_len == 0 {
+            sd::save_sd_defaults(None, sd_status, ws_active)
+        } else if body_len == SD_CFG_SIZE {
+            // Borrow directly from static post_body_buf (zero 512 B stack copy!)
+            let parsed = match SdDefaultsConfig::ref_from_bytes(&sd::post_body_buf_mut()[..SD_CFG_SIZE]) {
+                Ok(p) => p,
+                Err(_) => {
+                    self.prep_inline(
+                        "400 Bad Request",
+                        "application/json",
+                        b"{\"ok\":false,\"error\":\"bad config size\"}",
+                        false,
+                    );
+                    return;
+                }
+            };
+            // Require valid magic & version even if caller left crc32 == 0
+            if parsed.magic != SD_CFG_MAGIC || parsed.version.get() != SD_CFG_VERSION {
+                self.prep_inline(
+                    "400 Bad Request",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"invalid config\"}",
+                    false,
+                );
+                return;
+            }
+            if parsed.crc32.get() != 0 && parsed.validate().is_err() {
+                self.prep_inline(
+                    "400 Bad Request",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"invalid config\"}",
+                    false,
+                );
+                return;
+            }
+            sd::save_sd_defaults(Some(parsed), sd_status, ws_active)
+        } else {
+            self.prep_inline(
+                "400 Bad Request",
+                "application/json",
+                b"{\"ok\":false,\"error\":\"expected 0 or 512 bytes\"}",
+                false,
+            );
+            return;
+        };
+
+        let mut json_tmp = [0u8; 128];
+        let (status_line, jlen) = match save_res {
+            Ok(bytes) => {
+                let mut w = BufWriter::new(&mut json_tmp);
+                let _ = write!(w, "{{\"ok\":true,\"bytes\":{}}}", bytes);
+                ("200 OK", w.len())
+            }
+            Err(msg) => {
+                let mut w = BufWriter::new(&mut json_tmp);
+                let _ = write!(w, "{{\"ok\":false,\"error\":\"{}\"}}", msg);
+                ("500 Internal Server Error", w.len())
+            }
+        };
+        self.prep_inline(status_line, "application/json", &json_tmp[..jlen], false);
+    }
+
     fn prep_http(&mut self, status: &str, ct: &str, gzip: bool, immutable: bool, head_only: bool, body: BodySrc) {
         let len = match body {
             BodySrc::Static(s) => s.len(),
             BodySrc::Xip { len, .. } => len,
+            BodySrc::SdConfig => SD_CFG_SIZE,
+            BodySrc::ApiSys { len } => len,
         };
         let mut w = BufWriter::new(&mut self.buf);
         let _ = write!(
@@ -586,8 +969,19 @@ impl HttpSlot {
         self.mode = SlotMode::SendingHttp;
     }
 
-    fn pump_http_tx(&mut self, slot_idx: usize, sock: &mut tcp::Socket, fast_arm_busy: bool) -> Option<FastXipArm> {
+    fn pump_http_tx(
+        &mut self,
+        slot_idx: usize,
+        sock: &mut tcp::Socket,
+        fast_arm_busy: bool,
+    ) -> Option<FastXipArm> {
         if !sock.can_send() {
+            return None;
+        }
+        // If another slot is already using the `.text.hot` fast XIP TCP streamer,
+        // wait before sending our HTTP 200 header so this large asset also gets
+        // the fast streamer instead of falling back to slow smoltcp TX.
+        if fast_arm_busy && matches!(self.body, BodySrc::Xip { len, .. } if len > 4096) {
             return None;
         }
         if self.hdr_sent < self.hdr_len {
@@ -623,6 +1017,8 @@ impl HttpSlot {
         let total = match self.body {
             BodySrc::Static(s) => s.len(),
             BodySrc::Xip { len, .. } => len,
+            BodySrc::SdConfig => SD_CFG_SIZE,
+            BodySrc::ApiSys { len } => len,
         };
 
         if self.body_sent < total && sock.can_send() {
@@ -641,6 +1037,18 @@ impl HttpSlot {
                         (n, n)
                     }) {
                         self.body_sent += sent;
+                    }
+                }
+                BodySrc::SdConfig => {
+                    let bytes = sd::staged_config_bytes();
+                    if let Ok(n) = sock.send_slice(&bytes[self.body_sent..]) {
+                        self.body_sent += n;
+                    }
+                }
+                BodySrc::ApiSys { len } => {
+                    let buf = unsafe { &*core::ptr::addr_of!(API_SYS_BUF) };
+                    if let Ok(n) = sock.send_slice(&buf[self.body_sent..len]) {
+                        self.body_sent += n;
                     }
                 }
             }
@@ -692,19 +1100,20 @@ impl HttpSlot {
 
         // 3. Receive client WS frames (RFC 6455: masked required, 64-bit len bounded, Ping->Pong, Close->Close)
         if sock.can_recv() {
+            let ws = unsafe { &mut *core::ptr::addr_of_mut!(WS_RX) };
             let mut rx_tmp = [0u8; 128];
             if let Ok(n) = sock.recv_slice(&mut rx_tmp) {
                 let mut i = 0;
                 while i < n {
-                    if !self.ws.in_payload {
-                        if self.ws.hdr_len < self.ws.hdr_buf.len() {
-                            self.ws.hdr_buf[self.ws.hdr_len] = rx_tmp[i];
-                            self.ws.hdr_len += 1;
+                    if !ws.in_payload {
+                        if ws.hdr_len < ws.hdr_buf.len() {
+                            ws.hdr_buf[ws.hdr_len] = rx_tmp[i];
+                            ws.hdr_len += 1;
                             i += 1;
                         }
-                        if self.ws.hdr_len >= 2 {
-                            let b0 = self.ws.hdr_buf[0];
-                            let b1 = self.ws.hdr_buf[1];
+                        if ws.hdr_len >= 2 {
+                            let b0 = ws.hdr_buf[0];
+                            let b1 = ws.hdr_buf[1];
                             let masked = (b1 & 0x80) != 0;
                             if !masked || (b0 & 0x70) != 0 {
                                 // RFC 6455: client frames must be masked and RSV1-3 must be 0
@@ -721,17 +1130,17 @@ impl HttpSlot {
                             let need = 2
                                 + if len7 == 126 { 2 } else if len7 == 127 { 8 } else { 0 }
                                 + 4;
-                            if self.ws.hdr_len >= need {
+                            if ws.hdr_len >= need {
                                 let plen_u64: u64 = if len7 < 126 {
                                     len7 as u64
                                 } else if len7 == 126 {
-                                    u16::from_be_bytes([self.ws.hdr_buf[2], self.ws.hdr_buf[3]]) as u64
+                                    u16::from_be_bytes([ws.hdr_buf[2], ws.hdr_buf[3]]) as u64
                                 } else {
                                     u64::from_be_bytes([
-                                        self.ws.hdr_buf[2], self.ws.hdr_buf[3],
-                                        self.ws.hdr_buf[4], self.ws.hdr_buf[5],
-                                        self.ws.hdr_buf[6], self.ws.hdr_buf[7],
-                                        self.ws.hdr_buf[8], self.ws.hdr_buf[9],
+                                        ws.hdr_buf[2], ws.hdr_buf[3],
+                                        ws.hdr_buf[4], ws.hdr_buf[5],
+                                        ws.hdr_buf[6], ws.hdr_buf[7],
+                                        ws.hdr_buf[8], ws.hdr_buf[9],
                                     ])
                                 };
                                 if plen_u64 > 65536 {
@@ -748,18 +1157,18 @@ impl HttpSlot {
                                 let mask_off = need - 4;
                                 let op = b0 & 0x0F;
                                 if op == 0x2 {
-                                    self.ws.msg_is_binary = true;
+                                    ws.msg_is_binary = true;
                                 } else if op == 0x1 {
-                                    self.ws.msg_is_binary = false;
+                                    ws.msg_is_binary = false;
                                 }
-                                self.ws.opcode = op;
-                                self.ws.masked = true;
-                                self.ws.mask.copy_from_slice(&self.ws.hdr_buf[mask_off..need]);
-                                self.ws.remaining = plen;
-                                self.ws.pos = 0;
-                                self.ws.hdr_len = 0;
-                                self.ws.ping_len = 0;
-                                self.ws.in_payload = plen > 0;
+                                ws.opcode = op;
+                                ws.masked = true;
+                                ws.mask.copy_from_slice(&ws.hdr_buf[mask_off..need]);
+                                ws.remaining = plen;
+                                ws.pos = 0;
+                                ws.hdr_len = 0;
+                                ws.ping_len = 0;
+                                ws.in_payload = plen > 0;
 
                                 if op == 0x8 {
                                     // Reply with Close frame before closing TCP
@@ -778,30 +1187,30 @@ impl HttpSlot {
                             }
                         }
                     } else {
-                        let take = (n - i).min(self.ws.remaining);
+                        let take = (n - i).min(ws.remaining);
                         for k in 0..take {
-                            let b = rx_tmp[i + k] ^ self.ws.mask[(self.ws.pos + k) & 3];
-                            if self.ws.opcode == 0x2 || (self.ws.opcode == 0x0 && self.ws.msg_is_binary) {
+                            let b = rx_tmp[i + k] ^ ws.mask[(ws.pos + k) & 3];
+                            if ws.opcode == 0x2 || (ws.opcode == 0x0 && ws.msg_is_binary) {
                                 if !p9_cpu_write(b) {
                                     // Port 0 stalled — abort cleanly rather than dropping mid-command bytes
                                     self.close_websocket(slot_idx, sock, ws_owner);
                                     return;
                                 }
-                            } else if self.ws.opcode == 0x9 && (self.ws.ping_len as usize) < self.ws.ping_buf.len() {
-                                self.ws.ping_buf[self.ws.ping_len as usize] = b;
-                                self.ws.ping_len += 1;
+                            } else if ws.opcode == 0x9 && (ws.ping_len as usize) < ws.ping_buf.len() {
+                                ws.ping_buf[ws.ping_len as usize] = b;
+                                ws.ping_len += 1;
                             }
                         }
-                        self.ws.pos += take;
-                        self.ws.remaining -= take;
+                        ws.pos += take;
+                        ws.remaining -= take;
                         i += take;
-                        if self.ws.remaining == 0 {
-                            self.ws.in_payload = false;
-                            if self.ws.opcode == 0x9 && self.ws_tx_sent >= self.ws_tx_len {
-                                let plen = self.ws.ping_len as usize;
+                        if ws.remaining == 0 {
+                            ws.in_payload = false;
+                            if ws.opcode == 0x9 && self.ws_tx_sent >= self.ws_tx_len {
+                                let plen = ws.ping_len as usize;
                                 self.buf[0] = 0x8A;
                                 self.buf[1] = plen as u8;
-                                self.buf[2..2 + plen].copy_from_slice(&self.ws.ping_buf[..plen]);
+                                self.buf[2..2 + plen].copy_from_slice(&ws.ping_buf[..plen]);
                                 self.ws_tx_sent = 0;
                                 self.ws_tx_len = 2 + plen;
                             }
@@ -814,7 +1223,7 @@ impl HttpSlot {
         // 4. Drain any reply bytes from glue Port 0 -> send as unmasked binary WS frame
         if self.ws_tx_sent >= self.ws_tx_len && sock.can_send() {
             let mut count = 0usize;
-            while count < 508 {
+            while count < self.buf.len() - 4 {
                 if let Some(b) = p9_cpu_try_read() {
                     self.buf[4 + count] = b;
                     count += 1;
