@@ -12,11 +12,16 @@
  *   - Always holds p9_txd_ready=1 so Ethernet can never stall host_protocol
  *     or interfere with concurrent USB 2.0 HS traffic.
  *
- * MMIO Registers (0x2000_0300 .. 0x2000_030F):
+ * MMIO Registers (0x2000_0300 .. 0x2000_0313):
  *   0x00 CTRL/STAT : W [0]=go, [1]=abort, [2]=term_a0
  *                    R [0]=busy, [1]=done, [2]=timed_out, [31:16]=tx_count
  *   0x04 RX_CFG    : R/W [10:0]=rx_offset, [26:16]=rx_len
  *   0x08 TX_CFG    : R/W [10:0]=tx_offset, [26:16]=tx_expect
+ *   0x0C CPU_IO    : W (when !busy) [8]=1: flush reply FIFO ([9]=1: pulse abort, [10]=cpu_rx_enable)
+ *                                   [8]=0: push [7:0] byte to glue Port 0
+ *                    R [7:0]=reply byte (pops FIFO), [8]=reply_valid, [9]=rxd_ready
+ *   0x10 CPU_STAT  : R (non-destructive) [0]=reply_valid, [1]=rxd_ready, [2]=reply_full,
+ *                      [3]=cpu_rx_enable, [13:8]=reply_count
  */
 `default_nettype none
 
@@ -29,7 +34,7 @@ module eth_p9_bridge #(
     // CPU MMIO register interface
     input  wire        reg_valid,
     input  wire [3:0]  reg_wstrb,
-    input  wire [3:0]  reg_addr,
+    input  wire [4:0]  reg_addr,
     input  wire [31:0] reg_wdata,
     output reg  [31:0] reg_rdata,
 
@@ -79,9 +84,22 @@ module eth_p9_bridge #(
     // Progress timeout counter (23-bit: holds up to 8.38M cycles)
     reg [22:0] idle_cnt;
 
+    // Small 64-byte reply ring FIFO for direct CPU Protocol 9 access (when !busy && cpu_rx_enable)
+    reg [7:0] cpu_rx_fifo [0:63];
+    reg [5:0] cpu_rx_wr;
+    reg [5:0] cpu_rx_rd;
+    reg       cpu_rx_enable;
+    wire [5:0] cpu_rx_count = cpu_rx_wr - cpu_rx_rd;
+    wire       cpu_rx_empty = (cpu_rx_wr == cpu_rx_rd);
+    wire       cpu_rx_full  = ((cpu_rx_wr + 6'd1) == cpu_rx_rd);
+    wire [7:0] cpu_rx_head  = cpu_rx_fifo[cpu_rx_rd];
+
     assign rx_dma_active    = busy && (rx_state != 2'd0);
     assign rx_dma_word_addr = rx_pos[10:2];
-    assign p9_txd_ready     = 1'b1; // Never backpressure host_protocol
+    // In DMA mode, stream straight into 2 KiB TX BRAM at 1 B/cycle (always ready).
+    // In CPU WebSocket mode, apply backpressure with 8 bytes of pipeline margin so
+    // bulk reads never overflow the 64-byte ring FIFO.
+    assign p9_txd_ready     = busy ? 1'b1 : (!cpu_rx_enable || (cpu_rx_count < 6'd56));
 
     reg [7:0] rx_lane_byte;
     always @* begin
@@ -94,8 +112,8 @@ module eth_p9_bridge #(
     end
 
     wire reg_wr = reg_valid && (reg_wstrb != 4'b0000);
-    wire go_pulse    = reg_wr && (reg_addr[3:2] == 2'd0) && reg_wdata[0];
-    wire abort_pulse = reg_wr && (reg_addr[3:2] == 2'd0) && reg_wdata[1];
+    wire go_pulse    = reg_wr && (reg_addr[4:2] == 3'd0) && reg_wdata[0];
+    wire abort_pulse = reg_wr && (reg_addr[4:2] == 3'd0) && reg_wdata[1];
 
     always @(posedge clk) begin
         p9_rxd_abort  <= 1'b0;
@@ -124,42 +142,75 @@ module eth_p9_bridge #(
             tx_dma_word_addr <= 9'd0;
             tx_dma_wdata     <= 32'd0;
             reg_rdata        <= 32'd0;
+            cpu_rx_wr        <= 6'd0;
+            cpu_rx_rd        <= 6'd0;
+            cpu_rx_enable    <= 1'b0;
         end else begin
             // Config register writes
             if (reg_wr) begin
-                case (reg_addr[3:2])
-                    2'd1: begin
+                case (reg_addr[4:2])
+                    3'd1: begin
                         cfg_rx_offset <= reg_wdata[10:0];
                         cfg_rx_len    <= reg_wdata[26:16];
                     end
-                    2'd2: begin
+                    3'd2: begin
                         cfg_tx_offset <= reg_wdata[10:0];
                         cfg_tx_expect <= reg_wdata[26:16];
+                    end
+                    3'd3: begin
+                        if (!busy) begin
+                            if (reg_wdata[8]) begin
+                                cpu_rx_wr     <= 6'd0;
+                                cpu_rx_rd     <= 6'd0;
+                                cpu_rx_enable <= reg_wdata[10];
+                                if (reg_wdata[9])
+                                    p9_rxd_abort <= 1'b1;
+                            end else if (p9_rxd_ready) begin
+                                p9_rxd_strobe <= 1'b1;
+                                p9_rxd_data   <= reg_wdata[7:0];
+                            end
+                        end
                     end
                     default: ;
                 endcase
             end
 
             // Register reads
-            case (reg_addr[3:2])
-                2'd0: reg_rdata <= {5'd0, tx_count, 13'd0, timed_out, done, busy};
-                2'd1: reg_rdata <= {5'd0, cfg_rx_len, 5'd0, cfg_rx_offset};
-                2'd2: reg_rdata <= {5'd0, cfg_tx_expect, 5'd0, cfg_tx_offset};
+            case (reg_addr[4:2])
+                3'd0: reg_rdata <= {5'd0, tx_count, 13'd0, timed_out, done, busy};
+                3'd1: reg_rdata <= {5'd0, cfg_rx_len, 5'd0, cfg_rx_offset};
+                3'd2: reg_rdata <= {5'd0, cfg_tx_expect, 5'd0, cfg_tx_offset};
+                3'd3: reg_rdata <= {22'd0, p9_rxd_ready, !cpu_rx_empty, cpu_rx_head};
+                3'd4: reg_rdata <= {18'd0, cpu_rx_count, 4'd0, cpu_rx_enable, cpu_rx_full, p9_rxd_ready, !cpu_rx_empty};
                 default: reg_rdata <= 32'd0;
             endcase
 
+            // Pop CPU reply FIFO on MMIO read of 0x0C (0x10 CPU_STAT is non-destructive)
+            if (reg_valid && !reg_wr && (reg_addr[4:2] == 3'd3) && !cpu_rx_empty) begin
+                cpu_rx_rd <= cpu_rx_rd + 6'd1;
+            end
+
+            // Capture glue Port 0 replies into CPU FIFO only when WebSocket CPU mode is enabled
+            // and no CPU FIFO flush is occurring in the same cycle.
+            if (!busy && cpu_rx_enable && p9_txd_strobe && !cpu_rx_full &&
+                !(reg_valid && reg_wr && (reg_addr[4:2] == 3'd3) && reg_wdata[8])) begin
+                cpu_rx_fifo[cpu_rx_wr] <= p9_txd_data;
+                cpu_rx_wr              <= cpu_rx_wr + 6'd1;
+            end
+
             if (abort_pulse) begin
-                p9_rxd_abort <= 1'b1;
-                busy         <= 1'b0;
-                done         <= 1'b1;
-                timed_out    <= 1'b0;
-                rx_state     <= 2'd0;
-                rx_rem       <= 11'd0;
-                tx_done      <= 1'b1;
+                p9_rxd_abort  <= 1'b1;
+                busy          <= 1'b0;
+                done          <= 1'b1;
+                timed_out     <= 1'b0;
+                rx_state      <= 2'd0;
+                rx_rem        <= 11'd0;
+                tx_done       <= 1'b1;
             end else if (go_pulse && !busy) begin
-                busy      <= 1'b1;
-                done      <= 1'b0;
-                timed_out <= 1'b0;
+                busy          <= 1'b1;
+                done          <= 1'b0;
+                timed_out     <= 1'b0;
+                cpu_rx_enable <= 1'b0;
                 term_a0   <= reg_wdata[2];
                 rx_pos    <= cfg_rx_offset;
                 rx_rem    <= cfg_rx_len;
