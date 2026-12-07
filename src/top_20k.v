@@ -6,7 +6,8 @@
  *     using split ACTIVATE/READ_OPEN for 0x03 without dummy clocks (24 MHz).
  *   - USB 2.0 High-Speed (480 Mbps) Vendor Bulk (EP1 IN/OUT, 512B) via onboard
  *     Microchip USB3317 ULPI PHY, bridged to 100 MHz system domain via async FIFOs.
- *   - Onboard Dock USB-UART (2 Mbaud @ 99.56 MHz) also wired as secondary transport.
+ *   - RV32IM core that runs from the onboard flash, with the 100 Mbit RMII PHY. The Dock
+ *     USB-UART is its console.
  *   - Full NORbert SPI NOR core: 1-1-1, 1-1-2, 1-2-2, 1-1-4, 1-4-4,
  *     XIP continuous read, 3B/4B addressing, runtime chip profiles + SFDP,
  *     page program/erase, SPI bus logger, TOCTOU traps, #HOLD control.
@@ -26,9 +27,25 @@ module top #(
     // Status LEDs (active-low on Dock)
     output wire [5:0]  led,
 
-    // Secondary UART via Dock BL702 debugger
+    // Debug UART via Dock BL702 debugger (wired to RISC-V SoC)
     input  wire        uart_rx,
     output wire        uart_tx,
+
+    // Onboard SPI NOR Flash (XIP for RISC-V SoC, MSPI pins released as GPIO)
+    output wire        flash_cs_n,
+    output wire        flash_clk,
+    output wire        flash_mosi,
+    input  wire        flash_miso,
+
+    // Onboard 10/100 RMII Ethernet PHY (Realtek RTL8201F on Dock)
+    input  wire        eth_ref_clk,   // 50 MHz RMII reference clock from PHY (A9)
+    input  wire        eth_crs_dv,
+    input  wire [1:0]  eth_rxd,
+    input  wire        eth_rx_er,
+    output wire        eth_tx_en,
+    output wire [1:0]  eth_txd,
+    output wire        eth_mdc,
+    inout  wire        eth_mdio,
 
     // USB 2.0 HS ULPI PHY (Microchip USB3317)
     input  wire        ulpi_clk,      // 60 MHz clock from USB3317
@@ -101,6 +118,7 @@ module top #(
     wire [63:0]  ddr_din64;
     wire [63:0]  ddr_dout64;
     wire         ddr_data_ready_lo, ddr_data_ready, ddr_busy, ddr_row_open, ddr_init_done;
+    wire         ddr_wl_done, ddr_rc_done;
     wire [12:0]  ddr3_a13;
 
     assign DDR3_A = {1'b0, ddr3_a13};
@@ -146,10 +164,10 @@ module top #(
         .row_open(ddr_row_open),
         .init_done(ddr_init_done),
 
-        .write_level_done(),
+        .write_level_done(ddr_wl_done),
         .wstep(),
         .wstep1(),
-        .read_calib_done(),
+        .read_calib_done(ddr_rc_done),
         .rclkpos(),
         .rclksel()
     );
@@ -158,6 +176,11 @@ module top #(
     // 3. SPI Target I/O & Reset Gating
     // -------------------------------------------------------------------------
     wire spi_cs_in    = spi_cs_pin;
+    wire eth_ref_clk_g;
+    BUFG eth_ref_clk_bufg (
+        .I(eth_ref_clk),
+        .O(eth_ref_clk_g)
+    );
     wire spi_clk_in;
     BUFG spi_clk_bufg (
         .I(spi_clk_pin),
@@ -583,25 +606,54 @@ module top #(
     );
 
     // -------------------------------------------------------------------------
-    // 8. Secondary UART Transport (2 Mbaud @ 99.56 MHz: DIVISOR = 50)
+    // 8. RISC-V SoC (RV32IM + SPI XIP I-Cache + RMII NIC + Debug UART)
     // -------------------------------------------------------------------------
-    wire       uart_txd_ready, uart_rxd_strobe, uart_txd_strobe;
-    wire [7:0] uart_rxd, uart_txd;
+    // Hold SoC in reset until shared PHY reset (ulpi_rst / F10) releases (registered to avoid async reset glitches)
+    reg [1:0] phy_rst_rel_s = 2'b00;
+    reg       soc_reset     = 1'b1;
+    always @(posedge clk) begin
+        if (reset) begin
+            phy_rst_rel_s <= 2'b00;
+            soc_reset     <= 1'b1;
+        end else begin
+            phy_rst_rel_s <= {phy_rst_rel_s[0], ulpi_rst};
+            soc_reset     <= !phy_rst_rel_s[1];
+        end
+    end
+    wire [3:0] soc_led;
+    wire       p9_rxd_abort, p9_rxd_strobe, p9_rxd_ready, p9_txd_ready, p9_txd_strobe;
+    wire [7:0] p9_rxd_data, p9_txd_data;
 
-    uart #(
-        .DIVISOR(50),
-        .FIFO(256),
-        .FREESPACE(16)
-    ) uart_i (
+    soc_top #(
+        .FLASH_BASE(24'h20_0000),
+        .CLK_HZ(99_562_500),
+        .UART_DIVISOR(864)
+    ) soc_i (
         .clk(clk),
-        .reset(reset),
-        .serial_txd(uart_tx),
-        .serial_rxd(uart_rx),
-        .txd(uart_txd),
-        .txd_strobe(uart_txd_strobe),
-        .txd_ready(uart_txd_ready),
-        .rxd(uart_rxd),
-        .rxd_strobe(uart_rxd_strobe)
+        .reset(soc_reset),
+        .flash_cs_n(flash_cs_n),
+        .flash_clk(flash_clk),
+        .flash_mosi(flash_mosi),
+        .flash_miso(flash_miso),
+        .uart_rx(uart_rx),
+        .uart_tx(uart_tx),
+        .eth_ref_clk(eth_ref_clk_g),
+        .eth_crs_dv(eth_crs_dv),
+        .eth_rxd(eth_rxd),
+        .eth_rx_er(eth_rx_er),
+        .eth_tx_en(eth_tx_en),
+        .eth_txd(eth_txd),
+        .eth_mdc(eth_mdc),
+        .eth_mdio(eth_mdio),
+        .p9_rxd_abort(p9_rxd_abort),
+        .p9_rxd_strobe(p9_rxd_strobe),
+        .p9_rxd_data(p9_rxd_data),
+        .p9_rxd_ready(p9_rxd_ready),
+        .p9_txd_ready(p9_txd_ready),
+        .p9_txd_strobe(p9_txd_strobe),
+        .p9_txd_data(p9_txd_data),
+        .ddr_status({ddr_rc_done, ddr_wl_done, ddr_init_done}),
+        .soc_led(soc_led)
     );
 
     // -------------------------------------------------------------------------
@@ -647,12 +699,14 @@ module top #(
         .reset(reset),
         .spi_clk(spi_clk_in),
 
-        // UART transport
-        .rxd_strobe(uart_rxd_strobe),
-        .rxd_data(uart_rxd),
-        .txd_ready(uart_txd_ready),
-        .txd_strobe(uart_txd_strobe),
-        .txd_data(uart_txd),
+        // Port 0 transport: zero-copy Ethernet <-> host bus hardware streamer
+        .rxd_abort(p9_rxd_abort),
+        .rxd_strobe(p9_rxd_strobe),
+        .rxd_data(p9_rxd_data),
+        .rxd_ready(p9_rxd_ready),
+        .txd_ready(p9_txd_ready),
+        .txd_strobe(p9_txd_strobe),
+        .txd_data(p9_txd_data),
 
         // USB 2.0 HS Vendor Bulk transport (wired to NORbert's high-speed FIFO port)
         .ft_bus_reset(usb_rst_clk_s[1]),
@@ -730,22 +784,18 @@ module top #(
     // -------------------------------------------------------------------------
     // 11. Status LEDs (active-low on Tang Primer 20K Dock)
     //     [0] DDR3 calibrated   [1] USB HS mode    [2] USB configured
-    //     [3] Emulation running [4] Target active  [5] SD mode / heartbeat
+    //     [3] Emulation running [4] SoC heartbeat  [5] SoC NIC link/activity
     // -------------------------------------------------------------------------
     reg [1:0] usb_hs_s    = 2'b00;
     reg [1:0] usb_cfg_s   = 2'b00;
-    reg [1:0] sd_active_s = 2'b00;
-    reg [25:0] heartbeat  = 26'd0;
     always @(posedge clk) begin
-        heartbeat   <= heartbeat + 26'd1;
         usb_hs_s    <= {usb_hs_s[0],    usb_hs_mode};
         usb_cfg_s   <= {usb_cfg_s[0],   usb_configured};
-        sd_active_s <= {sd_active_s[0], sd_active};
     end
 
     assign led = ~{
-        emulation_mode ? 1'b1 : heartbeat[25],
-        spi_active_sys[1] || sd_active_s[1],
+        soc_led[1],
+        soc_led[0],
         spi_running,
         usb_cfg_s[1],
         usb_hs_s[1],

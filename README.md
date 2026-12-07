@@ -410,6 +410,20 @@ Arguments to `toctou set` are `<index 0..3> <start-address> <match-mask> <replac
 
 When NORbert shares a SPI bus with a real flash chip, `hold on` drives IO3 low continuously, asserting `#HOLD` on the target flash so it tristates and ignores all commands. `hold off` releases it. Mutually exclusive with quad I/O because IO3 is shared.
 
+### Network transport (Tang Primer 20K)
+
+The Tang Primer 20K also takes commands over its network port, on UDP port 5346.
+It asks for an address by DHCP and falls back to 192.168.1.200; the dock's UART
+(115200 baud) prints the address when you send `s`. That UART is the console of
+the board's firmware and no longer takes commands itself.
+
+```sh
+make fw-flash                        # once: put the firmware in the onboard flash
+spi-flash-tool --eth 192.168.1.200 version
+```
+
+Nothing protects this port: keep the board on a network you trust.
+
 ### FT245 transport (FT2232H)
 
 For much faster bulk transfers (~5 MB/s vs ~200 KB/s over UART), connect an FT2232H module and use `--ft245`:

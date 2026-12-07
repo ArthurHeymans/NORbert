@@ -27,6 +27,38 @@ IO_PORT "uart_rx" IO_TYPE=LVCMOS33 PULL_MODE=UP;
 IO_LOC  "uart_tx" M11;
 IO_PORT "uart_tx" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
 
+// Onboard SPI NOR Flash (XIP for RISC-V SoC, MSPI pins released as GPIO)
+IO_LOC  "flash_cs_n" M9;
+IO_PORT "flash_cs_n" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "flash_clk" L10;
+IO_PORT "flash_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "flash_mosi" R10;
+IO_PORT "flash_mosi" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "flash_miso" P10;
+IO_PORT "flash_miso" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+// Dock 10/100 RMII Ethernet PHY (Realtek RTL8201F; shared reset on ulpi_rst F10)
+IO_LOC  "eth_ref_clk" A9;
+IO_PORT "eth_ref_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "eth_crs_dv" M6;
+IO_PORT "eth_crs_dv" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "eth_rxd[0]" F15;
+IO_PORT "eth_rxd[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "eth_rxd[1]" C9;
+IO_PORT "eth_rxd[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "eth_rx_er" L8;
+IO_PORT "eth_rx_er" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "eth_tx_en" E16;
+IO_PORT "eth_tx_en" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "eth_txd[0]" D16;
+IO_PORT "eth_txd[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "eth_txd[1]" E14;
+IO_PORT "eth_txd[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "eth_mdc" F14;
+IO_PORT "eth_mdc" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "eth_mdio" F16;
+IO_PORT "eth_mdio" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+
 // USB 2.0 HS ULPI PHY (Microchip USB3317)
 IO_LOC  "ulpi_clk" T15;
 IO_PORT "ulpi_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
@@ -218,3 +250,13 @@ INS_LOC "top.gen_sd_card.sd_card_i.tx_dat_val_3$dff"  R42C55[2][A];
 INS_LOC "top.gen_sd_card.sd_card_i.dat_out_neg_3$dff" R42C55[1][B];
 INS_LOC "top.gen_sd_card.sd_card_i.dat_in_r_2$dff"    R41C55[0][A];
 INS_LOC "top.gen_sd_card.sd_card_i.dat_in_r_3$dff"    R41C55[0][B];
+
+// RMII clock buffer.  The tile next to the pin has two, and the second one does
+// not reach the clock network: registers then get their clock through the fabric,
+// and some of them miss their hold time.  This tile has one that does.
+INS_LOC "eth_ref_clk_bufg" R29C1;
+
+// Pin RMII RX input capture DFFs adjacent to their I/O pads for matched arrival
+INS_LOC "soc_i/nic_i/crs_dv_r$dff" R44C54[0][A];
+INS_LOC "soc_i/nic_i/rxd_r_0$dff"  R2C6[0][A];
+INS_LOC "soc_i/nic_i/rxd_r_1$dff"  R27C2[0][A];

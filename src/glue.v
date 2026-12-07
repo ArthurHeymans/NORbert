@@ -8,9 +8,13 @@ module glue #(
 ) (
     input wire clk, reset,
 
-    // Port 0: UART, no flow control
+    // Port 0: UART, which ignores rxd_ready and can lose bytes, or the 20K's
+    // network bridge. That one sends a byte on the clock after it saw
+    // rxd_ready, and then waits a clock.
+    input wire rxd_abort,               // The session is gone
     input wire rxd_strobe,
     input wire [7:0] rxd_data,
+    output wire rxd_ready,
     input wire txd_ready,
     output wire txd_strobe,
     output wire [7:0] txd_data,
@@ -91,11 +95,12 @@ module glue #(
     // The UART cannot be told to wait. Room for any register write behind a
     // frame of the other port; longer frames can lose bytes and then time out.
     fifo #(.WIDTH(8), .NUM(64), .FREESPACE(1)) uart_rx_fifo(
-        .clk(clk), .reset(reset),
+        .clk(clk), .reset(reset || rxd_abort),
         .write_data(rxd_data), .write_strobe(rxd_strobe && uart_rx_space),
         .space_available(uart_rx_space),
         .data_available(uart_rx_available), .more_available(),
         .read_data(uart_rx_data), .read_strobe(uart_rx_available && rx_ready[0]));
+    assign rxd_ready     = uart_rx_space;
     assign ft_rx_pop     = ft_rx_data_available && rx_ready[1];
     assign txd_strobe    = tx_valid[0] && txd_ready;
     assign ft_txd_strobe = tx_valid[1] && ft_txd_ready;
@@ -139,7 +144,7 @@ module glue #(
     end
 
     host_bus bus_i(
-        .clk(clk), .reset(reset), .abort({ft_bus_reset, 1'b0}),
+        .clk(clk), .reset(reset), .abort({ft_bus_reset, rxd_abort}),
         .rx_valid({ft_rx_data_available, uart_rx_available}), .rx_ready(rx_ready),
         .rx_data0(uart_rx_data), .rx_data1(ft_rx_data),
         .tx_valid(tx_valid), .tx_ready({ft_txd_ready, txd_ready}), .tx_data(tx_data),
