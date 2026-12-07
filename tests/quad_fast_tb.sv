@@ -40,7 +40,7 @@ module quad_fast_tb;
     wire io0_oe, io1_oe, io2_oe, io3_oe;
     real sclk_half = 16.667;
 
-    wire [22:0] ram_addr, ram_addr2;
+    wire [23:0] ram_addr, ram_addr2;
     wire ram_pair;
     wire [1:0] ram_word;
     wire ram_act, ram_read, ram_cont, ram_inh;
@@ -67,8 +67,8 @@ module quad_fast_tb;
         .ram_read_busy(read_busy), .ram_post_toggle(post_toggle), .prefetch_thin(thin),
         .write_done(1'b0), .cfg_jedec_id(cfg_jedec_id), .cfg_4byte(cfg_4byte),
         .cfg_profile(cfg_profile), .cfg_profile_valid(cfg_profile_valid), .cfg_profile_epoch(cfg_profile_epoch),
-        .cfg_erase_wren(1'b0), .cfg_erase_waddr(5'b0), .cfg_erase_wdata(50'b0),
-        .cfg_chip_erase_bursts(23'h7fffff),
+        .cfg_erase_wren(1'b0), .cfg_erase_waddr(5'b0), .cfg_erase_wdata(52'b0),
+        .cfg_chip_erase_bursts(24'h7fffff),
         .sfdp_rdata(8'h0), .prefetch_underrun(underrun)
     );
 
@@ -83,9 +83,9 @@ module quad_fast_tb;
         .ba_o(ba), .a_o(a), .cs_o(cs_n), .ras_o(ras), .cas_o(cas), .we_o(we),
         .dqm_o(dqm), .dq_io(dq),
         .spi_active(!cs), .spi_activity_toggle(spi_activity_toggle), .spi_inhibit_refresh(ram_inh),
-        .spi_cmd_activate(ram_act), .spi_cmd_read(ram_read), .spi_addr(ram_addr),
+        .spi_cmd_activate(ram_act), .spi_cmd_read(ram_read), .spi_addr(ram_addr[22:0]),
         .spi_cmd_post_toggle(post_toggle), .spi_cmd_continuation(ram_cont),
-        .spi_word(ram_word), .spi_cmd_pair(ram_pair), .spi_addr2(ram_addr2),
+        .spi_word(ram_word), .spi_cmd_pair(ram_pair), .spi_addr2(ram_addr2[22:0]),
         .access_cmd(2'b00), .access_addr(25'b0), .inhibit_refresh(1'b0),
         .read_buffer(read_buffer_a), .read_buffer_b(read_buffer_b),
         .read_valid_a(read_valid_a), .read_valid_b(read_valid_b),

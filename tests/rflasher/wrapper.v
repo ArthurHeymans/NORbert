@@ -10,12 +10,12 @@ module wrapper(
     output wire miso, miso_oe,
     output wire running,
     output wire [1:0] access_cmd,
-    output wire [24:0] access_addr,
+    output wire [25:0] access_addr,
     output wire [63:0] write_data,
     input wire access_accept, cmd_busy, read_busy,
     input wire [63:0] read_data,
     output wire ram_read, ram_post_toggle, ram_pair,
-    output wire [22:0] ram_addr, ram_addr2,
+    output wire [23:0] ram_addr, ram_addr2,
     input wire [63:0] ram_a, ram_b,
     input wire valid_a, valid_b,
     input wire [3:0] beats_a, beats_b,
@@ -24,14 +24,14 @@ module wrapper(
     wire spi_reset = reset || !running;
     wire command, done, byte_strobe, partial;
     wire [1:0] kind;
-    wire [22:0] address, length, erase_bursts;
+    wire [23:0] address, length, erase_bursts;
     wire [7:0] byte_offset, byte_value;
     wire [23:0] jedec;
     wire fourbyte, profile_valid;
     wire [459:0] profile;
     wire erase_wren;
     wire [4:0] erase_waddr;
-    wire [49:0] erase_wdata;
+    wire [51:0] erase_wdata;
     wire [31:0] profile_epoch;
     wire [6:0] sfdp_addr;
     wire [7:0] sfdp_data;

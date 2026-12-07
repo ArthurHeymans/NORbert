@@ -5,12 +5,12 @@
 module chip_profile_store(
     input wire clk, reset, start, byte_valid,
     input wire [7:0] byte_data,
-    input wire [26:0] capacity,
+    input wire [27:0] capacity,
     output wire [459:0] profile,
     output reg done, bad,
     output reg erase_wren,
     output reg [4:0] erase_waddr,
-    output reg [49:0] erase_wdata
+    output reg [51:0] erase_wdata
 );
     reg [255:0] header;
     reg [63:0] opcodes;
@@ -23,15 +23,15 @@ module chip_profile_store(
     reg [1:0] descriptor;
     reg [2:0] region_count;
     reg [23:0] word_low;
-    reg [27:0] covered;
+    reg [28:0] covered;
     reg [3:0] pending;
     reg finishing;
     reg [31:0] word;
-    reg [27:0] word_start;
+    reg [28:0] word_start;
     reg [4:0] word_address;
     reg word_active, word_last_region, word_last_packet;
-    reg [27:0] span, limit;
-    reg [26:0] byte_mask, count_limit, capacity_snapshot;
+    reg [28:0] span, limit;
+    reg [27:0] byte_mask, count_limit, capacity_snapshot;
     reg shift_bad, zero_bad, count_bad, alignment_bad;
     reg end_bad, coverage_bad, inactive_bad;
     integer i;
@@ -55,20 +55,20 @@ module chip_profile_store(
             if (pending[0]) begin
                 // Narrow shift controls; full-byte bounds are independently
                 // rejected, so malformed shifts cannot alias valid records.
-                span <= {4'b0,word[31:8]} << word[4:0];
-                byte_mask <= (27'd1 << word[4:0]) - 27'd1;
+                span <= {5'b0,word[31:8]} << word[4:0];
+                byte_mask <= (28'd1 << word[4:0]) - 28'd1;
                 count_limit <= capacity_snapshot >> word[4:0];
-                shift_bad <= word[7:0] < 8 || word[7:0] > 26;
+                shift_bad <= word[7:0] < 8 || word[7:0] > 27;
             end
             if (pending[1]) begin
                 limit <= word_start + span;
                 zero_bad <= word[31:8] == 0;
-                count_bad <= {3'b0,word[31:8]} > count_limit;
-                alignment_bad <= (word_start[26:0] & byte_mask) != 0;
+                count_bad <= {4'b0,word[31:8]} > count_limit;
+                alignment_bad <= (word_start[27:0] & byte_mask) != 0;
             end
             if (pending[2]) begin
                 erase_wren <= 1; erase_waddr <= word_address;
-                erase_wdata <= word_active ? {limit[26:0],byte_mask[25:3]} : 50'b0;
+                erase_wdata <= word_active ? {limit[27:0],byte_mask[26:3]} : 52'b0;
                 end_bad <= limit > {1'b0,capacity_snapshot};
                 coverage_bad <= word_last_region && limit != {1'b0,capacity_snapshot};
                 inactive_bad <= word != 0;
@@ -109,7 +109,7 @@ module chip_profile_store(
                                 word <= {byte_data,word_low};
                                 // First row resets coverage even when the
                                 // preceding descriptor's final row is active.
-                                word_start <= position == 7 ? 28'd0 : covered;
+                                word_start <= position == 7 ? 29'd0 : covered;
                                 word_address <= {descriptor,(position[4:2]-3'd1)};
                                 word_active <= (position[4:2]-3'd1) < region_count;
                                 word_last_region <= position[4:2] == region_count;

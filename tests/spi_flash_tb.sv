@@ -16,16 +16,16 @@ module spi_flash_tb;
     reg prefetch_underrun = 0, prefetch_thin = 0;
     // Whether the emulated chip advertises 4-byte addressing at all.
     reg cfg_4byte = 1'b0;
-    reg [22:0] cfg_chip_erase_bursts = 23'h7fffff;
+    reg [23:0] cfg_chip_erase_bursts = 24'h7fffff;
     wire spi_reset = reset || !running;
     wire write_cmd, write_done, write_strobe, write_partial;
     wire [1:0] write_type;
-    wire [22:0] write_addr, write_len;
+    wire [23:0] write_addr, write_len;
     wire [7:0] write_offset, write_value;
     wire [6:0] sfdp_addr;
     wire [7:0] sfdp_data;
     wire [1:0] access;
-    wire [24:0] access_addr;
+    wire [25:0] access_addr;
     wire [63:0] write_buffer;
     reg [63:0] read_buffer = 0;
     reg busy = 0, accept = 0;
@@ -63,7 +63,7 @@ module spi_flash_tb;
         .write_buf_strobe(write_strobe), .write_buf_offset(write_offset),
         .write_buf_val(write_value), .cfg_jedec_id(24'h4125bf), .cfg_4byte(cfg_4byte),
         .cfg_profile(460'b0), .cfg_profile_valid(1'b0), .cfg_profile_epoch(32'b0),
-        .cfg_erase_wren(1'b0), .cfg_erase_waddr(5'b0), .cfg_erase_wdata(50'b0),
+        .cfg_erase_wren(1'b0), .cfg_erase_waddr(5'b0), .cfg_erase_wdata(52'b0),
         .cfg_chip_erase_bursts(cfg_chip_erase_bursts), .sfdp_raddr(sfdp_addr), .sfdp_rdata(sfdp_data)
     );
     glue dut (
@@ -331,7 +331,7 @@ module spi_flash_tb;
     // An erase only arms with WEL set, as on a real part, so the enable and
     // disable bracket it here rather than relying on a neighbouring command.
     task erase_cmd4(input [7:0] opcode, input integer a,
-                    input [22:0] want_addr, input [22:0] want_len);
+                    input [23:0] want_addr, input [23:0] want_len);
         command(8'h06);
         write_cmd4(opcode, a, want_addr, want_len, 2'd1);
         command(8'h04);
@@ -340,14 +340,14 @@ module spi_flash_tb;
     // Same, for an erase large enough that the default WIP budget is
     // sized by the 32 KiB and 64 KiB forms below.
     task erase_cmd4_long(input [7:0] opcode, input integer a,
-                         input [22:0] want_addr, input [22:0] want_len);
+                         input [23:0] want_addr, input [23:0] want_len);
         erase_cmd4(opcode, a, want_addr, want_len);
     endtask
 
     // The same, with a three-byte address phase: used where the point is
     // that the engine went back to three bytes after 0xE9.
     task write_cmd3(input [7:0] opcode, input integer a,
-                    input [22:0] want_addr, input [22:0] want_len,
+                    input [23:0] want_addr, input [23:0] want_len,
                     input [1:0] want_type);
         command(8'h06);
         select_spi;
@@ -359,7 +359,7 @@ module spi_flash_tb;
     endtask
 
     task check_write(input [7:0] opcode, input integer a,
-                     input [22:0] want_addr, input [22:0] want_len,
+                     input [23:0] want_addr, input [23:0] want_len,
                      input [1:0] want_type);
         if (write_addr !== want_addr)
             $fatal(1, "opcode %h at %h latched burst %h, expected %h",
@@ -374,7 +374,7 @@ module spi_flash_tb;
     endtask
 
     task write_cmd4(input [7:0] opcode, input integer a,
-                    input [22:0] want_addr, input [22:0] want_len,
+                    input [23:0] want_addr, input [23:0] want_len,
                     input [1:0] want_type);
         select_spi;
         send(opcode);
@@ -427,11 +427,11 @@ module spi_flash_tb;
         deselect_spi; poll_done; check_memory;
         // The same stale-partial hazard at an opcode-only chip erase. Use
         // the model's 8 KiB capacity for this focused operation.
-        cfg_chip_erase_bursts = 23'h3ff;
+        cfg_chip_erase_bursts = 24'h3ff;
         command(8'h06); command(8'hc7); poll_done;
         for (integer i = 0; i < 8192; i++) expected[i] = 8'hff;
         check_memory;
-        cfg_chip_erase_bursts = 23'h7fffff;
+        cfg_chip_erase_bursts = 24'h7fffff;
     endtask
 
     // The engine may only get SDRAM ownership after the master has already
@@ -687,28 +687,28 @@ module spi_flash_tb;
         // four address bytes, and three after 0xE9.
         select_spi; send(8'hb7); deselect_spi;
         // 4 KiB sector erase at 0x2000: burst 0x400, 512 bursts.
-        erase_cmd4(8'h21, 32'h0000_2000, 23'h00400, 23'h001ff);
+        erase_cmd4(8'h21, 32'h0000_2000, 24'h00400, 24'h001ff);
         // Page program at 0x0a00 with a four-byte phase: page-aligned, so
         // burst 0x140, 32 bursts, type program.
         command(8'h06);
-        write_cmd4(8'h02, 32'h0000_0a00, 23'h00140, 23'h0001f, 2'd0);
+        write_cmd4(8'h02, 32'h0000_0a00, 24'h00140, 24'h0001f, 2'd0);
         command(8'h04);
         command(8'he9);
         // Back in three-byte mode the plain opcode takes three address
         // bytes again. Sending a fourth here would be a malformed command,
         // so this uses the three-byte form.
-        write_cmd3(8'h20, 32'h0000_2000, 23'h00400, 23'h001ff, 2'd1);
+        write_cmd3(8'h20, 32'h0000_2000, 24'h00400, 24'h001ff, 2'd1);
         // The 32 KiB and 64 KiB erase forms, both in four-byte mode.
         select_spi; send(8'hb7); deselect_spi;
-        erase_cmd4_long(8'h5c, 32'h0000_8000, 23'h01000, 23'h00fff);
-        erase_cmd4_long(8'hdc, 32'h0001_0000, 23'h02000, 23'h01fff);
+        erase_cmd4_long(8'h5c, 32'h0000_8000, 24'h01000, 24'h00fff);
+        erase_cmd4_long(8'hdc, 32'h0001_0000, 24'h02000, 24'h01fff);
         command(8'he9);
 
         // A chip that does not support four-byte addressing must ignore both
         // mode commands: 0xB7 leaves the engine in three-byte mode.
         cfg_4byte = 1'b0;
         command(8'hb7);
-        write_cmd3(8'h20, 32'h0000_2000, 23'h00400, 23'h001ff, 2'd1);
+        write_cmd3(8'h20, 32'h0000_2000, 24'h00400, 24'h001ff, 2'd1);
 
         // A real four-byte erase through the data path: a 4 KiB sector at
         // the start of the modelled window, after programming it.

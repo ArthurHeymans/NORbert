@@ -32,8 +32,8 @@ impl ChipProfile {
     pub fn build(chip: &FlashChip, state: ChipState) -> Result<Self> {
         ensure!(
             chip.total_size.is_power_of_two()
-                && (256..=64 * 1024 * 1024).contains(&chip.total_size),
-            "chip capacity must be a power of two between 256 bytes and 64 MiB"
+                && (256..=128 * 1024 * 1024).contains(&chip.total_size),
+            "chip capacity must be a power of two between 256 bytes and 128 MiB"
         );
         ensure!(
             chip.page_size.is_power_of_two() && chip.page_size <= 256,
@@ -157,7 +157,7 @@ fn write_erasers(chip: &FlashChip, b: &mut [u8; PROFILE_SIZE]) -> Result<()> {
         );
         let covered = erase.regions.iter().try_fold(0u64, |sum, region| {
             ensure!(
-                region.size.is_power_of_two() && (256..=64 * 1024 * 1024).contains(&region.size),
+                region.size.is_power_of_two() && (256..=128 * 1024 * 1024).contains(&region.size),
                 "invalid erase region size"
             );
             ensure!(

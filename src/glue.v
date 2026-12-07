@@ -2,7 +2,7 @@
 // SDRAM client ownership and acceptance routing live in sdram_client_mux.
 `default_nettype none
 module glue #(
-    parameter integer FAST_USB_STREAM = 0
+    parameter integer MAX_BURST_BITS = 23
 ) (
     input wire clk, reset,
     input wire rxd_strobe,
@@ -18,7 +18,7 @@ module glue #(
     output wire ft_txd_strobe,
     output wire [7:0] ft_txd_data,
     output wire [1:0] sdram_access_cmd,
-    output wire [24:0] sdram_access_addr,
+    output wire [25:0] sdram_access_addr,
     output wire sdram_inhibit_refresh,
     input wire sdram_cmd_busy, sdram_access_accept,
     input wire [63:0] sdram_read_buffer,
@@ -26,18 +26,18 @@ module glue #(
     output wire [63:0] sdram_write_buffer,
     input wire spi_reset, spi_csel, spi_cmd_write,
     input wire [1:0] spi_write_type,
-    input wire [22:0] spi_write_addr, spi_write_len,
+    input wire [23:0] spi_write_addr, spi_write_len,
     input wire spi_write_partial,
     output wire spi_write_done,
     input wire spi_write_buf_strobe,
     input wire [7:0] spi_write_buf_offset, spi_write_buf_val,
     output wire [23:0] cfg_jedec_id,
     output wire cfg_4byte,
-    output wire [22:0] cfg_chip_erase_bursts,
+    output wire [23:0] cfg_chip_erase_bursts,
     output wire [459:0] cfg_profile,
     output wire cfg_erase_wren,
     output wire [4:0] cfg_erase_waddr,
-    output wire [49:0] cfg_erase_wdata,
+    output wire [51:0] cfg_erase_wdata,
     output wire cfg_profile_valid,
     output wire [31:0] cfg_profile_epoch,
     input wire spi_clk,
@@ -51,7 +51,7 @@ module glue #(
     input wire [23:0] log_addr_sync,
     input wire spi_active_sync, prefetch_underrun, prefetch_thin,
     output wire redirect_active, trap_check_pending,
-    output wire [22:0] redirect_mask, redirect_base,
+    output wire [23:0] redirect_mask, redirect_base,
     output wire trap_notify_strobe,
     output wire [1:0] trap_notify_index,
     output wire [23:0] trap_notify_addr,
@@ -80,12 +80,12 @@ module glue #(
     end
     wire [3:0] trap_triggered; // Observable TOCTOU state for integration benches
     wire [1:0] host_cmd, program_cmd;
-    wire [24:0] host_addr, program_addr;
+    wire [25:0] host_addr, program_addr;
     wire [63:0] host_data, program_data;
     wire host_inhibit, program_inhibit, host_accept, program_accept;
     wire busy = sdram_access_cmd != 0 || sdram_cmd_busy || sdram_read_busy;
 
-    host_protocol #(.FAST_USB_STREAM(FAST_USB_STREAM)) host_i(
+    host_protocol #(.MAX_BURST_BITS(MAX_BURST_BITS)) host_i(
         .clk(clk), .reset(reset), .rxd_strobe(rxd_strobe), .rxd_data(rxd_data),
         .txd_ready(txd_ready), .txd_strobe(txd_strobe), .txd_data(txd_data),
         .ft_bus_reset(ft_bus_reset),

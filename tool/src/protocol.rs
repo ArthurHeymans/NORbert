@@ -54,7 +54,7 @@ pub const fn capacity_erase_bursts(total_size: u32) -> Option<u32> {
 
     let bursts = total_size / 8;
     let erase_bursts = bursts - 1;
-    if erase_bursts <= 0x007f_ffff {
+    if erase_bursts < SDRAM_BURSTS {
         Some(erase_bursts)
     } else {
         None
@@ -121,8 +121,8 @@ impl BeU24 {
     }
 }
 
-/// Number of 8-byte bursts in the 64 MiB SDRAM backing store (`2^23`).
-pub const SDRAM_BURSTS: u32 = 0x0080_0000;
+/// Number of 8-byte bursts in the 24-bit wire burst address space (`2^24` = 128 MiB).
+pub const SDRAM_BURSTS: u32 = 0x0100_0000;
 /// Maximum SFDP table length accepted by `CMD_CHIPCONFIG`.
 pub const MAX_SFDP_LENGTH: u8 = 128;
 
@@ -168,7 +168,7 @@ pub struct ChipConfigHeader {
 
 impl ChipConfigHeader {
     pub fn new(jedec_id: [u8; 3], flags: u8, erase_bursts: u32, sfdp_length: u8) -> Option<Self> {
-        // The FPGA stores erase_bursts in 23 bits and SFDP in a 128-byte BSRAM.
+        // The FPGA stores erase_bursts in 24 bits and SFDP in a 128-byte BSRAM.
         (erase_bursts < SDRAM_BURSTS && sfdp_length <= MAX_SFDP_LENGTH).then(|| Self {
             command: CMD_CHIPCONFIG,
             jedec_id,
@@ -318,10 +318,10 @@ mod tests {
             RamHeader::write(0x00_00ff, 0xffff).unwrap().as_bytes(),
             &[CMD_WRITE, 0x00, 0x00, 0xff, 0xff, 0xff]
         );
-        // Last valid burst and maximal range ending at the 64 MiB boundary.
+        // Last valid burst and maximal range ending at the 128 MiB boundary.
         assert!(RamHeader::read(SDRAM_BURSTS - 1, 1).is_some());
         assert!(RamHeader::write(SDRAM_BURSTS - u32::from(u16::MAX), u16::MAX).is_some());
-        // Zero length, out-of-range start, and end wrapping past 23-bit burst space.
+        // Zero length, out-of-range start, and end wrapping past 24-bit burst space.
         assert!(RamHeader::read(0, 0).is_none());
         assert!(RamHeader::write(0, 0).is_none());
         assert!(RamHeader::read(SDRAM_BURSTS, 1).is_none());
@@ -347,6 +347,8 @@ mod tests {
         assert_eq!(capacity_erase_bursts(8), Some(0));
         assert_eq!(capacity_erase_bursts(16 * 1024 * 1024), Some(0x1f_ffff));
         assert_eq!(capacity_erase_bursts(64 * 1024 * 1024), Some(0x7f_ffff));
+        assert_eq!(capacity_erase_bursts(128 * 1024 * 1024), Some(0xff_ffff));
+        assert_eq!(capacity_erase_bursts(256 * 1024 * 1024), None);
         assert_eq!(capacity_erase_bursts(0), None);
         assert_eq!(capacity_erase_bursts(4), None);
         assert_eq!(capacity_erase_bursts(12), None);

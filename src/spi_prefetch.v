@@ -37,7 +37,7 @@ module spi_prefetch(
     input wire spi_clk,
     input wire active,               // Selected and out of reset
     input wire restart,              // First clock of a transaction
-    input wire [22:0] addr_mask,     // Burst-address mask (flash size - 1)
+    input wire [23:0] addr_mask,     // Burst-address mask (flash size - 1)
 
     input wire fresh_read,           // spi_trx starts a new burst
     input wire in_read,              // spi_trx is in its data output phase
@@ -51,7 +51,7 @@ module spi_prefetch(
 
     // First burst, from the address phase of array reads
     input wire first_activate,       // Row/bank known
-    input wire [15:0] first_row,     // Burst address bits [22:7]
+    input wire [16:0] first_row,     // Burst address bits [23:7]
     input wire first_read,           // Column known
     input wire [6:0] first_col,      // Burst address bits [6:0]
     // Start word of the first burst, from the byte-address bits known
@@ -73,7 +73,7 @@ module spi_prefetch(
     // instead of aliasing a stale buffer. The pair fetch does not toggle;
     // the controller accounts for it when a transaction starts.
     output reg ram_post_toggle = 0,
-    output reg [22:0] ram_addr,
+    output reg [23:0] ram_addr,
     // SDRAM word the READ starts at; the burst wraps (critical word
     // first). Bundled with the column bits of ram_addr.
     output reg [1:0] ram_word = 0,
@@ -83,7 +83,7 @@ module spi_prefetch(
     // at the first burst's re-arm point, closing the refresh window the
     // pair READ opens (see sdram.v), like the re-arm of a post.
     output reg ram_pair = 0,
-    output reg [22:0] ram_addr2 = 0,
+    output reg [23:0] ram_addr2 = 0,
 
     input wire [63:0] ram_read_buffer,
     input wire [63:0] ram_read_buffer_b,
@@ -153,7 +153,7 @@ module spi_prefetch(
     assign fresh_byte = fresh_or;
     assign fresh_ready = |(byte_ready & fresh_sel);
 
-    wire [22:0] next_burst = (ram_addr + (pair_skip ? 23'd2 : 23'd1)) & addr_mask;
+    wire [23:0] next_burst = (ram_addr + (pair_skip ? 24'd2 : 24'd1)) & addr_mask;
 
     always @(posedge spi_clk) begin
         if (active) begin
@@ -201,13 +201,13 @@ module spi_prefetch(
                 // READ when the column arrives.
                 if (first_activate) begin
                     ram_activate <= 1;
-                    ram_addr[22:7] <= first_row & addr_mask[22:7];
+                    ram_addr[23:7] <= first_row & addr_mask[23:7];
                 end
                 if (first_read) begin
                     ram_read <= 1;
                     ram_addr[6:0] <= first_col & addr_mask[6:0];
                     ram_word <= first_word;
-                    ram_addr2 <= ({ram_addr[22:7], first_col & addr_mask[6:0]} + 1'b1) &
+                    ram_addr2 <= ({ram_addr[23:7], first_col & addr_mask[6:0]} + 1'b1) &
                                  addr_mask;
                 end
                 if (first_done) begin

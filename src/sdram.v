@@ -1145,7 +1145,9 @@ module sdram(
                     dq_oe_o <= 0;
                     dqm_o <= 2'b00;
                 end
-                else if (access_cmd == 2'b11 && spi_row_idle && !auto_opened &&
+                else if ((access_cmd == 2'b11 ||
+                          ((access_cmd == 2'b01 || access_cmd == 2'b10) && !serial_row_open && !rd_inflight)) &&
+                         spi_row_idle && !auto_opened &&
                          open_valid[{access_chip_sel, access_bank}]) begin
                     // Close the row left open in the serial target bank
                     // first; not an acceptance (the client holds its
@@ -1163,9 +1165,12 @@ module sdram(
                     a_o[10] <= 0;
                     dqm_o <= 2'b11;
                 end
-                else if (access_cmd == 2'b11 && spi_row_idle && !auto_opened) begin
-                    // Serial path activate
-                    access_accept <= 1;
+                else if ((access_cmd == 2'b11 ||
+                          ((access_cmd == 2'b01 || access_cmd == 2'b10) && !serial_row_open && !rd_inflight)) &&
+                         spi_row_idle && !auto_opened) begin
+                    // Serial path activate (explicit 2'b11 accepts immediately;
+                    // auto-activate for 2'b01/2'b10 holds request until READ/WRITE).
+                    access_accept <= (access_cmd == 2'b11);
                     serial_row_open <= 1;
                     open_rows[{access_chip_sel, access_bank}] <= access_row;
                     open_valid[{access_chip_sel, access_bank}] <= 1;

@@ -227,15 +227,15 @@ module top(
     wire spi_ram_read;
     wire spi_ram_continuation;
     wire spi_ram_post_toggle;
-    wire [22:0] spi_ram_addr;    // 23-bit for 64MB addressing
+    wire [23:0] spi_ram_addr;    // 24-bit burst address (25K uses [22:0])
     wire [1:0] spi_ram_word;
     wire spi_ram_pair;
-    wire [22:0] spi_ram_addr2;   // Second burst, fetched by the controller
+    wire [23:0] spi_ram_addr2;   // Second burst, fetched by the controller
     
     wire spi_write_cmd;
     wire [1:0] spi_write_type;  // 00=page program, 01=erase, 10=AAI RMW
-    wire [22:0] spi_write_addr;  // 23-bit
-    wire [22:0] spi_write_len;
+    wire [23:0] spi_write_addr;  // 24-bit
+    wire [23:0] spi_write_len;
     wire spi_write_partial;
     wire spi_write_done;
     
@@ -254,11 +254,11 @@ module top(
     // Chip configuration wires (glue -> spi_trx)
     wire [23:0] cfg_jedec_id;
     wire cfg_4byte;
-    wire [22:0] cfg_chip_erase_bursts;
+    wire [23:0] cfg_chip_erase_bursts;
     wire [459:0] cfg_profile;
     wire cfg_erase_wren;
     wire [4:0] cfg_erase_waddr;
-    wire [49:0] cfg_erase_wdata;
+    wire [51:0] cfg_erase_wdata;
     wire cfg_profile_valid;
     wire [31:0] cfg_profile_epoch;
     
@@ -389,15 +389,15 @@ module top(
     // -----------------------------------------------------------
     
     wire redirect_active;
-    wire [22:0] redirect_mask;
-    wire [22:0] redirect_base;
+    wire [23:0] redirect_mask;
+    wire [23:0] redirect_base;
     
-    wire [22:0] spi_ram_addr_final = (redirect_active && spi_ram_continuation) ?
+    wire [23:0] spi_ram_addr_final = (redirect_active && spi_ram_continuation) ?
         ((redirect_base & redirect_mask) | (spi_ram_addr & ~redirect_mask)) :
         spi_ram_addr;
     // The pair burst is always a subsequent burst. The controller holds it
     // while redirect_pending, like a lookahead ACTIVATE.
-    wire [22:0] spi_ram_addr2_final = redirect_active ?
+    wire [23:0] spi_ram_addr2_final = redirect_active ?
         ((redirect_base & redirect_mask) | (spi_ram_addr2 & ~redirect_mask)) :
         spi_ram_addr2;
     
@@ -406,7 +406,7 @@ module top(
     // -----------------------------------------------------------
     
     wire [1:0] sdram_access_cmd;
-    wire [24:0] sdram_access_addr;   // 25-bit for serial path
+    wire [25:0] sdram_access_addr;   // 26-bit for serial path (25K uses [24:0])
     wire sdram_inhibit_refresh;
     wire sdram_cmd_busy;
     wire sdram_access_accept;
@@ -441,17 +441,17 @@ module top(
         .spi_inhibit_refresh(spi_ram_inhibit_refresh),
         .spi_cmd_activate(spi_ram_activate),
         .spi_cmd_read(spi_ram_read),
-        .spi_addr(spi_ram_addr_final),
+        .spi_addr(spi_ram_addr_final[22:0]),
         .spi_cmd_post_toggle(spi_ram_post_toggle),
         .spi_cmd_continuation(spi_ram_continuation),
         .spi_word(spi_ram_word),
         .spi_cmd_pair(spi_ram_pair),
-        .spi_addr2(spi_ram_addr2_final),
+        .spi_addr2(spi_ram_addr2_final[22:0]),
         .spi_redirect_pending(redirect_pending),
         
         // Serial path control
         .access_cmd(sdram_access_cmd),
-        .access_addr(sdram_access_addr),
+        .access_addr(sdram_access_addr[24:0]),
         .inhibit_refresh(sdram_inhibit_refresh),
         .cmd_busy(sdram_cmd_busy),
         .access_accept(sdram_access_accept),

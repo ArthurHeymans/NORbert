@@ -28,15 +28,15 @@ module ddr3_bridge_tb;
     reg        spi_inhibit_refresh = 0;
     reg        spi_cmd_activate = 0;
     reg        spi_cmd_read = 0;
-    reg [22:0] spi_addr = 0;
+    reg [23:0] spi_addr = 0;
     reg        spi_cmd_post_toggle = 0;
     reg        spi_cmd_continuation = 0;
     reg        spi_cmd_pair = 0;
-    reg [22:0] spi_addr2 = 0;
+    reg [23:0] spi_addr2 = 0;
     reg        spi_redirect_pending = 0;
 
     reg  [1:0]  access_cmd = 0;
-    reg  [24:0] access_addr = 0;
+    reg  [25:0] access_addr = 0;
     reg         inhibit_refresh = 0;
     wire        cmd_busy, access_accept, read_busy;
     wire [63:0] read_buffer, read_buffer_b;
@@ -75,33 +75,34 @@ module ddr3_bridge_tb;
         $fatal(1, "FAIL ddr3_bridge_tb timeout");
     end
 
-    // 16-bit word DDR3 behavioral model (returns 4 words = 64 bits on one BL8 READ)
-    reg [15:0] mem [0:1023];
+    // 16-bit word DDR3 behavioral model (2 halves via ddr_addr[25] x 1024 words)
+    reg [15:0] mem [0:2047];
     integer i, ref_count = 0, rd_open_count = 0;
-    reg [4:0] ddr_cnt = 0;
-    reg [2:0] ddr_op  = 0;
-    reg [9:0] ddr_waddr = 0;
-    reg       ddr_ap = 0;
+    reg [4:0]  ddr_cnt = 0;
+    reg [2:0]  ddr_op  = 0;
+    reg [10:0] ddr_waddr = 0;
+    reg        ddr_ap = 0;
+    wire [10:0] ddr_idx = {ddr_addr[25], ddr_addr[9:0]};
 
     always @(posedge clk) begin
         ddr_data_ready_lo <= 0;
         ddr_data_ready    <= 0;
         if (!ddr_busy) begin
             if (ddr_rd) begin
-                ddr_busy <= 1; ddr_op <= 1; ddr_cnt <= 17; ddr_waddr <= ddr_addr[9:0];
+                ddr_busy <= 1; ddr_op <= 1; ddr_cnt <= 17; ddr_waddr <= ddr_idx;
             end else if (ddr_wr) begin
                 ddr_busy <= 1; ddr_op <= 2; ddr_cnt <= 7;
-                mem[ddr_addr[9:0] + 10'd0] <= ddr_din64[15:0];
-                mem[ddr_addr[9:0] + 10'd1] <= ddr_din64[31:16];
-                mem[ddr_addr[9:0] + 10'd2] <= ddr_din64[47:32];
-                mem[ddr_addr[9:0] + 10'd3] <= ddr_din64[63:48];
+                mem[ddr_idx + 11'd0] <= ddr_din64[15:0];
+                mem[ddr_idx + 11'd1] <= ddr_din64[31:16];
+                mem[ddr_idx + 11'd2] <= ddr_din64[47:32];
+                mem[ddr_idx + 11'd3] <= ddr_din64[63:48];
             end else if (ddr_refresh) begin
                 ddr_busy <= 1; ddr_op <= 3; ddr_cnt <= 12;
                 ref_count <= ref_count + 1;
             end else if (ddr_act) begin
                 ddr_busy <= 1; ddr_op <= 4; ddr_cnt <= 2;
             end else if (ddr_rd_open) begin
-                ddr_busy <= 1; ddr_op <= 5; ddr_cnt <= 15; ddr_waddr <= ddr_addr[9:0]; ddr_ap <= ddr_auto_pre;
+                ddr_busy <= 1; ddr_op <= 5; ddr_cnt <= 15; ddr_waddr <= ddr_idx; ddr_ap <= ddr_auto_pre;
                 rd_open_count <= rd_open_count + 1;
             end else if (ddr_pre) begin
                 ddr_busy <= 1; ddr_op <= 6; ddr_cnt <= 2;
@@ -109,13 +110,13 @@ module ddr3_bridge_tb;
         end else begin
             // Model early lower-32b strobe at cycle 7 (READ_OPEN) / cycle 9 (READ)
             if ((ddr_op == 5 && ddr_cnt == 9) || (ddr_op == 1 && ddr_cnt == 9)) begin
-                ddr_dout64[31:0]  <= {mem[ddr_waddr + 10'd1], mem[ddr_waddr]};
+                ddr_dout64[31:0]  <= {mem[ddr_waddr + 11'd1], mem[ddr_waddr]};
                 ddr_data_ready_lo <= 1;
             end
             if (ddr_cnt == 1) begin
                 ddr_busy <= 0;
                 if (ddr_op == 1 || ddr_op == 5) begin
-                    ddr_dout64     <= {mem[ddr_waddr + 10'd3], mem[ddr_waddr + 10'd2], mem[ddr_waddr + 10'd1], mem[ddr_waddr]};
+                    ddr_dout64     <= {mem[ddr_waddr + 11'd3], mem[ddr_waddr + 11'd2], mem[ddr_waddr + 11'd1], mem[ddr_waddr]};
                     ddr_data_ready <= 1;
                     if (ddr_op == 1 || ddr_ap) ddr_row_open <= 0;
                 end else if (ddr_op == 4) begin
@@ -130,7 +131,7 @@ module ddr3_bridge_tb;
         end
     end
 
-    task host_write64(input [22:0] baddr, input [63:0] data);
+    task host_write64(input [23:0] baddr, input [63:0] data);
         begin
             @(posedge clk);
             access_cmd   <= 2'b10;
@@ -143,7 +144,7 @@ module ddr3_bridge_tb;
         end
     endtask
 
-    task host_read64(input [22:0] baddr, output [63:0] data);
+    task host_read64(input [23:0] baddr, output [63:0] data);
         begin
             @(posedge clk);
             access_cmd  <= 2'b01;
@@ -160,27 +161,31 @@ module ddr3_bridge_tb;
     integer t0, t1;
 
     initial begin
-        for (i = 0; i < 1024; i = i + 1) mem[i] = 16'h0;
+        for (i = 0; i < 2048; i = i + 1) mem[i] = 16'h0;
         repeat (5) @(posedge clk);
         reset <= 0;
         ddr_init_done <= 1;
         repeat (5) @(posedge clk);
 
-        host_write64(23'd0, 64'h0123_4567_89ab_cdef);
-        host_write64(23'd1, 64'hdead_beef_cafe_babe);
-        host_write64(23'd2, 64'h1122_3344_5566_7788);
-        host_write64(23'd3, 64'h99aa_bbcc_ddee_ff00);
+        host_write64(24'd0, 64'h0123_4567_89ab_cdef);
+        host_write64(24'd1, 64'hdead_beef_cafe_babe);
+        host_write64(24'd2, 64'h1122_3344_5566_7788);
+        host_write64(24'd3, 64'h99aa_bbcc_ddee_ff00);
+        // Upper 64 MiB (bit 23 set -> ddr_addr[25] = 1) must not alias lower 64 MiB
+        host_write64(24'h80_0000, 64'ha5a5_5a5a_f0f0_0f0f);
 
-        host_read64(23'd0, got);
+        host_read64(24'd0, got);
         if (got !== 64'h0123_4567_89ab_cdef) $fatal(1, "FAIL host_read 0: %h", got);
-        host_read64(23'd1, got);
+        host_read64(24'd1, got);
         if (got !== 64'hdead_beef_cafe_babe) $fatal(1, "FAIL host_read 1: %h", got);
+        host_read64(24'h80_0000, got);
+        if (got !== 64'ha5a5_5a5a_f0f0_0f0f) $fatal(1, "FAIL host_read upper 64MiB: %h", got);
 
         // SPI split ACT + READ_OPEN full 64-bit capture check (with spi_word=2'b11)
         @(posedge clk);
         spi_active <= 1; spi_inhibit_refresh <= 1;
         repeat (4) @(posedge clk); // arm levels while LOW and selected
-        spi_addr <= 23'd2; spi_addr2 <= 23'd3;
+        spi_addr <= 24'd2; spi_addr2 <= 24'd3;
         spi_cmd_activate <= 1;
         repeat (12) @(posedge clk);
 
@@ -203,7 +208,7 @@ module ddr3_bridge_tb;
 
         // Stale spi_cmd_read left high across CS deselect -> must NOT dispatch on re-select
         spi_cmd_read <= 1;
-        spi_addr     <= 23'd0;
+        spi_addr     <= 24'd0;
         @(posedge clk);
         spi_active <= 0;
         repeat (10) @(posedge clk);

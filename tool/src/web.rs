@@ -459,6 +459,13 @@ impl WebUsbTransport {
         }
     }
 
+    fn connection_kind(&self) -> ConnectionKind {
+        match self.backend {
+            Some(WebUsbBackend::Bulk { .. }) => ConnectionKind::UsbBulk,
+            _ => ConnectionKind::Ft245,
+        }
+    }
+
     fn backend_mut(&mut self) -> Result<&mut WebUsbBackend> {
         self.backend
             .as_mut()
@@ -623,7 +630,8 @@ impl WebFlashDevice {
     #[wasm_bindgen(js_name = requestUsb)]
     pub async fn request_usb() -> Result<WebFlashDevice, JsValue> {
         let transport = WebUsbTransport::request().await.map_err(js_error)?;
-        let inner = FlashDevice::new(transport, ConnectionKind::Ft245, None).map_err(js_error)?;
+        let kind = transport.connection_kind();
+        let inner = FlashDevice::new(transport, kind, None).map_err(js_error)?;
         Ok(Self { inner })
     }
 
@@ -743,7 +751,8 @@ impl WebFlashDevice {
         on_progress: Function,
     ) -> Result<(), JsValue> {
         let length = file_length(&file).map_err(js_error)?;
-        validate_sdram_range(address, length, "write").map_err(js_error)?;
+        validate_sdram_range(address, length, self.inner.ram_size_bytes(), "write")
+            .map_err(js_error)?;
         let was_running = self.inner.prepare_stopped().await.map_err(js_error)?;
         let operation = async {
             self.write_file_raw(address, &file, length, &on_progress)
@@ -770,7 +779,8 @@ impl WebFlashDevice {
         on_progress: Function,
     ) -> Result<(), JsValue> {
         let length = file_length(&file).map_err(js_error)?;
-        validate_sdram_range(address, length, "read").map_err(js_error)?;
+        validate_sdram_range(address, length, self.inner.ram_size_bytes(), "read")
+            .map_err(js_error)?;
         let was_running = self.inner.prepare_stopped().await.map_err(js_error)?;
         let operation = self
             .verify_file_raw(address, &file, length, &on_progress)

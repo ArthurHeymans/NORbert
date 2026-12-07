@@ -7,11 +7,11 @@ module sdram_controller_tb;
     always #4.167 clk = ~clk;
     reg reset = 1, cs = 1, command = 0, strobe = 0;
     reg [1:0] kind = 0;
-    reg [22:0] address = 0, length = 0;
+    reg [23:0] address = 0, length = 0;
     reg [7:0] offset = 0, value = 0;
     wire done, busy, read_busy, inhibit, accept;
     wire [1:0] access;
-    wire [24:0] access_addr;
+    wire [25:0] access_addr;
     wire [63:0] write_buffer, read_buffer;
     wire ras, cas, we;
     wire [15:0] dq;
@@ -37,7 +37,7 @@ module sdram_controller_tb;
     sdram ram (
         .clk(clk), .aux_clk(clk), .reset(reset), .dq_io(dq),
         .spi_active(1'b0), .spi_activity_toggle(1'b0), .spi_inhibit_refresh(1'b0), .spi_cmd_activate(1'b0),
-        .spi_cmd_read(1'b0), .spi_addr(23'b0), .access_cmd(access), .access_addr(access_addr),
+        .spi_cmd_read(1'b0), .spi_addr(23'b0), .access_cmd(access), .access_addr(access_addr[24:0]),
         .inhibit_refresh(inhibit), .cmd_busy(busy), .access_accept(accept), .read_buffer(read_buffer),
         .read_busy(read_busy), .write_buffer(write_buffer), .ras_o(ras), .cas_o(cas), .we_o(we)
     );
@@ -81,7 +81,7 @@ module sdram_controller_tb;
         reg old_done;
         integer start_cycle, elapsed;
         cs = 0; command = 0; tick(5);
-        kind = aai ? 2 : 0; address = 23'(a); length = aai ? 0 : 31;
+        kind = aai ? 2 : 0; address = 24'(a); length = aai ? 0 : 31;
         command = 1; tick(5);
         for (integer i = 0; i < 2; i++) begin
             offset = 8'((a%32)*8+i); value = 8'h39; strobe = 1;

@@ -84,7 +84,9 @@ module ft245(
     // -----------------------------------------------------------------
     reg tx_pending;
     reg [7:0] tx_byte;
-    assign txd_ready = !tx_pending;
+    // Drop ready immediately while a strobe is being accepted so the host
+    // protocol does not need an FT245-specific TX cooldown counter.
+    assign txd_ready = !tx_pending && !txd_strobe;
 
     // -----------------------------------------------------------------
     // Delay counter
