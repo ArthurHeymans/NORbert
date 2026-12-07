@@ -49,3 +49,5 @@ SECTIONS
         *(.riscv.attributes*)
     }
 }
+
+ASSERT((_stack_top - _ebss) >= 4096, "Insufficient stack headroom in 16 KiB SRAM");

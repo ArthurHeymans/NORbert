@@ -424,6 +424,9 @@ spi-flash-tool --eth 192.168.1.200 version
 
 Nothing protects this port: keep the board on a network you trust.
 
+The board can also serve the web UI itself, see
+[Tang Primer 20K](docs/tang-primer-20k.md) and [web UI](docs/web-ui.md).
+
 ### FT245 transport (FT2232H)
 
 For much faster bulk transfers (~5 MB/s vs ~200 KB/s over UART), connect an FT2232H module and use `--ft245`:

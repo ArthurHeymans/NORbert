@@ -3,8 +3,11 @@ name = "norbert20k-fw"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+smoltcp = { version = "0.12", default-features = false, features = ["medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-dhcpv4"] }
+
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
