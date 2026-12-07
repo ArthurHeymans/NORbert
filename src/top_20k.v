@@ -91,9 +91,9 @@ module top #(
     // -------------------------------------------------------------------------
     wire         ddr_rd, ddr_wr, ddr_refresh, ddr_act, ddr_rd_open, ddr_auto_pre, ddr_pre;
     wire [25:0]  ddr_addr;
-    wire [15:0]  ddr_din16;
-    wire [31:0]  ddr_dout32;
-    wire         ddr_data_ready, ddr_busy, ddr_row_open, ddr_init_done;
+    wire [63:0]  ddr_din64;
+    wire [63:0]  ddr_dout64;
+    wire         ddr_data_ready_lo, ddr_data_ready, ddr_busy, ddr_row_open, ddr_init_done;
     wire [12:0]  ddr3_a13;
 
     assign DDR3_A = {1'b0, ddr3_a13};
@@ -130,9 +130,10 @@ module top #(
         .auto_pre(ddr_auto_pre),
         .pre(ddr_pre),
         .addr(ddr_addr),
-        .din16(ddr_din16),
+        .din64(ddr_din64),
 
-        .dout32(ddr_dout32),
+        .dout64(ddr_dout64),
+        .data_ready_lo(ddr_data_ready_lo),
         .data_ready(ddr_data_ready),
         .busy(ddr_busy),
         .row_open(ddr_row_open),
@@ -350,8 +351,9 @@ module top #(
         .ddr_auto_pre(ddr_auto_pre),
         .ddr_pre(ddr_pre),
         .ddr_addr(ddr_addr),
-        .ddr_din16(ddr_din16),
-        .ddr_dout32(ddr_dout32),
+        .ddr_din64(ddr_din64),
+        .ddr_dout64(ddr_dout64),
+        .ddr_data_ready_lo(ddr_data_ready_lo),
         .ddr_data_ready(ddr_data_ready),
         .ddr_busy(ddr_busy),
         .ddr_row_open(ddr_row_open),
@@ -398,7 +400,7 @@ module top #(
     wire        usb_rst, usb_hs_mode, usb_configured;
     wire        usb_rx_valid, usb_rx_full;
     wire [7:0]  usb_rx_data;
-    wire [10:0] usb_rx_free;
+    wire [11:0] usb_rx_free;
 
     wire        usb_tx_empty, usb_tx_pop;
     wire [7:0]  usb_tx_data;
@@ -442,7 +444,7 @@ module top #(
     wire       bulk_rx_empty, bulk_rx_pop;
     wire [7:0] bulk_rx_data;
 
-    async_fifo #(.WIDTH(8), .ADDR_BITS(10)) usb_rx_fifo_i (
+    async_fifo #(.WIDTH(8), .ADDR_BITS(11)) usb_rx_fifo_i (
         .wr_clk(ulpi_clk_g),
         .wr_rst(usb_rst),
         .wr_en(usb_rx_valid),
@@ -459,16 +461,24 @@ module top #(
     );
 
     // FPGA -> Host Async FIFO (100 MHz clk -> 60 MHz ulpi_clk)
-    wire       bulk_tx_full, bulk_tx_strobe;
-    wire [7:0] bulk_tx_data;
+    wire        bulk_tx_full, bulk_tx_strobe;
+    wire [7:0]  bulk_tx_data;
+    wire [11:0] usb_tx_free;
+    reg         usb_tx_ready_r = 1'b0;
+    always @(posedge clk) begin
+        if (fifo_rst_clk)
+            usb_tx_ready_r <= 1'b0;
+        else
+            usb_tx_ready_r <= (usb_tx_free >= 12'd8);
+    end
 
-    async_fifo #(.WIDTH(8), .ADDR_BITS(10)) usb_tx_fifo_i (
+    async_fifo #(.WIDTH(8), .ADDR_BITS(11)) usb_tx_fifo_i (
         .wr_clk(clk),
         .wr_rst(fifo_rst_clk),
         .wr_en(bulk_tx_strobe),
         .wr_data(bulk_tx_data),
         .wr_full(bulk_tx_full),
-        .wr_free(),
+        .wr_free(usb_tx_free),
 
         .rd_clk(ulpi_clk_g),
         .rd_rst(usb_rst),
@@ -532,7 +542,7 @@ module top #(
     // -------------------------------------------------------------------------
     wire [7:0] glue_led;
 
-    glue glue_i (
+    glue #(.FAST_USB_STREAM(1)) glue_i (
         .clk(clk),
         .reset(reset),
         .spi_clk(spi_clk_in),
@@ -545,10 +555,11 @@ module top #(
         .txd_data(uart_txd),
 
         // USB 2.0 HS Vendor Bulk transport (wired to NORbert's high-speed FIFO port)
-        .ft_rx_data_available(!bulk_rx_empty),
+        .ft_bus_reset(usb_rst_clk_s[1]),
+        .ft_rx_data_available(!bulk_rx_empty && !usb_rst_clk_s[1]),
         .ft_rx_data(bulk_rx_data),
         .ft_rx_pop(bulk_rx_pop),
-        .ft_txd_ready(!bulk_tx_full),
+        .ft_txd_ready(usb_tx_ready_r),
         .ft_txd_strobe(bulk_tx_strobe),
         .ft_txd_data(bulk_tx_data),
 

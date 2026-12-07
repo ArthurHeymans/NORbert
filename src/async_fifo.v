@@ -54,10 +54,12 @@ module async_fifo #(
         end
     endfunction
 
+    localparam [ADDR_BITS:0] USABLE_DEPTH = DEPTH[ADDR_BITS:0] - {{ADDR_BITS{1'b0}}, 1'b1};
+
     // Write domain (registered wr_full for clean 100+ MHz timing closure)
     wire [ADDR_BITS:0] rd_bin_in_wr = gray2bin(rd_gray_sync2);
     wire [ADDR_BITS:0] wr_used      = wr_bin - rd_bin_in_wr;
-    assign wr_free = DEPTH[ADDR_BITS:0] - wr_used;
+    assign wr_free = (wr_used >= USABLE_DEPTH) ? {(ADDR_BITS+1){1'b0}} : (USABLE_DEPTH - wr_used);
 
     reg wr_full_q = 1'b0;
     assign wr_full = wr_full_q;

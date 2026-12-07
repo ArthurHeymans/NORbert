@@ -36,7 +36,7 @@ module ulpi_usb2_bulk #(
     inout  wire [7:0]  ulpi_data,
 
     // Status (ulpi_clk domain)
-    output wire        usb_rst_out,   // Active-high reset for ulpi_clk-domain FIFOs
+    output reg         usb_rst_out    = 1'b1, // Active-high registered reset for ulpi_clk-domain FIFOs
     output reg         usb_hs_mode    = 1'b0,
     output reg         usb_configured = 1'b0,
 
@@ -44,12 +44,12 @@ module ulpi_usb2_bulk #(
     output reg         rx_valid = 1'b0,
     output reg  [7:0]  rx_data  = 8'd0,
     input  wire        rx_ready,      // Space available in downstream RX FIFO
-    input  wire [10:0] rx_fifo_free,  // Free bytes in downstream RX FIFO
+    input  wire [11:0] rx_fifo_free,  // Free bytes in downstream RX FIFO (unused when ping-pong buffered)
 
     // FPGA -> Host byte stream (EP1 IN, ulpi_clk domain)
     input  wire        tx_valid,      // !tx_fifo_empty
     input  wire [7:0]  tx_data,
-    output reg         tx_ready = 1'b0 // Pop strobe to upstream TX FIFO
+    output wire        tx_ready       // Combinational FWFT pop strobe to upstream TX FIFO
 );
     // -------------------------------------------------------------------------
     // 1. USB3317 RESETB pulse generator (sys_clk domain, 27 MHz)
@@ -80,7 +80,7 @@ module ulpi_usb2_bulk #(
             rst_sync <= {rst_sync[1:0], 1'b1};
     end
     wire rst = !rst_sync[2];
-    assign usb_rst_out = rst;
+    reg [2:0] bus_rst_cnt = 3'd0;
 
     // -------------------------------------------------------------------------
     // 2. ULPI Bidirectional Data Bus
@@ -279,14 +279,14 @@ module ulpi_usb2_bulk #(
     endfunction
 
     // -------------------------------------------------------------------------
-    // 5. 512-byte Packet Buffers for EP1 OUT (drain) and EP1 IN (prefetch)
-    //    Written in clean simple-dual-port BSRAM form for Siloom SDPB inference.
+    // 5. Double-Buffered (2x512B Ping-Pong) Packet Buffers for EP1 OUT & EP1 IN
+    //    Each 1024x8 array fits in a single 18Kb GW2A SDPB BSRAM.
     // -------------------------------------------------------------------------
-    reg  [7:0] out_buf [0:511];
+    reg  [7:0] out_buf [0:1023];
     reg        out_buf_we    = 1'b0;
-    reg  [8:0] out_buf_waddr = 9'd0;
+    reg  [9:0] out_buf_waddr = 10'd0;
     reg  [7:0] out_buf_wdata = 8'd0;
-    wire [8:0] out_buf_raddr;
+    wire [9:0] out_buf_raddr;
     reg  [7:0] out_buf_rdata = 8'd0;
     always @(posedge ulpi_clk) begin
         if (out_buf_we)
@@ -294,18 +294,25 @@ module ulpi_usb2_bulk #(
         out_buf_rdata <= out_buf[out_buf_raddr];
     end
 
-    reg [9:0] out_buf_len     = 10'd0;
-    reg [9:0] out_drain_idx   = 10'd0;
-    reg       out_draining    = 1'b0;
-    reg       out_drain_wait  = 1'b0; // 1-cycle BRAM read latency
-    reg       out_rx_accepted = 1'b0; // Latched on PID_OUT token so mid-packet drain completion never half-captures
-    assign out_buf_raddr = out_drain_idx[8:0];
+    reg        out_wr_bank     = 1'b0;
+    reg        out_rd_bank     = 1'b0;
+    reg  [1:0] out_bank_full   = 2'b00;
+    reg  [9:0] out_bank_len0   = 10'd0;
+    reg  [9:0] out_bank_len1   = 10'd0;
+    reg  [9:0] out_drain_idx   = 10'd0;
+    reg        out_draining    = 1'b0;
+    reg        out_drain_wait  = 1'b0; // 1-cycle BSRAM prime at start of each packet
+    reg        out_rx_accepted = 1'b0; // Latched on PID_OUT token
+    wire [9:0] out_rd_len      = out_rd_bank ? out_bank_len1 : out_bank_len0;
+    wire       out_drain_adv   = out_draining && !out_drain_wait &&
+                                 (!rx_valid || rx_ready) && (out_drain_idx < out_rd_len);
+    assign out_buf_raddr = {out_rd_bank, out_drain_adv ? (out_drain_idx[8:0] + 9'd1) : out_drain_idx[8:0]};
 
-    reg  [7:0] in_buf [0:511];
-    reg        in_buf_we    = 1'b0;
-    reg  [8:0] in_buf_waddr = 9'd0;
-    reg  [7:0] in_buf_wdata = 8'd0;
-    wire [8:0] in_buf_raddr;
+    reg  [7:0] in_buf [0:1023];
+    wire       in_buf_we;
+    wire [9:0] in_buf_waddr;
+    wire [7:0] in_buf_wdata;
+    wire [9:0] in_buf_raddr;
     reg  [7:0] in_buf_rdata = 8'd0;
     always @(posedge ulpi_clk) begin
         if (in_buf_we)
@@ -313,12 +320,27 @@ module ulpi_usb2_bulk #(
         in_buf_rdata <= in_buf[in_buf_raddr];
     end
 
-    reg [9:0] in_buf_len    = 10'd0;
-    reg       in_pkt_locked = 1'b0; // Locked while transmitting until ACK
+    reg        in_wr_bank    = 1'b0;
+    reg        in_rd_bank    = 1'b0;
+    reg  [1:0] in_bank_ready = 2'b00;
+    reg  [9:0] in_bank_len0  = 10'd0;
+    reg  [9:0] in_bank_len1  = 10'd0;
+    reg  [9:0] in_wr_len     = 10'd0;
+    reg  [7:0] in_flush_cnt  = 8'd0;
+
+    localparam integer IN_FLUSH_CYCLES = SIM_FAST ? 4 : 180; // 3.0 us @ 60 MHz
 
     wire [9:0] max_bulk_pkt = usb_hs_mode ? 10'd512 : 10'd64;
-    wire       ep1_out_can_accept = usb_configured && !out_draining &&
-                                    (rx_fifo_free >= {1'b0, max_bulk_pkt});
+    wire       ep1_out_can_accept = usb_configured && !out_bank_full[out_wr_bank];
+    wire       _unused_rx_free = &{1'b0, rx_fifo_free};
+
+    // 1-byte/cycle combinational FWFT prefetch from async TX FIFO into active in_wr_bank
+    wire       in_prefetch_fire = !rst && usb_configured && !in_bank_ready[in_wr_bank] &&
+                                  tx_valid && (in_wr_len < max_bulk_pkt);
+    assign tx_ready     = in_prefetch_fire;
+    assign in_buf_we    = in_prefetch_fire;
+    assign in_buf_waddr = {in_wr_bank, in_wr_len[8:0]};
+    assign in_buf_wdata = tx_data;
 
     // USB 2.0 Token CRC5 (polynomial x^5 + x^2 + 1 = 5'h05, LSB-first over 11-bit {endp, addr})
     function [4:0] usb_crc5;
@@ -341,6 +363,7 @@ module ulpi_usb2_bulk #(
     localparam integer HS_REVERT_CYCLES = SIM_FAST ? 16 : 12_000; // 200 us (TWTRSTHS: 100..875 us)
     reg        hs_revert_wait = 1'b0;
     reg        rx_pkt_err     = 1'b0;
+    reg        rx_overlen     = 1'b0;
 
     // -------------------------------------------------------------------------
     // 6. ULPI / USB 2.0 SIE & PHY Control State Machine
@@ -453,13 +476,14 @@ module ulpi_usb2_bulk #(
     reg [7:0]  s_req_type, s_req, s_val_lo, s_val_hi, s_len_lo, s_len_hi;
     reg [5:0]  desc_full_len, eff_len;
 
-    // Lookahead read address for in_buf BSRAM:
+    // Lookahead read address for in_buf BSRAM (selected by in_rd_bank):
     //   - During S_TX_DATA_CMD: present address 0 so in_buf_rdata has byte 0
     //     on the clock ulpi_nxt rises; next byte address is 1.
     //   - During S_TX_DATA_BODY: when ulpi_nxt rises, advance to tx_idx+1.
-    assign in_buf_raddr = (state == S_TX_DATA_CMD) ? (ulpi_nxt ? 9'd1 : 9'd0) :
-                          (state == S_TX_DATA_BODY) ? (ulpi_nxt ? (tx_idx[8:0] + 9'd1) : tx_idx[8:0]) :
-                          9'd0;
+    assign in_buf_raddr = {in_rd_bank,
+                           (state == S_TX_DATA_CMD)  ? (ulpi_nxt ? 9'd1 : 9'd0) :
+                           (state == S_TX_DATA_BODY) ? (ulpi_nxt ? (tx_idx[8:0] + 9'd1) : tx_idx[8:0]) :
+                           9'd0};
 
     // -------------------------------------------------------------------------
     // Main ULPI + USB 2.0 SIE + EP1 Buffer FSM (single ulpi_clk always block)
@@ -481,6 +505,9 @@ module ulpi_usb2_bulk #(
             se0_cnt        <= 18'd0;
             hs_revert_wait <= 1'b0;
             rx_pkt_err     <= 1'b0;
+            rx_overlen     <= 1'b0;
+            bus_rst_cnt    <= 3'd0;
+            usb_rst_out    <= 1'b1;
             chirp_cnt      <= 18'd0;
             kj_dur         <= 8'd0;
             kj_edges       <= 3'd0;
@@ -504,57 +531,88 @@ module ulpi_usb2_bulk #(
             ep0_tx_stall   <= 1'b0;
             tx_is_ep1      <= 1'b0;
             ack_timer      <= 8'd0;
+            out_wr_bank    <= 1'b0;
+            out_rd_bank    <= 1'b0;
+            out_bank_full  <= 2'b00;
+            out_bank_len0  <= 10'd0;
+            out_bank_len1  <= 10'd0;
             out_draining   <= 1'b0;
             out_drain_wait <= 1'b0;
             out_drain_idx  <= 10'd0;
-            out_buf_len    <= 10'd0;
             out_buf_we     <= 1'b0;
-            out_buf_waddr  <= 9'd0;
+            out_buf_waddr  <= 10'd0;
             out_buf_wdata  <= 8'd0;
             rx_valid       <= 1'b0;
             rx_data        <= 8'd0;
-            in_buf_len     <= 10'd0;
-            in_pkt_locked  <= 1'b0;
-            in_buf_we      <= 1'b0;
-            in_buf_waddr   <= 9'd0;
-            in_buf_wdata   <= 8'd0;
-            tx_ready       <= 1'b0;
+            in_wr_bank     <= 1'b0;
+            in_rd_bank     <= 1'b0;
+            in_bank_ready  <= 2'b00;
+            in_bank_len0   <= 10'd0;
+            in_bank_len1   <= 10'd0;
+            in_wr_len      <= 10'd0;
+            in_flush_cnt   <= 8'd0;
         end else begin
-            prev_dir   <= ulpi_dir;
-            ulpi_stp   <= 1'b0;
-            tx_ready   <= 1'b0;
-            out_buf_we <= 1'b0;
-            in_buf_we  <= 1'b0;
+            prev_dir    <= ulpi_dir;
+            ulpi_stp    <= 1'b0;
+            out_buf_we  <= 1'b0;
+            usb_rst_out <= (bus_rst_cnt != 3'd0);
+            if (bus_rst_cnt != 3'd0)
+                bus_rst_cnt <= bus_rst_cnt - 3'd1;
 
-            // EP1 OUT drain to downstream async RX FIFO (accounts for 1-cycle BSRAM read)
+            // EP1 OUT pipelined 1-byte/cycle drain from out_rd_bank to async RX FIFO
             if (rx_valid && rx_ready)
                 rx_valid <= 1'b0;
-            if (out_draining) begin
-                if (out_drain_wait) begin
-                    // First BSRAM read (addr 0) just landed in out_buf_rdata
-                    out_drain_wait <= 1'b0;
-                end else if (!rx_valid || rx_ready) begin
-                    if (out_drain_idx < out_buf_len) begin
-                        rx_data       <= out_buf_rdata;
-                        rx_valid      <= 1'b1;
-                        out_drain_idx <= out_drain_idx + 10'd1;
-                        out_drain_wait <= 1'b1;
-                    end else begin
-                        out_draining  <= 1'b0;
-                        out_buf_len   <= 10'd0;
-                        out_drain_idx <= 10'd0;
-                    end
+            if (!out_draining) begin
+                if (out_bank_full[out_rd_bank]) begin
+                    out_draining   <= 1'b1;
+                    out_drain_wait <= 1'b1;
+                    out_drain_idx  <= 10'd0;
+                end
+            end else if (out_drain_wait) begin
+                // First BSRAM read (addr 0 of out_rd_bank) just landed in out_buf_rdata
+                out_drain_wait <= 1'b0;
+            end else if (!rx_valid || rx_ready) begin
+                if (out_drain_idx < out_rd_len) begin
+                    rx_data       <= out_buf_rdata;
+                    rx_valid      <= 1'b1;
+                    out_drain_idx <= out_drain_idx + 10'd1;
+                end else begin
+                    out_draining               <= 1'b0;
+                    out_drain_idx              <= 10'd0;
+                    out_bank_full[out_rd_bank] <= 1'b0;
+                    out_rd_bank                <= ~out_rd_bank;
                 end
             end
 
-            // EP1 IN prefetch from upstream async TX FIFO (when buffer not locked
-            // and not in S_RX_HANDLE, so tx_len <= in_buf_len never races a push)
-            if (!in_pkt_locked && (state != S_RX_HANDLE) && tx_valid && !tx_ready && (in_buf_len < max_bulk_pkt)) begin
-                in_buf_we    <= 1'b1;
-                in_buf_waddr <= in_buf_len[8:0];
-                in_buf_wdata <= tx_data;
-                in_buf_len   <= in_buf_len + 10'd1;
-                tx_ready     <= 1'b1;
+            // EP1 IN 1-byte/cycle prefetch & packet coalescing into in_wr_bank
+            if (usb_configured && !in_bank_ready[in_wr_bank]) begin
+                if (in_prefetch_fire) begin
+                    in_flush_cnt <= 8'd0;
+                    if (in_wr_len + 10'd1 >= max_bulk_pkt) begin
+                        in_bank_ready[in_wr_bank] <= 1'b1;
+                        if (in_wr_bank == 1'b0)
+                            in_bank_len0 <= max_bulk_pkt;
+                        else
+                            in_bank_len1 <= max_bulk_pkt;
+                        in_wr_bank <= ~in_wr_bank;
+                        in_wr_len  <= 10'd0;
+                    end else begin
+                        in_wr_len <= in_wr_len + 10'd1;
+                    end
+                end else if (in_wr_len != 10'd0) begin
+                    if (in_flush_cnt >= IN_FLUSH_CYCLES[7:0]) begin
+                        in_bank_ready[in_wr_bank] <= 1'b1;
+                        if (in_wr_bank == 1'b0)
+                            in_bank_len0 <= in_wr_len;
+                        else
+                            in_bank_len1 <= in_wr_len;
+                        in_wr_bank   <= ~in_wr_bank;
+                        in_wr_len    <= 10'd0;
+                        in_flush_cnt <= 8'd0;
+                    end else begin
+                        in_flush_cnt <= in_flush_cnt + 8'd1;
+                    end
+                end
             end
 
             // Always capture ULPI RX CMD updates
@@ -644,11 +702,23 @@ module ulpi_usb2_bulk #(
                     ep1_in_tog     <= 1'b0;
                     ep0_tx_active  <= 1'b0;
                     tok_valid      <= 1'b0;
-                    in_pkt_locked  <= 1'b0;
-                    in_buf_len     <= 10'd0;
+                    in_wr_bank     <= 1'b0;
+                    in_rd_bank     <= 1'b0;
+                    in_bank_ready  <= 2'b00;
+                    in_wr_len      <= 10'd0;
+                    in_flush_cnt   <= 8'd0;
+                    out_wr_bank    <= 1'b0;
+                    out_rd_bank    <= 1'b0;
+                    out_bank_full  <= 2'b00;
+                    out_draining   <= 1'b0;
+                    out_drain_wait <= 1'b0;
+                    rx_valid       <= 1'b0;
+                    bus_rst_cnt    <= 3'd7; // Stretch FIFO reset pulse across 100 MHz CDC
+                    usb_rst_out    <= 1'b1;
                     se0_cnt        <= 18'd0;
-            hs_revert_wait <= 1'b0;
-            rx_pkt_err     <= 1'b0;
+                    hs_revert_wait <= 1'b0;
+                    rx_pkt_err     <= 1'b0;
+                    rx_overlen     <= 1'b0;
 
                     // OpMode=10 (disable bitstuff/NRZI), TermSelect=0, XcvrSelect=00 (HS)
                     reg_addr      <= 6'h04;
@@ -754,6 +824,7 @@ module ulpi_usb2_bulk #(
                         rx_cnt     <= 10'd0;
                         rx_crc     <= 16'hffff;
                         rx_pkt_err <= 1'b0;
+                        rx_overlen <= 1'b0;
                         if (ulpi_data_in[7:4] == ~ulpi_data_in[3:0])
                             state <= S_RX_PKT;
                     end
@@ -774,12 +845,17 @@ module ulpi_usb2_bulk #(
                         if (tok_valid && tok_pid == PID_SETUP && rx_cnt < 10'd8)
                             setup_buf[rx_cnt[2:0]] <= ulpi_data_in;
 
-                        // Store EP1 OUT payload (up to 512 bytes; last 2 bytes are CRC16)
-                        if (tok_valid && tok_pid == PID_OUT && tok_ep == 4'd1 &&
-                            out_rx_accepted && rx_cnt < 10'd512) begin
-                            out_buf_we    <= 1'b1;
-                            out_buf_waddr <= rx_cnt[8:0];
-                            out_buf_wdata <= ulpi_data_in;
+                        // Store EP1 OUT payload (up to max_bulk_pkt; last 2 bytes are CRC16).
+                        // Detect overlength independent of out_rx_accepted so oversized packets
+                        // are ignored even when both banks are full.
+                        if (tok_valid && tok_pid == PID_OUT && tok_ep == 4'd1) begin
+                            if (out_rx_accepted && rx_cnt < max_bulk_pkt) begin
+                                out_buf_we    <= 1'b1;
+                                out_buf_waddr <= {out_wr_bank, rx_cnt[8:0]};
+                                out_buf_wdata <= ulpi_data_in;
+                            end
+                            if (rx_cnt >= (max_bulk_pkt + 10'd2))
+                                rx_overlen <= 1'b1;
                         end
 
                         rx_cnt <= rx_cnt + 10'd1;
@@ -841,12 +917,11 @@ module ulpi_usb2_bulk #(
                                         end
                                     end else if ({rx_b1[2:0], rx_b0[7]} == 4'd1) begin
                                         // EP1 IN Bulk
-                                        if (usb_configured && in_buf_len != 10'd0) begin
-                                            in_pkt_locked <= 1'b1;
+                                        if (usb_configured && in_bank_ready[in_rd_bank]) begin
                                             tx_is_ep1     <= 1'b1;
                                             tx_pid        <= ep1_in_tog ? PID_DATA1 : PID_DATA0;
                                             tx_idx        <= 10'd0;
-                                            tx_len        <= in_buf_len;
+                                            tx_len        <= in_rd_bank ? in_bank_len1 : in_bank_len0;
                                             tx_crc        <= 16'hffff;
                                             state         <= S_TX_DATA_CMD;
                                         end else begin
@@ -934,8 +1009,19 @@ module ulpi_usb2_bulk #(
                                             usb_configured <= (s_val_lo != 8'd0);
                                             ep1_out_tog    <= 1'b0;
                                             ep1_in_tog     <= 1'b0;
-                                            in_pkt_locked  <= 1'b0;
-                                            in_buf_len     <= 10'd0;
+                                            in_wr_bank     <= 1'b0;
+                                            in_rd_bank     <= 1'b0;
+                                            in_bank_ready  <= 2'b00;
+                                            in_wr_len      <= 10'd0;
+                                            in_flush_cnt   <= 8'd0;
+                                            out_wr_bank    <= 1'b0;
+                                            out_rd_bank    <= 1'b0;
+                                            out_bank_full  <= 2'b00;
+                                            out_draining   <= 1'b0;
+                                            out_drain_wait <= 1'b0;
+                                            rx_valid       <= 1'b0;
+                                            bus_rst_cnt    <= 3'd7;
+                                            usb_rst_out    <= 1'b1;
                                             ep0_tx_rem     <= 6'd0;
                                         end
                                         default: begin
@@ -951,21 +1037,33 @@ module ulpi_usb2_bulk #(
                                     tx_pid        <= PID_ACK;
                                     state         <= S_TX_HS_CMD;
                                 end else if (tok_pid == PID_OUT && tok_ep == 4'd1) begin
-                                    // EP1 OUT Bulk data
-                                    if (!out_rx_accepted) begin
+                                    // EP1 OUT Bulk data (USB 2.0 Table 8-6):
+                                    //   1. Overlength -> ignore without handshake or toggle change.
+                                    //   2. Duplicate toggle (retransmitted after lost ACK/NYET) ->
+                                    //      discard payload and ACK even if both banks are full.
+                                    //   3. Fresh packet with no bank reserved -> NAK.
+                                    if (rx_overlen) begin
+                                        state <= S_IDLE;
+                                    end else if ((rx_pid == PID_DATA1) != ep1_out_tog) begin
+                                        tx_pid <= PID_ACK;
+                                        state  <= S_TX_HS_CMD;
+                                    end else if (!out_rx_accepted) begin
                                         tx_pid <= PID_NAK;
                                         state  <= S_TX_HS_CMD;
                                     end else begin
-                                        if ((rx_pid == PID_DATA1) == ep1_out_tog) begin
-                                            ep1_out_tog <= ~ep1_out_tog;
-                                            if (rx_cnt > 10'd2) begin
-                                                out_buf_len    <= rx_cnt - 10'd2;
-                                                out_drain_idx  <= 10'd0;
-                                                out_draining   <= 1'b1;
-                                                out_drain_wait <= 1'b1;
-                                            end
+                                        ep1_out_tog <= ~ep1_out_tog;
+                                        if (rx_cnt > 10'd2) begin
+                                            if (out_wr_bank == 1'b0)
+                                                out_bank_len0 <= rx_cnt - 10'd2;
+                                            else
+                                                out_bank_len1 <= rx_cnt - 10'd2;
+                                            out_bank_full[out_wr_bank] <= 1'b1;
+                                            out_wr_bank                <= ~out_wr_bank;
                                         end
-                                        tx_pid <= PID_ACK;
+                                        // In HS mode, reply NYET if the alternate bank is also occupied
+                                        // so the host switches to PING instead of wasting 512B OUT wire time.
+                                        tx_pid <= (usb_hs_mode && out_bank_full[~out_wr_bank] && (rx_cnt > 10'd2))
+                                                  ? PID_NYET : PID_ACK;
                                         state  <= S_TX_HS_CMD;
                                     end
                                 end
@@ -1080,9 +1178,9 @@ module ulpi_usb2_bulk #(
                     if (ulpi_rx_data_valid) begin
                         if (ulpi_data_in[3:0] == PID_ACK && ulpi_data_in[7:4] == ~PID_ACK) begin
                             if (tx_is_ep1) begin
-                                ep1_in_tog    <= ~ep1_in_tog;
-                                in_buf_len    <= 10'd0;
-                                in_pkt_locked <= 1'b0;
+                                ep1_in_tog                <= ~ep1_in_tog;
+                                in_bank_ready[in_rd_bank] <= 1'b0;
+                                in_rd_bank                <= ~in_rd_bank;
                             end else begin
                                 ep0_in_tog    <= ~ep0_in_tog;
                                 ep0_tx_active <= 1'b0;
