@@ -79,7 +79,8 @@ module soc_top #(
     reg  [31:0] dbus_rdata;
 
     rv32_cpu #(
-        .RESET_PC(32'h0000_0000)
+        .RESET_PC(32'h0000_0000),
+        .ENABLE_TRAPS(0)
     ) cpu_i (
         .clk(clk),
         .reset(reset),
@@ -99,8 +100,8 @@ module soc_top #(
     // -------------------------------------------------------------------------
     // 2. Address Decode
     // -------------------------------------------------------------------------
-    wire sel_xip    = (dbus_addr[31:21] == 11'h000);                // 0x0000_0000 .. 0x001F_FFFF
-    wire sel_sram   = (dbus_addr[31:16] == 16'h1000);               // 0x1000_0000 .. 0x1000_3FFF
+    wire sel_xip    = (dbus_addr[31:23] == 9'h000);                 // 0x0000_0000 .. 0x007F_FFFF (6 MiB mapped -> flash 0x200000..0x7FFFFF)
+    wire sel_sram   = (dbus_addr[31:16] == 16'h1000);               // 0x1000_0000 .. 0x1000_3FFF (16 KiB SRAM)
     wire sel_uart   = (dbus_addr[31:8]  == 24'h2000_00);            // 0x2000_0000 .. 0x2000_00FF
     wire sel_sys    = (dbus_addr[31:8]  == 24'h2000_01);            // 0x2000_0100 .. 0x2000_01FF
     wire sel_nic    = (dbus_addr[31:8]  == 24'h2000_02);            // 0x2000_0200 .. 0x2000_02FF
@@ -125,11 +126,11 @@ module soc_top #(
         .flush(icache_flush),
         .ibus_valid(ibus_valid),
         .ibus_ready(ibus_ready),
-        .ibus_addr(ibus_addr[20:0]),
+        .ibus_addr(ibus_addr[22:0]),
         .ibus_rdata(ibus_rdata),
         .dbus_valid(dbus_valid && sel_xip && !dbus_is_write && !dbus_ready && !xip_dbus_ready),
         .dbus_ready(xip_dbus_ready),
-        .dbus_addr(dbus_addr[20:0]),
+        .dbus_addr(dbus_addr[22:0]),
         .dbus_rdata(xip_dbus_rdata),
         .stat_hits(icache_hits),
         .stat_misses(icache_misses),

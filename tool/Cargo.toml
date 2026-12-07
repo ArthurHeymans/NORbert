@@ -95,6 +95,12 @@ web-sys = { version = "0.3.104", optional = true, features = [
     "UsbRequestType",
     "UsbConnectionEvent",
     "UsbConnectionEventInit",
+    "WebSocket",
+    "BinaryType",
+    "MessageEvent",
+    "CloseEvent",
+    "ErrorEvent",
+    "Location",
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -115,3 +121,9 @@ required-features = ["cli"]
 name = "norbert-web"
 path = "src/web_main.rs"
 required-features = ["wasm"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

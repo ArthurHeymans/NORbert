@@ -24,13 +24,13 @@ module spi_xip_icache #(
     // Instruction fetch port (higher priority)
     input  wire        ibus_valid,
     output reg         ibus_ready,
-    input  wire [20:0] ibus_addr,   // 2 MiB byte address
+    input  wire [22:0] ibus_addr,   // 8 MiB byte address window
     output reg  [31:0] ibus_rdata,
 
     // Read-only data port (from CPU dbus when targeting XIP region)
     input  wire        dbus_valid,
     output reg         dbus_ready,
-    input  wire [20:0] dbus_addr,
+    input  wire [22:0] dbus_addr,
     output reg  [31:0] dbus_rdata,
 
     // Performance counters
@@ -43,19 +43,19 @@ module spi_xip_icache #(
     output reg         flash_mosi,
     input  wire        flash_miso
 );
-    // Address breakdown (21-bit byte address -> 2 MiB):
-    //   [20:12] = 9-bit tag
+    // Address breakdown (23-bit byte address -> 8 MiB window):
+    //   [22:12] = 11-bit tag
     //   [11:4]  = 8-bit cache line index (256 lines)
     //   [3:2]   = 2-bit word offset within 16-byte line
     //   [1:0]   = byte offset (ignored; always return full 32-bit word)
 
     // -------------------------------------------------------------------------
     // Cache memories (inferred as BSRAMs)
-    //   tag_ram[9]   = valid bit
-    //   tag_ram[8:0] = 9-bit tag
+    //   tag_ram[11]   = valid bit
+    //   tag_ram[10:0] = 11-bit tag
     // -------------------------------------------------------------------------
     reg [31:0] data_ram [0:1023];
-    reg [9:0]  tag_ram  [0:255];
+    reg [11:0] tag_ram  [0:255];
 
     // -------------------------------------------------------------------------
     // FSM states
@@ -70,21 +70,21 @@ module spi_xip_icache #(
     reg [2:0]  state;
     reg [7:0]  flush_idx;
     reg        req_is_dbus;
-    reg [20:0] req_addr;
+    reg [22:0] req_addr;
 
-    wire [8:0] req_tag  = req_addr[20:12];
-    wire [7:0] req_idx  = req_addr[11:4];
-    wire [1:0] req_word = req_addr[3:2];
+    wire [10:0] req_tag = req_addr[22:12];
+    wire [7:0]  req_idx = req_addr[11:4];
+    wire [1:0]  req_word = req_addr[3:2];
 
     // Synchronous read registers for BSRAM inference
     reg [31:0] data_ram_q;
-    reg [9:0]  tag_ram_q;
+    reg [11:0] tag_ram_q;
 
     // Next-cycle lookup address (ignore handshake completion cycle when *_ready is high)
     wire        ibus_req   = ibus_valid && !ibus_ready;
     wire        dbus_req   = dbus_valid && !dbus_ready;
     wire        start_req  = (state == S_IDLE) && (ibus_req || dbus_req) && !flush;
-    wire [20:0] start_addr = ibus_req ? ibus_addr : dbus_addr;
+    wire [22:0] start_addr = ibus_req ? ibus_addr : dbus_addr;
     wire [9:0]  rd_data_addr = start_req ? start_addr[11:2] : {req_idx, req_word};
     wire [7:0]  rd_tag_addr  = start_req ? start_addr[11:4] : req_idx;
 
@@ -93,9 +93,9 @@ module spi_xip_icache #(
     reg [9:0]  refill_waddr;
     reg [31:0] refill_wdata;
     reg        tag_we;
-    wire       tag_ram_we    = (state == S_FLUSH) || tag_we;
-    wire [7:0] tag_ram_waddr = (state == S_FLUSH) ? flush_idx : req_idx;
-    wire [9:0] tag_ram_wdata = (state == S_FLUSH) ? 10'd0 : {1'b1, req_tag};
+    wire        tag_ram_we    = (state == S_FLUSH) || tag_we;
+    wire [7:0]  tag_ram_waddr = (state == S_FLUSH) ? flush_idx : req_idx;
+    wire [11:0] tag_ram_wdata = (state == S_FLUSH) ? 12'd0 : {1'b1, req_tag};
 
     always @(posedge clk) begin
         if (refill_we)
@@ -116,7 +116,7 @@ module spi_xip_icache #(
     reg [1:0]  spi_byte_idx; // 0..3 bytes per little-endian 32-bit word
     reg [31:0] spi_rx_word;
 
-    wire [23:0] phys_line_addr = FLASH_BASE + {3'b000, req_addr[20:4], 4'b0000};
+    wire [23:0] phys_line_addr = FLASH_BASE + {1'b0, req_addr[22:4], 4'b0000};
 
     always @(posedge clk) begin
         ibus_ready <= 1'b0;
@@ -133,7 +133,7 @@ module spi_xip_icache #(
             stat_hits    <= 32'd0;
             stat_misses  <= 32'd0;
             req_is_dbus  <= 1'b0;
-            req_addr     <= 21'd0;
+            req_addr     <= 23'd0;
             spi_div      <= 2'd0;
             spi_bit_cnt  <= 6'd0;
             spi_word_cnt <= 2'd0;
@@ -173,7 +173,7 @@ module spi_xip_icache #(
 
                 // -------------------------------------------------------------
                 S_TAG_CHECK: begin
-                    if (tag_ram_q[9] && (tag_ram_q[8:0] == req_tag)) begin
+                    if (tag_ram_q[11] && (tag_ram_q[10:0] == req_tag)) begin
                         // Cache HIT!
                         stat_hits <= stat_hits + 32'd1;
                         if (req_is_dbus) begin

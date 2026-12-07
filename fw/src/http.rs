@@ -1,0 +1,857 @@
+use core::fmt::{self, Write};
+use core::ptr::{read_volatile, write_volatile};
+use smoltcp::socket::tcp::{self, State as TcpState};
+
+pub const HTTP_PORT: u16 = 80;
+pub const NUM_HTTP_SOCKETS: usize = 4;
+
+/// XIP CPU address of the static Web UI bundle (physical flash 0x400000).
+const BUNDLE_BASE: usize = 0x0020_0000;
+const BUNDLE_MAX_SIZE: usize = 4 * 1024 * 1024;
+const BUNDLE_ENTRY_SIZE: usize = 96;
+
+/// Direct CPU byte-IO register in eth_p9_bridge (glue Port 0).
+const P9_CPU_IO: *mut u32 = 0x2000_030C as *mut u32;
+
+const FALLBACK_HTML: &[u8] = b"<!DOCTYPE html><html><head><meta charset=utf-8><title>NORbert 20K</title></head>\
+<body style='font-family:monospace;background:#0d1117;color:#e6edf3;padding:24px'>\
+<h2>NORbert 20K</h2><p>Web UI bundle not flashed at 0x400000 (run <code>make webui-flash-20k</code>).</p>\
+<p>WebSocket Protocol 9 endpoint is active at <code>/ws</code>; telemetry at <a href='/api/sys' style='color:#58a6ff'>/api/sys</a>.</p>\
+</body></html>";
+
+pub struct SysSnapshot {
+    pub uptime_s: u32,
+    pub clk_hz: u32,
+    pub ip: [u8; 4],
+    pub mac: [u8; 6],
+    pub dhcp_bound: bool,
+    pub link_up: bool,
+    pub ddr_stat: u32,
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+    pub crc_err: u32,
+    pub rx_drops: u32,
+    pub http_reqs: u32,
+    pub p9_ok: u32,
+    pub p9_err: u32,
+    pub p9_replay: u32,
+    pub icache_hits: u32,
+    pub icache_misses: u32,
+    pub icache_hit_pct: u32,
+    pub led: u32,
+}
+
+struct BufWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> BufWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn len(&self) -> usize {
+        self.pos
+    }
+}
+
+impl Write for BufWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let b = s.as_bytes();
+        let n = b.len().min(self.buf.len().saturating_sub(self.pos));
+        self.buf[self.pos..self.pos + n].copy_from_slice(&b[..n]);
+        self.pos += n;
+        Ok(())
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct FastXipArm {
+    pub slot_idx: usize,
+    pub peer_ip: [u8; 4],
+    pub peer_port: u16,
+    pub xip_base: usize,
+    pub xip_len: usize,
+    pub hdr_len: usize,
+}
+
+#[derive(Copy, Clone)]
+enum SlotMode {
+    ReadingHttp,
+    SendingHttp,
+    FastXipPending,
+    WebSocket,
+}
+
+#[derive(Copy, Clone)]
+enum BodySrc {
+    Static(&'static [u8]),
+    Xip { base: usize, len: usize },
+}
+
+#[derive(Copy, Clone)]
+struct WsRxFrame {
+    in_payload: bool,
+    opcode: u8,
+    masked: bool,
+    mask: [u8; 4],
+    remaining: usize,
+    pos: usize,
+    hdr_buf: [u8; 14],
+    hdr_len: usize,
+}
+
+impl WsRxFrame {
+    const fn new() -> Self {
+        Self {
+            in_payload: false,
+            opcode: 0,
+            masked: false,
+            mask: [0; 4],
+            remaining: 0,
+            pos: 0,
+            hdr_buf: [0; 14],
+            hdr_len: 0,
+        }
+    }
+}
+
+/// Read bytes from XIP SPI flash using 32-bit aligned word loads (`lw`),
+/// reducing uncached/cached bus transactions by 4x compared to byte loads.
+#[inline(never)]
+fn copy_from_xip(src_addr: usize, dst: &mut [u8]) {
+    let mut off = 0usize;
+    let n = dst.len();
+    let mut addr = src_addr;
+
+    // Leading unaligned bytes
+    let mis = addr & 3;
+    if mis != 0 && off < n {
+        let word = unsafe { core::ptr::read((addr & !3) as *const u32) };
+        let bytes = word.to_le_bytes();
+        let take = (4 - mis).min(n - off);
+        dst[off..off + take].copy_from_slice(&bytes[mis..mis + take]);
+        off += take;
+        addr += take;
+    }
+
+    // Main 32-bit word-aligned bulk loop
+    while off + 4 <= n {
+        let word = unsafe { core::ptr::read(addr as *const u32) };
+        let bytes = word.to_le_bytes();
+        dst[off] = bytes[0];
+        dst[off + 1] = bytes[1];
+        dst[off + 2] = bytes[2];
+        dst[off + 3] = bytes[3];
+        off += 4;
+        addr += 4;
+    }
+
+    // Trailing bytes
+    if off < n {
+        let word = unsafe { core::ptr::read(addr as *const u32) };
+        let bytes = word.to_le_bytes();
+        let take = n - off;
+        dst[off..off + take].copy_from_slice(&bytes[..take]);
+    }
+}
+
+pub struct HttpSlot {
+    mode: SlotMode,
+    /// Shared scratch buffer:
+    /// - ReadingHttp: line buffer (`buf[0..96]`)
+    /// - SendingHttp: HTTP response headers (+ inline `/api/sys` JSON body)
+    /// - WebSocket:   101 response header first, then outgoing WS TX frame
+    buf: [u8; 512],
+    line_len: u8,
+    line_overflow: bool,
+    got_req_line: bool,
+    method: u8, // 0 = other, 1 = GET, 2 = HEAD
+    path_buf: [u8; 64],
+    path_len: u8,
+    ws_key: [u8; 32],
+    ws_key_len: u8,
+    hdr_len: usize,
+    hdr_sent: usize,
+    body: BodySrc,
+    body_sent: usize,
+    ws: WsRxFrame,
+    ws_tx_len: usize,
+    ws_tx_sent: usize,
+}
+
+impl HttpSlot {
+    pub const fn new() -> Self {
+        Self {
+            mode: SlotMode::ReadingHttp,
+            buf: [0; 512],
+            line_len: 0,
+            line_overflow: false,
+            got_req_line: false,
+            method: 0,
+            path_buf: [0; 64],
+            path_len: 0,
+            ws_key: [0; 32],
+            ws_key_len: 0,
+            hdr_len: 0,
+            hdr_sent: 0,
+            body: BodySrc::Static(b""),
+            body_sent: 0,
+            ws: WsRxFrame::new(),
+            ws_tx_len: 0,
+            ws_tx_sent: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.mode = SlotMode::ReadingHttp;
+        self.line_len = 0;
+        self.line_overflow = false;
+        self.got_req_line = false;
+        self.method = 0;
+        self.path_len = 0;
+        self.ws_key_len = 0;
+        self.hdr_len = 0;
+        self.hdr_sent = 0;
+        self.body = BodySrc::Static(b"");
+        self.body_sent = 0;
+        self.ws = WsRxFrame::new();
+        self.ws_tx_len = 0;
+        self.ws_tx_sent = 0;
+    }
+
+    pub fn poll<S>(
+        &mut self,
+        slot_idx: usize,
+        sock: &mut tcp::Socket,
+        http_reqs: &mut u32,
+        mut get_sys: S,
+    ) -> Option<FastXipArm>
+    where
+        S: FnMut(u32) -> SysSnapshot,
+    {
+        if !sock.is_open() {
+            self.reset();
+            let _ = sock.listen(HTTP_PORT);
+            return None;
+        }
+
+        if sock.state() == TcpState::CloseWait
+            && !matches!(self.mode, SlotMode::SendingHttp | SlotMode::FastXipPending)
+        {
+            sock.close();
+            self.reset();
+            return None;
+        }
+
+        match self.mode {
+            SlotMode::ReadingHttp => {
+                while sock.can_recv() && matches!(self.mode, SlotMode::ReadingHttp) {
+                    let mut rx_tmp = [0u8; 128];
+                    let n = match sock.recv_slice(&mut rx_tmp) {
+                        Ok(n) if n > 0 => n,
+                        _ => break,
+                    };
+                    for &b in &rx_tmp[..n] {
+                        if b == b'\r' {
+                            continue;
+                        }
+                        if b == b'\n' {
+                            if !self.got_req_line {
+                                self.parse_request_line();
+                                self.got_req_line = true;
+                            } else if self.line_len == 0 {
+                                // Empty line terminates HTTP headers (handles arbitrarily large browser headers!)
+                                *http_reqs = http_reqs.wrapping_add(1);
+                                self.handle_http_request(*http_reqs, &mut get_sys);
+                                break;
+                            } else if !self.line_overflow {
+                                self.parse_header_line();
+                            }
+                            self.line_len = 0;
+                            self.line_overflow = false;
+                        } else if (self.line_len as usize) < 96 {
+                            self.buf[self.line_len as usize] = b;
+                            self.line_len += 1;
+                        } else {
+                            self.line_overflow = true;
+                        }
+                    }
+                }
+                if matches!(self.mode, SlotMode::SendingHttp) {
+                    return self.pump_http_tx(slot_idx, sock);
+                }
+            }
+
+            SlotMode::SendingHttp => {
+                return self.pump_http_tx(slot_idx, sock);
+            }
+
+            SlotMode::FastXipPending => {}
+
+            SlotMode::WebSocket => {
+                self.pump_websocket(sock);
+            }
+        }
+        None
+    }
+
+    fn parse_request_line(&mut self) {
+        let line = &self.buf[..self.line_len as usize];
+        let mut parts = line.split(|&b| b == b' ');
+        let method = parts.next().unwrap_or(b"");
+        let target = parts.next().unwrap_or(b"");
+        self.method = if method == b"GET" {
+            1
+        } else if method == b"HEAD" {
+            2
+        } else {
+            0
+        };
+        let path = match target.iter().position(|&b| b == b'?') {
+            Some(q) => &target[..q],
+            None => target,
+        };
+        let plen = path.len().min(self.path_buf.len());
+        self.path_buf[..plen].copy_from_slice(&path[..plen]);
+        self.path_len = plen as u8;
+    }
+
+    fn parse_header_line(&mut self) {
+        const WS_KEY_HDR: &[u8] = b"sec-websocket-key:";
+        let line = &self.buf[..self.line_len as usize];
+        if line.len() >= WS_KEY_HDR.len()
+            && line[..WS_KEY_HDR.len()].eq_ignore_ascii_case(WS_KEY_HDR)
+        {
+            let mut val = &line[WS_KEY_HDR.len()..];
+            while !val.is_empty() && (val[0] == b' ' || val[0] == b'\t') {
+                val = &val[1..];
+            }
+            while !val.is_empty() && (val[val.len() - 1] == b' ' || val[val.len() - 1] == b'\t') {
+                val = &val[..val.len() - 1];
+            }
+            let klen = val.len().min(self.ws_key.len());
+            self.ws_key[..klen].copy_from_slice(&val[..klen]);
+            self.ws_key_len = klen as u8;
+        }
+    }
+
+    fn handle_http_request<S>(&mut self, http_reqs: u32, get_sys: &mut S)
+    where
+        S: FnMut(u32) -> SysSnapshot,
+    {
+        let method = self.method;
+        let path_len = self.path_len as usize;
+        let mut path_copy = [0u8; 64];
+        path_copy[..path_len].copy_from_slice(&self.path_buf[..path_len]);
+        let path = &path_copy[..path_len];
+
+        // 1. WebSocket upgrade on /ws
+        if method == 1 && path == b"/ws" {
+            if self.ws_key_len > 0 {
+                let accept = compute_ws_accept(&self.ws_key[..self.ws_key_len as usize]);
+                let mut w = BufWriter::new(&mut self.buf);
+                let _ = write!(
+                    w,
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    core::str::from_utf8(&accept).unwrap_or("")
+                );
+                self.hdr_len = w.len();
+                self.hdr_sent = 0;
+                self.ws = WsRxFrame::new();
+                self.ws_tx_len = 0;
+                self.ws_tx_sent = 0;
+                // Flush stale glue Port 0 reply bytes and abort any half-command
+                unsafe { write_volatile(P9_CPU_IO, 0x300) };
+                self.mode = SlotMode::WebSocket;
+                return;
+            }
+            self.prep_http("400 Bad Request", "text/plain", false, false, false, BodySrc::Static(b"Missing Sec-WebSocket-Key\n"));
+            return;
+        }
+
+        // 2. SoC telemetry JSON
+        if (method == 1 || method == 2) && path == b"/api/sys" {
+            let st = get_sys(http_reqs);
+            let mut json_tmp = [0u8; 384];
+            let jlen = {
+                let mut w = BufWriter::new(&mut json_tmp);
+                let _ = write!(
+                    w,
+                    "{{\"uptime_s\":{},\"clk_hz\":{},\"ip\":\"{}.{}.{}.{}\",\"mac\":\"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\",\"dhcp\":{},\"link_up\":{},\"ddr_stat\":{},\"rx_frames\":{},\"tx_frames\":{},\"crc_err\":{},\"rx_drops\":{},\"http_reqs\":{},\"p9_ok\":{},\"p9_err\":{},\"p9_replay\":{},\"icache_hits\":{},\"icache_misses\":{},\"icache_hit_pct\":{},\"led\":{}}}",
+                    st.uptime_s, st.clk_hz,
+                    st.ip[0], st.ip[1], st.ip[2], st.ip[3],
+                    st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
+                    st.dhcp_bound, st.link_up, st.ddr_stat,
+                    st.rx_frames, st.tx_frames, st.crc_err, st.rx_drops,
+                    st.http_reqs, st.p9_ok, st.p9_err, st.p9_replay,
+                    st.icache_hits, st.icache_misses, st.icache_hit_pct, st.led
+                );
+                w.len()
+            };
+            let mut w = BufWriter::new(&mut self.buf);
+            let _ = write!(
+                w,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                jlen
+            );
+            let hlen = w.len();
+            if method == 1 {
+                let copy = jlen.min(self.buf.len().saturating_sub(hlen));
+                self.buf[hlen..hlen + copy].copy_from_slice(&json_tmp[..copy]);
+                self.hdr_len = hlen + copy;
+            } else {
+                self.hdr_len = hlen;
+            }
+            self.hdr_sent = 0;
+            self.body = BodySrc::Static(b"");
+            self.body_sent = 0;
+            self.mode = SlotMode::SendingHttp;
+            return;
+        }
+
+        // 3. Static asset from XIP NRBW bundle (0x0020_0000 -> flash 0x400000)
+        if method == 1 || method == 2 {
+            let head_only = method == 2;
+            let lookup = if path == b"/" { b"/index.html" } else { path };
+            if let Some(entry) = find_bundle_entry(lookup) {
+                let ct = core::str::from_utf8(trim_nul(&entry.content_type)).unwrap_or("application/octet-stream");
+                self.prep_http(
+                    "200 OK",
+                    ct,
+                    entry.encoding == 1,
+                    entry.cache_immutable != 0,
+                    head_only,
+                    BodySrc::Xip {
+                        base: BUNDLE_BASE + entry.offset as usize,
+                        len: entry.len as usize,
+                    },
+                );
+                return;
+            }
+            if path == b"/" || path == b"/index.html" {
+                self.prep_http("200 OK", "text/html; charset=utf-8", false, false, head_only, BodySrc::Static(FALLBACK_HTML));
+                return;
+            }
+            if path == b"/favicon.ico" {
+                self.prep_http("204 No Content", "image/x-icon", false, true, head_only, BodySrc::Static(b""));
+                return;
+            }
+        }
+
+        self.prep_http("404 Not Found", "text/plain", false, false, method == 2, BodySrc::Static(b"Not Found\n"));
+    }
+
+    fn prep_http(&mut self, status: &str, ct: &str, gzip: bool, immutable: bool, head_only: bool, body: BodySrc) {
+        let len = match body {
+            BodySrc::Static(s) => s.len(),
+            BodySrc::Xip { len, .. } => len,
+        };
+        let mut w = BufWriter::new(&mut self.buf);
+        let _ = write!(
+            w,
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+            status, ct, len
+        );
+        if gzip {
+            let _ = write!(w, "Content-Encoding: gzip\r\n");
+        }
+        if immutable {
+            let _ = write!(w, "Cache-Control: public, max-age=31536000, immutable\r\n");
+        } else {
+            let _ = write!(w, "Cache-Control: no-cache\r\n");
+        }
+        let _ = write!(w, "Connection: close\r\n\r\n");
+        self.hdr_len = w.len();
+        self.hdr_sent = 0;
+        self.body = if head_only { BodySrc::Static(b"") } else { body };
+        self.body_sent = 0;
+        self.mode = SlotMode::SendingHttp;
+    }
+
+    fn pump_http_tx(&mut self, slot_idx: usize, sock: &mut tcp::Socket) -> Option<FastXipArm> {
+        if !sock.can_send() {
+            return None;
+        }
+        if self.hdr_sent < self.hdr_len {
+            if let Ok(n) = sock.send_slice(&self.buf[self.hdr_sent..self.hdr_len]) {
+                self.hdr_sent += n;
+            }
+            if self.hdr_sent < self.hdr_len {
+                return None;
+            }
+        }
+
+        // Large XIP static assets (> 4 KiB, e.g. .js / _bg.wasm) hand off to the
+        // `.text.hot` zero-copy TCP streamer once smoltcp sends the HTTP 200 header.
+        if let BodySrc::Xip { base, len } = self.body {
+            if len > 4096 {
+                if let Some(ep) = sock.remote_endpoint() {
+                    let smoltcp::wire::IpAddress::Ipv4(v4) = ep.addr;
+                    self.mode = SlotMode::FastXipPending;
+                    return Some(FastXipArm {
+                        slot_idx,
+                        peer_ip: v4.octets(),
+                        peer_port: ep.port,
+                        xip_base: base,
+                        xip_len: len,
+                        hdr_len: self.hdr_len,
+                    });
+                }
+            }
+        }
+
+        let total = match self.body {
+            BodySrc::Static(s) => s.len(),
+            BodySrc::Xip { len, .. } => len,
+        };
+
+        if self.body_sent < total && sock.can_send() {
+            match self.body {
+                BodySrc::Static(s) => {
+                    if let Ok(n) = sock.send_slice(&s[self.body_sent..]) {
+                        self.body_sent += n;
+                    }
+                }
+                BodySrc::Xip { base, len } => {
+                    let rem = len - self.body_sent;
+                    let src = base + self.body_sent;
+                    if let Ok(sent) = sock.send(|dst| {
+                        let n = dst.len().min(rem);
+                        copy_from_xip(src, &mut dst[..n]);
+                        (n, n)
+                    }) {
+                        self.body_sent += sent;
+                    }
+                }
+            }
+        }
+
+        if self.body_sent >= total {
+            sock.close();
+            self.reset();
+        }
+        None
+    }
+
+    fn pump_websocket(&mut self, sock: &mut tcp::Socket) {
+        // 1. Finish sending 101 Switching Protocols response header first
+        if self.hdr_sent < self.hdr_len {
+            if sock.can_send() {
+                if let Ok(n) = sock.send_slice(&self.buf[self.hdr_sent..self.hdr_len]) {
+                    self.hdr_sent += n;
+                }
+            }
+            return;
+        }
+
+        // 2. Drain any pending WS TX frame bytes
+        if self.ws_tx_sent < self.ws_tx_len {
+            if sock.can_send() {
+                if let Ok(n) = sock.send_slice(&self.buf[self.ws_tx_sent..self.ws_tx_len]) {
+                    self.ws_tx_sent += n;
+                }
+            }
+        }
+
+        // 3. Receive client WS binary frames and stream raw Protocol 9 bytes -> glue Port 0
+        if sock.can_recv() {
+            let mut rx_tmp = [0u8; 128];
+            if let Ok(n) = sock.recv_slice(&mut rx_tmp) {
+                let mut i = 0;
+                while i < n {
+                    if !self.ws.in_payload {
+                        if self.ws.hdr_len < self.ws.hdr_buf.len() {
+                            self.ws.hdr_buf[self.ws.hdr_len] = rx_tmp[i];
+                            self.ws.hdr_len += 1;
+                            i += 1;
+                        }
+                        if self.ws.hdr_len >= 2 {
+                            let b0 = self.ws.hdr_buf[0];
+                            let b1 = self.ws.hdr_buf[1];
+                            let masked = (b1 & 0x80) != 0;
+                            let len7 = (b1 & 0x7F) as usize;
+                            let need = 2
+                                + if len7 == 126 { 2 } else if len7 == 127 { 8 } else { 0 }
+                                + if masked { 4 } else { 0 };
+                            if self.ws.hdr_len >= need {
+                                let plen = if len7 < 126 {
+                                    len7
+                                } else if len7 == 126 {
+                                    u16::from_be_bytes([self.ws.hdr_buf[2], self.ws.hdr_buf[3]]) as usize
+                                } else {
+                                    u64::from_be_bytes([
+                                        self.ws.hdr_buf[2], self.ws.hdr_buf[3],
+                                        self.ws.hdr_buf[4], self.ws.hdr_buf[5],
+                                        self.ws.hdr_buf[6], self.ws.hdr_buf[7],
+                                        self.ws.hdr_buf[8], self.ws.hdr_buf[9],
+                                    ]) as usize
+                                };
+                                let mask_off = need - 4;
+                                self.ws.opcode = b0 & 0x0F;
+                                self.ws.masked = masked;
+                                if masked {
+                                    self.ws.mask.copy_from_slice(&self.ws.hdr_buf[mask_off..need]);
+                                }
+                                self.ws.remaining = plen;
+                                self.ws.pos = 0;
+                                self.ws.hdr_len = 0;
+                                self.ws.in_payload = plen > 0;
+
+                                if self.ws.opcode == 0x8 {
+                                    // Close frame
+                                    sock.close();
+                                    self.reset();
+                                    return;
+                                } else if self.ws.opcode == 0x9 && plen == 0 && self.ws_tx_sent >= self.ws_tx_len {
+                                    // Empty Ping -> Pong
+                                    self.buf[0] = 0x8A;
+                                    self.buf[1] = 0x00;
+                                    self.ws_tx_len = 2;
+                                    self.ws_tx_sent = 0;
+                                }
+                            }
+                        }
+                    } else {
+                        let take = (n - i).min(self.ws.remaining);
+                        for k in 0..take {
+                            let raw = rx_tmp[i + k];
+                            let b = if self.ws.masked {
+                                raw ^ self.ws.mask[(self.ws.pos + k) & 3]
+                            } else {
+                                raw
+                            };
+                            if self.ws.opcode == 0x2 || self.ws.opcode == 0x0 {
+                                // Push Protocol 9 byte into glue Port 0
+                                p9_cpu_write(b);
+                            }
+                        }
+                        self.ws.pos += take;
+                        self.ws.remaining -= take;
+                        i += take;
+                        if self.ws.remaining == 0 {
+                            self.ws.in_payload = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Drain any reply bytes from glue Port 0 -> send as unmasked binary WS frame
+        if self.ws_tx_sent >= self.ws_tx_len && sock.can_send() {
+            // Reserve 4 bytes for WS header (opcode + 16-bit len)
+            let mut count = 0usize;
+            while count < 508 {
+                if let Some(b) = p9_cpu_try_read() {
+                    self.buf[4 + count] = b;
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            if count > 0 {
+                if count < 126 {
+                    self.buf[2] = 0x82; // FIN | Binary
+                    self.buf[3] = count as u8;
+                    self.ws_tx_sent = 2;
+                    self.ws_tx_len = 4 + count;
+                } else {
+                    self.buf[0] = 0x82;
+                    self.buf[1] = 126;
+                    self.buf[2] = (count >> 8) as u8;
+                    self.buf[3] = (count & 0xFF) as u8;
+                    self.ws_tx_sent = 0;
+                    self.ws_tx_len = 4 + count;
+                }
+                if let Ok(n) = sock.send_slice(&self.buf[self.ws_tx_sent..self.ws_tx_len]) {
+                    self.ws_tx_sent += n;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn p9_cpu_write(b: u8) {
+    unsafe {
+        // Wait for glue Port 0 rxd_ready (bit 9)
+        let mut spins = 0u32;
+        while (read_volatile(P9_CPU_IO) & (1 << 9)) == 0 {
+            spins += 1;
+            if spins > 200_000 {
+                break;
+            }
+        }
+        write_volatile(P9_CPU_IO, b as u32);
+    }
+}
+
+#[inline]
+fn p9_cpu_try_read() -> Option<u8> {
+    unsafe {
+        let v = read_volatile(P9_CPU_IO);
+        if (v & (1 << 8)) != 0 {
+            Some((v & 0xFF) as u8)
+        } else {
+            None
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// XIP Static Web Bundle (NRBW) Reader
+// -----------------------------------------------------------------------------
+struct BundleEntry {
+    content_type: [u8; 32],
+    encoding: u32,
+    cache_immutable: u32,
+    offset: u32,
+    len: u32,
+}
+
+fn read_xip_u32(addr: usize) -> u32 {
+    unsafe { read_volatile(addr as *const u32) }
+}
+
+fn read_xip_bytes(addr: usize, dst: &mut [u8]) {
+    let src = unsafe { core::slice::from_raw_parts(addr as *const u8, dst.len()) };
+    dst.copy_from_slice(src);
+}
+
+fn trim_nul(b: &[u8]) -> &[u8] {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    &b[..end]
+}
+
+fn find_bundle_entry(path: &[u8]) -> Option<BundleEntry> {
+    // Check magic "NRBW" (little-endian: 0x5742_524E)
+    if read_xip_u32(BUNDLE_BASE) != 0x5742_524E {
+        return None;
+    }
+    let version = read_xip_u32(BUNDLE_BASE + 4);
+    let count = read_xip_u32(BUNDLE_BASE + 8);
+    if version != 1 || count == 0 || count > 64 {
+        return None;
+    }
+
+    let mut path_buf = [0u8; 48];
+    for i in 0..count as usize {
+        let ea = BUNDLE_BASE + 16 + i * BUNDLE_ENTRY_SIZE;
+        read_xip_bytes(ea, &mut path_buf);
+        if trim_nul(&path_buf) == path {
+            let mut ct = [0u8; 32];
+            read_xip_bytes(ea + 48, &mut ct);
+            let encoding = read_xip_u32(ea + 80);
+            let cache_immutable = read_xip_u32(ea + 84);
+            let offset = read_xip_u32(ea + 88);
+            let len = read_xip_u32(ea + 92);
+            if (offset as usize).saturating_add(len as usize) <= BUNDLE_MAX_SIZE {
+                return Some(BundleEntry {
+                    content_type: ct,
+                    encoding,
+                    cache_immutable,
+                    offset,
+                    len,
+                });
+            }
+        }
+    }
+    None
+}
+
+// -----------------------------------------------------------------------------
+// RFC 6455 SHA-1 / Base64 Helpers
+// -----------------------------------------------------------------------------
+#[inline(never)]
+fn compute_ws_accept(key: &[u8]) -> [u8; 28] {
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut msg = [0u8; 128];
+    let klen = key.len().min(64);
+    msg[..klen].copy_from_slice(&key[..klen]);
+    msg[klen..klen + GUID.len()].copy_from_slice(GUID);
+    let digest = sha1(&msg[..klen + GUID.len()]);
+    base64_20(&digest)
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+
+    let mut padded = [0u8; 128];
+    padded[..data.len()].copy_from_slice(data);
+    padded[data.len()] = 0x80;
+    let total_len = if data.len() + 9 <= 64 { 64 } else { 128 };
+    padded[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
+
+    let mut off = 0;
+    while off < total_len {
+        let mut w = [0u32; 16];
+        for i in 0..16 {
+            let p = off + i * 4;
+            w[i] = u32::from_be_bytes([padded[p], padded[p + 1], padded[p + 2], padded[p + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for i in 0..80 {
+            let wi = if i < 16 {
+                w[i]
+            } else {
+                let s = i & 15;
+                let v = (w[(s + 13) & 15] ^ w[(s + 8) & 15] ^ w[(s + 2) & 15] ^ w[s]).rotate_left(1);
+                w[s] = v;
+                v
+            };
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        off += 64;
+    }
+
+    let mut out = [0u8; 20];
+    for i in 0..5 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn base64_20(src: &[u8; 20]) -> [u8; 28] {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = [b'='; 28];
+    let mut si = 0;
+    let mut di = 0;
+    while si + 3 <= 20 {
+        let v = ((src[si] as u32) << 16) | ((src[si + 1] as u32) << 8) | (src[si + 2] as u32);
+        out[di] = TBL[((v >> 18) & 63) as usize];
+        out[di + 1] = TBL[((v >> 12) & 63) as usize];
+        out[di + 2] = TBL[((v >> 6) & 63) as usize];
+        out[di + 3] = TBL[(v & 63) as usize];
+        si += 3;
+        di += 4;
+    }
+    // Remaining 2 bytes (20 % 3 == 2)
+    let v = ((src[18] as u32) << 16) | ((src[19] as u32) << 8);
+    out[24] = TBL[((v >> 18) & 63) as usize];
+    out[25] = TBL[((v >> 12) & 63) as usize];
+    out[26] = TBL[((v >> 6) & 63) as usize];
+    out[27] = b'=';
+    out
+}

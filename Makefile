@@ -244,13 +244,20 @@ test-20k:
 		src/ulpi_usb2_bulk.v src/async_fifo.v tests/ulpi_usb2_tb.sv; \
 	vvp "$$build/ulpi_usb2_tb"
 
-.PHONY: fw-build fw-flash test-soc
+.PHONY: fw-build fw-flash webui-bundle-20k webui-flash-20k test-soc
 fw-build:
 	cd fw && RUSTC_BOOTSTRAP=1 cargo build --release -Z build-std=core
 	llvm-objcopy -O binary fw/target/riscv32im-unknown-none-elf/release/norbert20k-fw fw/target/norbert20k-fw.bin
 
 fw-flash: fw-build
 	openFPGALoader -b tangprimer20k $(if $(BUSDEV_20K),--busdev-num $(BUSDEV_20K)) --external-flash -o 0x200000 fw/target/norbert20k-fw.bin
+
+webui-bundle-20k: webui
+	mkdir -p $(BUILD_20K_DIR)
+	python3 -c 'import gzip, os, struct; ct = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "application/javascript", ".wasm": "application/wasm"}; files = sorted(f for f in os.listdir("dist") if os.path.isfile(os.path.join("dist", f))); off = 16 + len(files) * 96; blobs = []; entries = []; [((gz := gzip.compress(open(os.path.join("dist", f), "rb").read(), 9)), entries.append(("/" + f).encode()[:47].ljust(48, b"\0") + ct.get(os.path.splitext(f)[1], "application/octet-stream").encode()[:31].ljust(32, b"\0") + struct.pack("<IIII", 1, 0 if f == "index.html" else 1, off, len(gz))), blobs.append(gz), (off := off + len(gz)), (pad := (4 - off % 4) % 4), blobs.append(b"\0" * pad), (off := off + pad)) for f in files]; out = b"NRBW" + struct.pack("<III", 1, len(files), off) + b"".join(entries) + b"".join(blobs); open("$(BUILD_20K_DIR)/webui.nrbw", "wb").write(out); print(f"Packed {len(files)} files into $(BUILD_20K_DIR)/webui.nrbw ({len(out)} bytes)")'
+
+webui-flash-20k: webui-bundle-20k
+	openFPGALoader -b tangprimer20k $(if $(BUSDEV_20K),--busdev-num $(BUSDEV_20K)) --external-flash -o 0x400000 $(BUILD_20K_DIR)/webui.nrbw
 
 test-soc: fw-build
 	@set -eu; build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
