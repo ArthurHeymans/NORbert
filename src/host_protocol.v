@@ -33,9 +33,11 @@ module host_protocol #(
     input wire clk,
     input wire reset,
 
-    // UART byte interface
+    // UART / Port-0 byte interface
+    input wire rxd_abort,
     input wire rxd_strobe,
     input wire [7:0] rxd_data,
+    output wire rxd_ready,
 
     input wire txd_ready,
     output reg txd_strobe,
@@ -280,9 +282,11 @@ module host_protocol #(
     wire uart_rx_available;
     wire [7:0] uart_rx_data;
     wire uart_rx_space;
+    assign rxd_ready = uart_rx_space;
     reg uart_rx_pop;
-    fifo #(.WIDTH(8), .NUM(16), .FREESPACE(1)) uart_rx_fifo(
-        .clk(clk), .reset(reset),
+    wire uart_rx_flush = rxd_abort;
+    fifo #(.WIDTH(8), .NUM(16), .FREESPACE(3)) uart_rx_fifo(
+        .clk(clk), .reset(reset || uart_rx_flush),
         .write_data(rxd_data), .write_strobe(rxd_strobe && uart_rx_space),
         .space_available(uart_rx_space),
         .data_available(uart_rx_available), .more_available(),
@@ -646,11 +650,17 @@ module host_protocol #(
 
             // Abort any active USB/port-1 session command on bus reset or
             // SET_CONFIGURATION (after retiring any accepted memory operation),
-            // without disturbing UART or SPI state.
+            // without disturbing Port 0 (UART/Ethernet) or SPI state.
             if (ft_bus_reset) begin
-                read_tx_active <= 1'b0;
-                read_tx_pos    <= 3'd0;
+                if (reply_port)
+                    reply_pending <= 1'b0;
+                if (stop_ack_port)
+                    stop_ack_pending <= 1'b0;
+                if (start_ack_port)
+                    start_ack_pending <= 1'b0;
                 if (active_port) begin
+                    read_tx_active <= 1'b0;
+                    read_tx_pos    <= 3'd0;
                     cmd            <= CMD_NOP;
                     in_count       <= 8'd0;
                     read_state     <= 3'd0;
@@ -660,8 +670,31 @@ module host_protocol #(
                     write_buf_full <= 1'b0;
                     write_rx_len   <= 16'd0;
                     log_poll_state <= 3'd0;
-                    if (reply_port)
-                        reply_pending <= 1'b0;
+                end
+            end
+
+            // Abort any active Port 0 (Ethernet) command on bridge timeout/abort,
+            // flushing uart_rx_fifo and clearing Port 0 parser/reply state without
+            // disturbing Port 1 (USB) or SPI state.
+            if (rxd_abort) begin
+                if (!reply_port)
+                    reply_pending <= 1'b0;
+                if (!stop_ack_port)
+                    stop_ack_pending <= 1'b0;
+                if (!start_ack_port)
+                    start_ack_pending <= 1'b0;
+                if (!active_port) begin
+                    read_tx_active <= 1'b0;
+                    read_tx_pos    <= 3'd0;
+                    cmd            <= CMD_NOP;
+                    in_count       <= 8'd0;
+                    read_state     <= 3'd0;
+                    read_pos       <= 3'd0;
+                    write_state    <= 3'd0;
+                    write_pos      <= 3'd0;
+                    write_buf_full <= 1'b0;
+                    write_rx_len   <= 16'd0;
+                    log_poll_state <= 3'd0;
                 end
             end
 
