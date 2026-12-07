@@ -33,9 +33,11 @@ module host_protocol #(
     input wire clk,
     input wire reset,
 
-    // UART byte interface
+    // UART / Port-0 byte interface
+    input wire rxd_abort,
     input wire rxd_strobe,
     input wire [7:0] rxd_data,
+    output wire rxd_ready,
 
     input wire txd_ready,
     output reg txd_strobe,
@@ -279,9 +281,11 @@ module host_protocol #(
     wire uart_rx_available;
     wire [7:0] uart_rx_data;
     wire uart_rx_space;
+    assign rxd_ready = uart_rx_space;
     reg uart_rx_pop;
-    fifo #(.WIDTH(8), .NUM(16), .FREESPACE(1)) uart_rx_fifo(
-        .clk(clk), .reset(reset),
+    wire uart_rx_flush = (FAST_USB_STREAM != 0) && rxd_abort;
+    fifo #(.WIDTH(8), .NUM(16), .FREESPACE((FAST_USB_STREAM != 0) ? 3 : 1)) uart_rx_fifo(
+        .clk(clk), .reset(reset || uart_rx_flush),
         .write_data(rxd_data), .write_strobe(rxd_strobe && uart_rx_space),
         .space_available(uart_rx_space),
         .data_available(uart_rx_available), .more_available(),
@@ -629,18 +633,19 @@ module host_protocol #(
             profile_start <= 0; profile_byte_valid <= 0;
 
             // Per-port TX pipeline cooldowns
-            if (txd_strobe_buf && !txd_port_buf)
-                uart_tx_wait <= 2'd2;
-            else if (uart_tx_wait != 2'd0)
-                uart_tx_wait <= uart_tx_wait - 2'd1;
-
             if (FAST_USB_STREAM == 0) begin
+                if (txd_strobe_buf && !txd_port_buf)
+                    uart_tx_wait <= 2'd2;
+                else if (uart_tx_wait != 2'd0)
+                    uart_tx_wait <= uart_tx_wait - 2'd1;
+
                 if (txd_strobe_buf && txd_port_buf)
                     ft_tx_wait <= 2'd2;
                 else if (ft_tx_wait != 2'd0)
                     ft_tx_wait <= ft_tx_wait - 2'd1;
             end else begin
-                ft_tx_wait <= 2'd0;
+                uart_tx_wait <= 2'd0;
+                ft_tx_wait   <= 2'd0;
             end
 
             // Route TX using the byte's latched destination port so a
@@ -660,11 +665,17 @@ module host_protocol #(
 
             // Abort any active USB/FT245 session command on USB bus reset or
             // SET_CONFIGURATION (after retiring any accepted DDR operation),
-            // without disturbing UART or SPI state.
+            // without disturbing Port 0 (UART/Ethernet) or SPI state.
             if ((FAST_USB_STREAM != 0) && ft_bus_reset) begin
-                read_tx_active <= 1'b0;
-                read_tx_pos    <= 3'd0;
+                if (reply_port)
+                    reply_pending <= 1'b0;
+                if (stop_ack_port)
+                    stop_ack_pending <= 1'b0;
+                if (start_ack_port)
+                    start_ack_pending <= 1'b0;
                 if (active_port) begin
+                    read_tx_active <= 1'b0;
+                    read_tx_pos    <= 3'd0;
                     cmd            <= CMD_NOP;
                     in_count       <= 8'd0;
                     read_state     <= 3'd0;
@@ -674,16 +685,45 @@ module host_protocol #(
                     write_buf_full <= 1'b0;
                     write_rx_len   <= 16'd0;
                     log_poll_state <= 3'd0;
-                    if (reply_port)
-                        reply_pending <= 1'b0;
+                end
+            end
+
+            // Abort any active Port 0 (Ethernet) command on bridge timeout/abort,
+            // flushing uart_rx_fifo and clearing Port 0 parser/reply state without
+            // disturbing Port 1 (USB) or SPI state.
+            if ((FAST_USB_STREAM != 0) && rxd_abort) begin
+                if (!reply_port)
+                    reply_pending <= 1'b0;
+                if (!stop_ack_port)
+                    stop_ack_pending <= 1'b0;
+                if (!start_ack_port)
+                    start_ack_pending <= 1'b0;
+                if (!active_port) begin
+                    read_tx_active <= 1'b0;
+                    read_tx_pos    <= 3'd0;
+                    cmd            <= CMD_NOP;
+                    in_count       <= 8'd0;
+                    read_state     <= 3'd0;
+                    read_pos       <= 3'd0;
+                    write_state    <= 3'd0;
+                    write_pos      <= 3'd0;
+                    write_buf_full <= 1'b0;
+                    write_rx_len   <= 16'd0;
+                    log_poll_state <= 3'd0;
                 end
             end
 
             // Overlapped 1-byte/cycle RAMREAD TX shifter for FAST_USB_STREAM:
-            // drains read_tx_buf into usb_tx_fifo while DDR3 fetches the next 64-bit burst.
-            if ((FAST_USB_STREAM != 0) && !ft_bus_reset && read_tx_active && ft_txd_ready && !txd_strobe_buf && !reply_pending) begin
-                ft_txd_strobe <= 1'b1;
-                ft_txd_data   <= read_tx_buf[read_tx_pos*8 +: 8];
+            // drains read_tx_buf into the active port while DDR3 fetches the next 64-bit burst.
+            if ((FAST_USB_STREAM != 0) && read_tx_active && !txd_strobe_buf && !reply_pending &&
+                (active_port ? (ft_txd_ready && !ft_bus_reset) : txd_ready)) begin
+                if (active_port) begin
+                    ft_txd_strobe <= 1'b1;
+                    ft_txd_data   <= read_tx_buf[read_tx_pos*8 +: 8];
+                end else begin
+                    txd_strobe <= 1'b1;
+                    txd_data   <= read_tx_buf[read_tx_pos*8 +: 8];
+                end
                 if (read_tx_pos == 3'd7) begin
                     read_tx_active <= 1'b0;
                     read_tx_pos    <= 3'd0;
@@ -1373,7 +1413,7 @@ module host_protocol #(
                             read_state <= 3;
                         end
                         else if ((read_state == 3) && !sdram_busy && !reply_pending) begin
-                            if ((FAST_USB_STREAM != 0) && active_port) begin
+                            if (FAST_USB_STREAM != 0) begin
                                 // Latch 64-bit burst into read_tx_buf and immediately start next DDR3 fetch
                                 if (!read_tx_active) begin
                                     read_tx_buf    <= sdram_read_buffer;
