@@ -33,6 +33,11 @@ module host_protocol_tb;
     wire write_done;
     reg [63:0] read_buffer = 0;
     reg busy = 0, accept = 0, stall_sdram = 0;
+    reg sd_dma_busy = 0;
+    wire emulation_mode, sd_ram_accept;
+    wire [23:0] cfg_sd_sectors;
+    wire cfg_sd_readonly, cfg_sd_hs_enable, cfg_sd_fall_launch;
+    reg [1:0] sd_ram_cmd = 0;
     integer busy_cycles = 0, accepted_writes = 0;
     reg [63:0] memory [0:255];
 
@@ -46,7 +51,7 @@ module host_protocol_tb;
     integer log_head = 0, log_tail = 0;
     wire log_available = log_head != log_tail;
 
-    glue dut(.clk(clk), .reset(reset), .rxd_strobe(uart_strobe), .rxd_data(uart_data),
+    glue #(.SD_SUPPORTED(1)) dut(.clk(clk), .reset(reset), .rxd_strobe(uart_strobe), .rxd_data(uart_data),
         .txd_ready(uart_tx_ready), .txd_strobe(uart_tx_strobe), .txd_data(uart_tx_data),
         .ft_bus_reset(ft_bus_reset),
         .ft_rx_data_available(ft_available), .ft_rx_data(ft_queue[ft_head % FT_Q_SIZE]),
@@ -71,7 +76,12 @@ module host_protocol_tb;
         .log_addr_valid_sync(log_addr_valid), .log_addr_sync(log_addr),
         .spi_active_sync(spi_active),
         .prefetch_underrun(prefetch_underrun_in), .prefetch_thin(prefetch_thin_in),
-        .redirect_active(redirect_active), .redirect_base(redirect_base));
+        .redirect_active(redirect_active), .redirect_base(redirect_base),
+        .emulation_mode(emulation_mode), .sd_dma_busy(sd_dma_busy),
+        .cfg_sd_sectors(cfg_sd_sectors), .cfg_sd_readonly(cfg_sd_readonly),
+        .cfg_sd_hs_enable(cfg_sd_hs_enable), .cfg_sd_fall_launch(cfg_sd_fall_launch),
+        .sd_ram_cmd(sd_ram_cmd), .sd_ram_addr(26'd32), .sd_ram_data(64'h0123456789abcdef),
+        .sd_ram_inhibit(1'b0), .sd_ram_accept(sd_ram_accept));
 
     // SDRAM model: 256 bursts of row 0, bank 0; everything else is ignored.
     always @(posedge clk) begin
@@ -193,7 +203,7 @@ module host_protocol_tb;
         expect_reply(ft_replies, 8'h01, "FT245 TOCTOU SET across a UART byte");
         if (dut.host_i.trap_replace[1] !== 24'h005600)
             $fatal(1, "UART byte leaked into the FT245 command");
-        expect_reply(uart_replies, 8'h09, "queued UART VERSION");
+        expect_reply(uart_replies, 8'h0A, "queued UART VERSION");
 
         // Wait for the program, then stop emulation for SDRAM commands.
         while (dut.spi_writing) tick(1);
@@ -255,7 +265,7 @@ module host_protocol_tb;
             expect_quiet(ft_replies, "RAMWRITE final ACK while TX stalled");
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h01, "prefilled stalled RAMWRITE ACK");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after RAMWRITE");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after RAMWRITE");
             if (memory[16] !== 64'h1716151413121110 ||
                 memory[17] !== 64'h1f1e1d1c1b1a1918 ||
                 memory[18] !== 64'h2726252423222120)
@@ -292,7 +302,7 @@ module host_protocol_tb;
             while (access != 0 || busy) tick(1);
             ft_bus_reset = 1; tick(2); ft_bus_reset = 0;
             ft_push_now(8'h30);
-            expect_reply(ft_replies, 8'h09, "VERSION after USB reset at RAMWRITE retirement");
+            expect_reply(ft_replies, 8'h0A, "VERSION after USB reset at RAMWRITE retirement");
             if (accepted_writes != writes_before + 3 || memory[34] !== RETIRING)
                 $fatal(1, "USB reset lost or duplicated the retiring write");
 
@@ -301,7 +311,7 @@ module host_protocol_tb;
             uart_data = 8'h30; uart_strobe = 1; tick(1); uart_strobe = 0;
             while (!dut.host_i.rxd_strobe_buf) tick(1);
             ft_bus_reset = 1; tick(2); ft_bus_reset = 0;
-            expect_reply(uart_replies, 8'h09, "UART VERSION concurrent with USB reset");
+            expect_reply(uart_replies, 8'h0A, "UART VERSION concurrent with USB reset");
             expect_quiet(ft_replies, "USB reset must not redirect UART VERSION");
         end
 
@@ -313,13 +323,13 @@ module host_protocol_tb;
             ft_push_now(8'h31); ft_push_now(0); ft_push_now(0); ft_push_now(8'h05);
             ft_push_now(0); ft_push_now(0);
             ft_push_now(8'h30); // pipelined VERSION
-            expect_reply(ft_replies, 8'h09, "zero-length RAMREAD emits no data before VERSION");
+            expect_reply(ft_replies, 8'h0A, "zero-length RAMREAD emits no data before VERSION");
 
             ft_push_now(8'h32); ft_push_now(0); ft_push_now(0); ft_push_now(8'h05);
             ft_push_now(0); ft_push_now(0);
             ft_push_now(8'h30); // pipelined VERSION
             expect_reply(ft_replies, 8'h02, "zero-length RAMWRITE rejected");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after zero-length RAMWRITE");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after zero-length RAMWRITE");
             if (memory[5] !== mem5_before) $fatal(1, "zero-length RAMWRITE modified SDRAM");
         end
 
@@ -333,7 +343,7 @@ module host_protocol_tb;
             ft_push_now(8'h39); ft_push_now(8'h99);
             ft_push_now(8'h30); // pipelined VERSION
             expect_reply(ft_replies, 8'h02, "unknown TOCTOU subcommand rejected");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after unknown TOCTOU");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after unknown TOCTOU");
             if (dut.host_i.trap_start[2] !== start2_before ||
                 dut.host_i.trap_mask[2]  !== mask2_before ||
                 dut.host_i.trap_replace[2] !== repl2_before)
@@ -363,7 +373,7 @@ module host_protocol_tb;
             end
             ft_push_now(8'h30);
             expect_reply(ft_replies, 8'h01, "CHIPCONFIG 128-byte SFDP with stall");
-            expect_reply(ft_replies, 8'h09, "VERSION after 128-byte CHIPCONFIG");
+            expect_reply(ft_replies, 8'h0A, "VERSION after 128-byte CHIPCONFIG");
             if (cfg_jedec_id !== 24'h1740ef)
                 $fatal(1, "valid CHIPCONFIG JEDEC %h", cfg_jedec_id);
             sfdp_raddr = 7'd0; tick(2);
@@ -383,7 +393,7 @@ module host_protocol_tb;
                     ft_push_now(i[0] ? 8'h30 : 8'h37);
                 ft_push_now(8'h30); // pipelined VERSION after frame
                 expect_reply(ft_replies, 8'h02, "malformed CHIPCONFIG rejected");
-                expect_reply(ft_replies, 8'h09, "VERSION after malformed CHIPCONFIG");
+                expect_reply(ft_replies, 8'h0A, "VERSION after malformed CHIPCONFIG");
                 if (cfg_jedec_id !== 24'h1740ef)
                     $fatal(1, "malformed CHIPCONFIG (%0d) overwrote JEDEC to %h",
                            bad_lens[k], cfg_jedec_id);
@@ -425,7 +435,7 @@ module host_protocol_tb;
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h01, "CHIPPROFILE accepted after TX stall");
             if (!cfg_profile_valid) $fatal(1, "CHIPPROFILE did not publish valid profile");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after CHIPPROFILE");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after CHIPPROFILE");
         end
 
         // 12. Immediate replies and PREFETCH read-and-clear are retained while
@@ -454,7 +464,7 @@ module host_protocol_tb;
             expect_quiet(ft_replies, "FT245 replies while TX stalled");
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h82, "FT245 PREFETCH retained thin reply");
-            expect_reply(ft_replies, 8'h09, "FT245 VERSION after TX stall");
+            expect_reply(ft_replies, 8'h0A, "FT245 VERSION after TX stall");
             expect_reply(ft_replies, 8'h02, "FT245 STATUS after TX stall");
             expect_quiet(uart_replies, "no UART leak from FT245 stalled replies");
         end
@@ -472,7 +482,7 @@ module host_protocol_tb;
             tick(12);
             if (running) $fatal(1, "early UART START enabled SPI before pp_init_done");
             ft_byte(8'h30); ft_byte(8'h36);
-            expect_reply(ft_replies, 8'h09, "FT245 VERSION while UART START deferred");
+            expect_reply(ft_replies, 8'h0A, "FT245 VERSION while UART START deferred");
             expect_reply(ft_replies, 8'h02, "FT245 STATUS=stopped while UART START deferred");
             while (!running) tick(1);
             tick(20);
@@ -492,12 +502,12 @@ module host_protocol_tb;
             if (running) $fatal(1, "early FT245 START enabled SPI before pp_init_done");
             @(negedge clk); uart_data = 8'h30; uart_strobe = 1;
             @(negedge clk); uart_strobe = 0;
-            expect_reply(uart_replies, 8'h09, "UART VERSION while FT245 START deferred");
+            expect_reply(uart_replies, 8'h0A, "UART VERSION while FT245 START deferred");
             while (!running) tick(1);
             tick(20);
             expect_quiet(ft_replies, "deferred FT245 START while FT245 TX stalled");
             uart_byte(8'h30);
-            expect_reply(uart_replies, 8'h09, "UART VERSION after pp_init_done");
+            expect_reply(uart_replies, 8'h0A, "UART VERSION after pp_init_done");
             expect_quiet(uart_replies, "UART must not receive FT245 deferred START ACK");
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h01, "FT245 deferred START ACK after unstall");
@@ -509,6 +519,44 @@ module host_protocol_tb;
             expect_quiet(ft_replies, "FT245 STOP ACK while TX stalled");
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h01, "FT245 STOP ACK after unstall");
+        end
+
+        // An early SD START must not ACK before STATUS can report running.
+        // While SD owns DRAM, only its outstanding access may be granted;
+        // STOP must wait for that owner before handing RAM back to the tool.
+        begin
+            reset = 1; tick(4); reset = 0;
+            ft_byte(8'h3d); ft_byte(8'h01);
+            expect_reply(ft_replies, 8'h02, "select SD");
+            if (!emulation_mode) $fatal(1, "MODE SD did not take effect");
+            ft_byte(8'h3e); ft_byte(0); ft_byte(8'h04); ft_byte(0); ft_byte(8'h07);
+            expect_reply(ft_replies, 8'h01, "SDCONFIG while stopped");
+            if ({cfg_sd_sectors, cfg_sd_fall_launch, cfg_sd_hs_enable, cfg_sd_readonly} !==
+                {24'd1024, 3'b111}) $fatal(1, "SDCONFIG did not reach core");
+            ft_byte(8'h34); tick(16);
+            if (running) $fatal(1, "SD test missed initialization window");
+            expect_quiet(ft_replies, "SD START before page-buffer init");
+            expect_reply(ft_replies, 8'h01, "SD START after init");
+            ft_byte(8'h36); expect_reply(ft_replies, 8'h01, "SD STATUS running after START");
+            ft_byte(8'h3d); ft_byte(0);
+            expect_reply(ft_replies, 8'h03, "reject MODE NOR while SD runs");
+
+            stall_sdram = 1;
+            sd_dma_busy = 1;
+            sd_ram_cmd = 2'd2;
+            ft_byte(8'h35); tick(20);
+            expect_quiet(ft_replies, "SD STOP with pending DMA");
+            if (running || access != 2'd2 || access_addr != 26'd32)
+                $fatal(1, "STOP did not preserve the pending SD RAM request");
+            stall_sdram = 0;
+            while (!sd_ram_accept) tick(1);
+            sd_ram_cmd = 0;
+            while (busy) tick(1);
+            sd_dma_busy = 0;
+            expect_reply(ft_replies, 8'h01, "SD STOP after DMA");
+            if (memory[8] !== 64'h0123456789abcdef) $fatal(1, "SD write did not drain");
+            ft_byte(8'h3d); ft_byte(0);
+            expect_reply(ft_replies, 8'h01, "select NOR after SD STOP");
         end
 
         // 14. Directed CMD_LOGPOLL: empty terminator, 0xA0/0xA5 escaping,
@@ -578,7 +626,7 @@ module host_protocol_tb;
                 $fatal(1, "LOGPOLL1+VERSION got %0d bytes, expected %0d", ft_replies.size(), expected_len);
             for (idx = 0; idx < want_poll1.size(); idx++)
                 expect_reply(ft_replies, want_poll1[idx], "LOGPOLL1 byte");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after LOGPOLL1");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after LOGPOLL1");
             if ((log_tail - log_head) != 5)
                 $fatal(1, "LOGPOLL1 left %0d bytes in FIFO, expected 5", log_tail - log_head);
 

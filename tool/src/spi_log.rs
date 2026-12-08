@@ -3,7 +3,7 @@
 //! Shared by the CLI `monitor` command and the browser UI so both show the
 //! same opcode names, packet decoding and double-read (TOCTOU) detection.
 
-use crate::protocol::{LOG_ADDR, LOG_CMD, LOG_END, LOG_LOST, LOG_TRAP};
+use crate::protocol::{LOG_ADDR, LOG_CMD, LOG_END, LOG_LOST, LOG_SD_CMD, LOG_TRAP};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -81,9 +81,22 @@ pub fn is_read_opcode(opcode: u8) -> bool {
 pub enum LogEvent {
     Command(u8),
     Address(u32),
-    End { bytes: u32 },
-    Trap { index: u8, address: u32 },
-    Lost { events: u16 },
+    End {
+        bytes: u32,
+    },
+    Trap {
+        index: u8,
+        address: u32,
+    },
+    Lost {
+        events: u16,
+    },
+    SdCommand {
+        is_acmd: bool,
+        crc_error: bool,
+        cmd: u8,
+        arg: u32,
+    },
 }
 
 /// Reassembles log packets from arbitrarily split poll responses.
@@ -127,8 +140,18 @@ impl LogDecoder {
                     }),
                     3,
                 ),
+                // type(1) + {is_acmd, crc_error, cmd[5:0]}(1) + arg(4)
+                LOG_SD_CMD if packet.len() >= 6 => (
+                    Some(LogEvent::SdCommand {
+                        is_acmd: (packet[1] & 0x80) != 0,
+                        crc_error: (packet[1] & 0x40) != 0,
+                        cmd: packet[1] & 0x3F,
+                        arg: u32::from_be_bytes([packet[2], packet[3], packet[4], packet[5]]),
+                    }),
+                    6,
+                ),
                 // Known packet type but incomplete: wait for more data.
-                LOG_CMD | LOG_ADDR | LOG_END | LOG_TRAP | LOG_LOST => break,
+                LOG_CMD | LOG_ADDR | LOG_END | LOG_TRAP | LOG_LOST | LOG_SD_CMD => break,
                 // Unknown byte: resynchronize on the next one.
                 _ => (None, 1),
             };
@@ -245,6 +268,26 @@ impl ActivityLog {
                     "  !! TOCTOU TRAP #{index} FIRED at 0x{address:06X} -- serving replacement data"
                 );
             }
+            LogEvent::SdCommand {
+                is_acmd,
+                crc_error,
+                cmd,
+                arg,
+            } => {
+                self.close_line(out);
+                self.txn_count += 1;
+                let prefix = if is_acmd { "ACMD" } else { "CMD" };
+                let info = if crc_error {
+                    "  CRC ERROR (ignored)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "{:<6} SD {:<4}{:<11} 0x{arg:08X}{info}",
+                    self.txn_count, prefix, cmd
+                );
+            }
         }
     }
 }
@@ -288,13 +331,27 @@ mod tests {
     fn decoder_skips_unknown_markers_in_a1_af_range() {
         let mut decoder = LogDecoder::default();
         assert_eq!(
-            decoder.feed(&[0xA5, 0xA7, 0xA8, 0xAF, LOG_CMD, 0x9F]),
+            decoder.feed(&[0xA5, 0xA8, 0xA9, 0xAF, LOG_CMD, 0x9F]),
             [LogEvent::Command(0x9F)]
         );
         assert_eq!(decoder.feed(&[0xA5, 0xAA, LOG_CMD]), []);
         assert_eq!(
             decoder.feed(&[0x03, 0xAC, LOG_END, 0x00, 0x00, 0x04]),
             [LogEvent::Command(0x03), LogEvent::End { bytes: 4 }]
+        );
+    }
+
+    #[test]
+    fn decoder_handles_sd_cmd_packets() {
+        let mut decoder = LogDecoder::default();
+        assert_eq!(
+            decoder.feed(&[LOG_SD_CMD, 0x91, 0x00, 0x00, 0x12, 0x34]),
+            [LogEvent::SdCommand {
+                is_acmd: true,
+                crc_error: false,
+                cmd: 17,
+                arg: 0x0000_1234
+            }]
         );
     }
 

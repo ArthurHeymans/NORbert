@@ -559,6 +559,13 @@ module top(
         .trap_notify_index(trap_notify_index),
         .trap_notify_addr(trap_notify_addr),
 
+        .sd_enable(1'b0),
+        .sd_log_cmd_toggle(1'b0),
+        .sd_log_is_acmd(1'b0),
+        .sd_log_crc_err(1'b0),
+        .sd_log_cmd_idx(6'd0),
+        .sd_log_cmd_arg(32'd0),
+
         .out_data_available(log_fifo_data_available),
         .out_read_data(log_fifo_read_data),
         .out_read_strobe(log_fifo_read_strobe)
@@ -687,6 +694,18 @@ module top(
         .trap_notify_strobe(trap_notify_strobe),
         .trap_notify_index(trap_notify_index),
         .trap_notify_addr(trap_notify_addr),
+
+        .emulation_mode(),
+        .cfg_sd_sectors(),
+        .cfg_sd_readonly(),
+        .cfg_sd_hs_enable(),
+        .cfg_sd_fall_launch(),
+        .sd_dma_busy(1'b0),
+        .sd_ram_cmd(2'b00),
+        .sd_ram_addr(26'd0),
+        .sd_ram_data(64'd0),
+        .sd_ram_inhibit(1'b0),
+        .sd_ram_accept(),
 
         .led(led_out)
     );

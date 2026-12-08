@@ -80,6 +80,7 @@ pub(crate) struct ProtocolCapabilities {
     pub(crate) activity_log: bool,
     pub(crate) toctou: bool,
     pub(crate) prefetch_diagnostics: bool,
+    pub(crate) sd_card: bool,
 }
 
 impl ProtocolCapabilities {
@@ -96,8 +97,15 @@ impl ProtocolCapabilities {
             activity_log: supports_activity_log(version),
             toctou: supports_toctou(version),
             prefetch_diagnostics: supports_prefetch_diagnostics(version),
+            sd_card: supports_sd_card(version),
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EmulationMode {
+    Nor,
+    Sd,
 }
 
 #[cfg_attr(feature = "cli", allow(dead_code))]
@@ -634,6 +642,65 @@ impl FlashDevice {
         Ok(PrefetchFaults::from_reply(reply))
     }
 
+    pub(crate) async fn get_mode(&mut self) -> Result<EmulationMode> {
+        self.require_capability("SD card mode", |c| c.sd_card)
+            .await?;
+        self.transport
+            .write_all(ControlRequest::mode(MODE_QUERY).as_bytes())
+            .await?;
+        match self.read_ack("mode query").await? {
+            MODE_REPLY_NOR => Ok(EmulationMode::Nor),
+            MODE_REPLY_SD => Ok(EmulationMode::Sd),
+            other => bail!("mode query: unexpected response 0x{other:02x}"),
+        }
+    }
+
+    pub(crate) async fn set_mode(&mut self, mode: EmulationMode) -> Result<EmulationMode> {
+        self.require_capability("SD card mode", |c| c.sd_card)
+            .await?;
+        let arg = match mode {
+            EmulationMode::Nor => MODE_NOR,
+            EmulationMode::Sd => MODE_SD,
+        };
+        self.transport
+            .write_all(ControlRequest::mode(arg).as_bytes())
+            .await?;
+        match self.read_ack("set mode").await? {
+            MODE_REPLY_NOR => Ok(EmulationMode::Nor),
+            MODE_REPLY_SD => Ok(EmulationMode::Sd),
+            MODE_REPLY_REJECT => {
+                bail!(
+                    "mode switch rejected (stop emulation first or SD not supported on this board)"
+                )
+            }
+            other => bail!("set mode: unexpected response 0x{other:02x}"),
+        }
+    }
+
+    pub(crate) async fn configure_sd(
+        &mut self,
+        sectors: u32,
+        readonly: bool,
+        hs_enable: bool,
+        fall_launch: bool,
+    ) -> Result<()> {
+        self.require_capability("SD card configuration", |c| c.sd_card)
+            .await?;
+        let req = SdConfigRequest::new(sectors, readonly, hs_enable, fall_launch).ok_or_else(|| {
+            anyhow::anyhow!(
+                "SD sector count {sectors} must be 0 (full RAM) or a multiple of {SD_SECTOR_GRANULARITY} in {SD_SECTOR_GRANULARITY}..={MAX_SD_SECTORS}"
+            )
+        })?;
+        self.transport.write_all(req.as_bytes()).await?;
+        match self.read_ack("SD config").await? {
+            0x01 => Ok(()),
+            0x02 => bail!(
+                "SD config rejected (unsupported on this board, invalid sector count, or emulation running)"
+            ),
+            other => bail!("SD config: unexpected response 0x{other:02x}"),
+        }
+    }
+
     pub(crate) async fn log_start(&mut self) -> Result<()> {
         self.require_capability("activity logging", |c| c.activity_log)
             .await?;
@@ -854,12 +921,12 @@ impl FlashDevice {
             return operation(self);
         }
 
-        eprintln!("Stopping SPI emulation...");
+        eprintln!("Stopping emulation...");
         self.stop_emulation()?;
         let value = operation(self)?;
         self.start_emulation()
-            .context("load completed, but SPI emulation could not be started")?;
-        eprintln!("SPI emulation started; target can now read the loaded data.");
+            .context("load completed, but emulation could not be started")?;
+        eprintln!("Emulation started; target can now read the loaded data.");
         Ok(value)
     }
 }
@@ -1118,7 +1185,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("load completed, but SPI emulation could not be started"));
+        assert!(error.contains("load completed, but emulation could not be started"));
         assert_eq!(
             writes
                 .borrow()

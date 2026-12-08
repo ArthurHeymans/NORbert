@@ -137,7 +137,7 @@ pub fn configured(name: &str) -> SpiFlashDevice<RtlMaster> {
 
 pub fn configured_profile(chip: FlashChip, p: &[u8; 128]) -> SpiFlashDevice<RtlMaster> {
     let mut master = RtlMaster::new();
-    assert_eq!(master.host(&[0x30]), [9]);
+    assert_eq!(master.host(&[0x30]), [10]);
     assert_eq!(master.host(&[0x35]), [1]);
     let bursts = chip.total_size / 8 - 1;
     assert_eq!(

@@ -5,8 +5,8 @@ use diagnostics::{cmd_ft_list, cmd_probe};
 use monitor::cmd_monitor;
 
 use crate::chip::{self, FlashChipExt};
-use crate::cli::{Cli, HoldState, ToctouAction};
-use crate::device::FlashDevice;
+use crate::cli::{Cli, CliMode, HoldState, ToctouAction};
+use crate::device::{EmulationMode, FlashDevice};
 #[cfg(feature = "ftdi")]
 use crate::device::{FT2232H_PID, FTDI_VID};
 use crate::protocol::*;
@@ -427,14 +427,14 @@ fn cmd_ports() -> Result<()> {
 fn cmd_start(cli: &Cli) -> Result<()> {
     let mut device = open_device(cli)?;
     device.start_emulation()?;
-    println!("SPI emulation started.");
+    println!("Emulation started.");
     Ok(())
 }
 
 fn cmd_stop(cli: &Cli) -> Result<()> {
     let mut device = open_device(cli)?;
     device.stop_emulation()?;
-    println!("SPI emulation stopped.");
+    println!("Emulation stopped.");
     Ok(())
 }
 
@@ -466,9 +466,57 @@ fn cmd_prefetch(cli: &Cli) -> Result<()> {
 fn cmd_status(cli: &Cli) -> Result<()> {
     let mut device = open_device(cli)?;
     let running = device.status()?;
+    println!("Emulation: {}", if running { "running" } else { "stopped" });
+    Ok(())
+}
+
+fn cmd_mode(cli: &Cli, mode: Option<CliMode>) -> Result<()> {
+    let mut device = open_device(cli)?;
+    let active = match mode {
+        None => device.get_mode()?,
+        Some(CliMode::Nor) => device.set_mode(EmulationMode::Nor)?,
+        Some(CliMode::Sd) => device.set_mode(EmulationMode::Sd)?,
+    };
     println!(
-        "SPI emulation: {}",
-        if running { "running" } else { "stopped" }
+        "Emulation mode: {}",
+        match active {
+            EmulationMode::Nor => "nor (SPI NOR flash)",
+            EmulationMode::Sd => "sd (4-bit native SD card)",
+        }
+    );
+    Ok(())
+}
+
+fn cmd_sd_config(
+    cli: &Cli,
+    sectors: u32,
+    readonly: bool,
+    hs: bool,
+    falling_launch: bool,
+) -> Result<()> {
+    let mut device = open_device(cli)?;
+    device.configure_sd(sectors, readonly, hs, falling_launch)?;
+    let capacity = if sectors == 0 {
+        "full RAM".to_string()
+    } else {
+        format!("{sectors} sectors ({} KiB)", (sectors as u64) / 2)
+    };
+    println!(
+        "SD config updated: {capacity}, {}, {}",
+        if readonly { "read-only" } else { "read-write" },
+        if hs {
+            "50 MHz High Speed offered"
+        } else {
+            "25 MHz Default Speed only"
+        }
+    );
+    println!(
+        "Default Speed output: {}",
+        if falling_launch {
+            "falling clock edge (SD specification)"
+        } else {
+            "rising clock edge"
+        }
     );
     Ok(())
 }
@@ -518,6 +566,13 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
         Commands::Stop => cmd_stop(cli),
         Commands::Status => cmd_status(cli),
         Commands::Prefetch => cmd_prefetch(cli),
+        Commands::Mode { mode } => cmd_mode(cli, *mode),
+        Commands::SdConfig {
+            sectors,
+            readonly,
+            hs,
+            falling_launch,
+        } => cmd_sd_config(cli, *sectors, *readonly, *hs, *falling_launch),
     }
 }
 
