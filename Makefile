@@ -263,6 +263,7 @@ webui-flash-20k: webui-bundle-20k
 test-soc: fw-build
 	@set -eu; build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
 	python3 -c 'data = open("fw/target/norbert20k-fw.bin","rb").read(); open("fw/target/norbert20k-fw.hex","w").write("".join(f"{b:02x}\n" for b in data))'; \
+	python3 tests/gen_sd_test_img.py fw/target/sd_test.hex; \
 	verilator --binary --timing -j 4 --top-module rv32_soc_tb -Isrc \
 		-Wno-CASEINCOMPLETE -Wno-PINMISSING -Wno-TIMESCALEMOD \
 		--Mdir "$$build/rv32_soc_tb" \

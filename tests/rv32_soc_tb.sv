@@ -29,18 +29,167 @@ module rv32_soc_tb;
     wire       eth_mdio;
     wire [3:0] soc_led;
 
-    // Behavioral Protocol 9 Port 0 responder (answers 0x30 CMD_VERSION -> 0x09)
+    // Behavioral Protocol 9 Port 0 responder (supports VERSION, START, STOP, STATUS,
+    // CHIPCONFIG, CHIPPROFILE, RAMWRITE, RAMREAD, HOLDCTL, LOGCTL)
     wire       p9_rxd_strobe, p9_txd_ready, p9_rxd_abort;
     wire [7:0] p9_rxd_data;
     reg        p9_txd_strobe = 1'b0;
     reg  [7:0] p9_txd_data   = 8'd0;
     integer    p9_exec_count = 0;
+
+    // SD/TF Card SPI signals
+    wire       sd_clk, sd_mosi, sd_cs_n;
+    reg        sd_miso  = 1'b1;
+    reg        sd_det_n = 1'b0; // Card inserted (active-low)
+
+    reg [7:0]  sim_ddr [0:4095];
+    reg [23:0] sim_jedec       = 24'd0;
+    reg        sim_profile_ok  = 1'b0;
+    reg        sim_spi_running = 1'b0;
+    integer    sim_p9_state    = 0;
+    integer    sim_p9_rem      = 0;
+    integer    sim_p9_idx      = 0;
+    reg [7:0]  sim_p9_hdr [0:7];
+    reg [23:0] sim_p9_addr     = 24'd0;
+    integer    sim_p9_rd_rem   = 0;
+    integer    sim_p9_rd_addr  = 0;
+
+    integer di;
+    initial begin
+        for (di = 0; di < 4096; di = di + 1)
+            sim_ddr[di] = 8'h00;
+    end
+
     always @(posedge clk) begin
         p9_txd_strobe <= 1'b0;
-        if (!reset && p9_rxd_strobe && p9_rxd_data == 8'h30) begin
-            p9_txd_strobe <= 1'b1;
-            p9_txd_data   <= 8'h09;
-            p9_exec_count <= p9_exec_count + 1;
+        if (reset || p9_rxd_abort) begin
+            sim_p9_state  <= 0;
+            sim_p9_rem    <= 0;
+            sim_p9_idx    <= 0;
+            sim_p9_rd_rem <= 0;
+        end else if (sim_p9_rd_rem > 0) begin
+            p9_txd_strobe  <= 1'b1;
+            p9_txd_data    <= sim_ddr[sim_p9_rd_addr[11:0]];
+            sim_p9_rd_addr <= sim_p9_rd_addr + 1;
+            sim_p9_rd_rem  <= sim_p9_rd_rem - 1;
+        end else if (p9_rxd_strobe) begin
+            case (sim_p9_state)
+                0: begin // Opcode
+                    case (p9_rxd_data)
+                        8'h30: begin // CMD_VERSION
+                            p9_txd_strobe <= 1'b1;
+                            p9_txd_data   <= 8'h09;
+                            p9_exec_count <= p9_exec_count + 1;
+                        end
+                        8'h34: begin // CMD_START
+                            sim_spi_running <= 1'b1;
+                            p9_txd_strobe   <= 1'b1;
+                            p9_txd_data     <= 8'h01;
+                        end
+                        8'h35: begin // CMD_STOP
+                            sim_spi_running <= 1'b0;
+                            p9_txd_strobe   <= 1'b1;
+                            p9_txd_data     <= 8'h01;
+                        end
+                        8'h36: begin // CMD_STATUS
+                            p9_txd_strobe <= 1'b1;
+                            p9_txd_data   <= sim_spi_running ? 8'h01 : 8'h02;
+                        end
+                        8'h37, 8'h38: begin // CMD_HOLDCTL, CMD_LOGCTL (1B arg)
+                            sim_p9_state <= 10;
+                        end
+                        8'h33: begin // CMD_CHIPCONFIG (8B header + sfdp)
+                            sim_p9_state <= 1;
+                            sim_p9_idx   <= 0;
+                        end
+                        8'h3C: begin // CMD_CHIPPROFILE (128B)
+                            sim_p9_state <= 3;
+                            sim_p9_rem   <= 128;
+                        end
+                        8'h32: begin // CMD_RAMWRITE (5B header + payload)
+                            sim_p9_state <= 4;
+                            sim_p9_idx   <= 0;
+                        end
+                        8'h31: begin // CMD_RAMREAD (5B header)
+                            sim_p9_state <= 6;
+                            sim_p9_idx   <= 0;
+                        end
+                        default: ;
+                    endcase
+                end
+                1: begin // CHIPCONFIG header (8 bytes)
+                    sim_p9_hdr[sim_p9_idx] <= p9_rxd_data;
+                    if (sim_p9_idx == 7) begin
+                        sim_jedec <= {sim_p9_hdr[0], sim_p9_hdr[1], sim_p9_hdr[2]};
+                        if (p9_rxd_data == 8'd0) begin
+                            p9_txd_strobe <= 1'b1;
+                            p9_txd_data   <= 8'h01;
+                            sim_p9_state  <= 0;
+                        end else begin
+                            sim_p9_rem   <= {24'd0, p9_rxd_data};
+                            sim_p9_state <= 2;
+                        end
+                    end else begin
+                        sim_p9_idx <= sim_p9_idx + 1;
+                    end
+                end
+                2: begin // CHIPCONFIG SFDP payload
+                    if (sim_p9_rem == 1) begin
+                        p9_txd_strobe <= 1'b1;
+                        p9_txd_data   <= 8'h01;
+                        sim_p9_state  <= 0;
+                    end else begin
+                        sim_p9_rem <= sim_p9_rem - 1;
+                    end
+                end
+                3: begin // CHIPPROFILE 128B payload
+                    if (sim_p9_rem == 1) begin
+                        sim_profile_ok <= 1'b1;
+                        p9_txd_strobe  <= 1'b1;
+                        p9_txd_data    <= 8'h01;
+                        sim_p9_state   <= 0;
+                    end else begin
+                        sim_p9_rem <= sim_p9_rem - 1;
+                    end
+                end
+                4: begin // RAMWRITE 5B header
+                    sim_p9_hdr[sim_p9_idx] <= p9_rxd_data;
+                    if (sim_p9_idx == 4) begin
+                        sim_p9_addr  <= ({sim_p9_hdr[0], sim_p9_hdr[1], sim_p9_hdr[2]} << 3);
+                        sim_p9_rem   <= ({16'd0, sim_p9_hdr[3], p9_rxd_data} << 3);
+                        sim_p9_state <= 5;
+                    end else begin
+                        sim_p9_idx <= sim_p9_idx + 1;
+                    end
+                end
+                5: begin // RAMWRITE payload bytes
+                    sim_ddr[sim_p9_addr[11:0]] <= p9_rxd_data;
+                    sim_p9_addr <= sim_p9_addr + 24'd1;
+                    if (sim_p9_rem == 1) begin
+                        p9_txd_strobe <= 1'b1;
+                        p9_txd_data   <= 8'h01;
+                        sim_p9_state  <= 0;
+                    end else begin
+                        sim_p9_rem <= sim_p9_rem - 1;
+                    end
+                end
+                6: begin // RAMREAD 5B header
+                    sim_p9_hdr[sim_p9_idx] <= p9_rxd_data;
+                    if (sim_p9_idx == 4) begin
+                        sim_p9_rd_addr <= ({8'd0, sim_p9_hdr[0], sim_p9_hdr[1], sim_p9_hdr[2]} << 3);
+                        sim_p9_rd_rem  <= ({16'd0, sim_p9_hdr[3], p9_rxd_data} << 3);
+                        sim_p9_state   <= 0;
+                    end else begin
+                        sim_p9_idx <= sim_p9_idx + 1;
+                    end
+                end
+                10: begin // 1B control arg
+                    p9_txd_strobe <= 1'b1;
+                    p9_txd_data   <= 8'h01;
+                    sim_p9_state  <= 0;
+                end
+                default: sim_p9_state <= 0;
+            endcase
         end
     end
 
@@ -73,8 +222,191 @@ module rv32_soc_tb;
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data),
         .ddr_status(3'b111),
+        .sd_clk(sd_clk),
+        .sd_mosi(sd_mosi),
+        .sd_miso(sd_miso),
+        .sd_cs_n(sd_cs_n),
+        .sd_det_n(sd_det_n),
         .soc_led(soc_led)
     );
+
+    // -------------------------------------------------------------------------
+    // Behavioral SPI SDHC Card Model (32 KiB backing store for FAT16 test image)
+    // -------------------------------------------------------------------------
+    reg [7:0] sd_mem [0:32767];
+    integer si;
+    initial begin
+        for (si = 0; si < 32768; si = si + 1)
+            sd_mem[si] = 8'h00;
+        $readmemh("fw/target/sd_test.hex", sd_mem);
+    end
+
+    reg [7:0]  sd_resp_buf [0:520];
+    integer    sd_resp_len = 0;
+    integer    sd_resp_pos = 0;
+    reg [7:0]  sd_cmd_buf [0:5];
+    integer    sd_cmd_idx  = 0;
+    reg        sd_in_cmd   = 1'b0;
+    reg        sd_app_next = 1'b0;
+    reg        sd_wr_wait  = 1'b0;
+    reg        sd_wr_data  = 1'b0;
+    integer    sd_wr_cnt   = 0;
+    reg [31:0] sd_wr_lba   = 32'd0;
+
+    reg [2:0]  sd_bit_cnt  = 3'd0;
+    reg [7:0]  sd_rx_sh    = 8'hFF;
+    reg [7:0]  sd_tx_byte  = 8'hFF;
+    reg [7:0]  sd_next_tx  = 8'hFF;
+
+    task sd_handle_byte(input [7:0] rx_b);
+        reg [5:0] cmd;
+        reg [31:0] arg;
+        integer k;
+        begin
+            if (sd_wr_data) begin
+                if (sd_wr_cnt < 512) begin
+                    if (sd_wr_lba < 32'd64)
+                        sd_mem[{sd_wr_lba[5:0], sd_wr_cnt[8:0]}] = rx_b;
+                end
+                sd_wr_cnt = sd_wr_cnt + 1;
+                if (sd_wr_cnt == 514) begin // 512 data + 2 CRC
+                    sd_wr_data     = 1'b0;
+                    sd_resp_buf[0] = 8'h05; // Data Accepted
+                    sd_resp_buf[1] = 8'hFF; // Ready
+                    sd_resp_len    = 2;
+                    sd_resp_pos    = 0;
+                end
+            end else if (sd_wr_wait) begin
+                if (rx_b == 8'hFE) begin
+                    sd_wr_wait = 1'b0;
+                    sd_wr_data = 1'b1;
+                    sd_wr_cnt  = 0;
+                end
+            end else if (!sd_in_cmd) begin
+                if (rx_b[7:6] == 2'b01) begin
+                    sd_in_cmd     = 1'b1;
+                    sd_cmd_buf[0] = rx_b;
+                    sd_cmd_idx    = 1;
+                end
+            end else begin
+                sd_cmd_buf[sd_cmd_idx] = rx_b;
+                sd_cmd_idx = sd_cmd_idx + 1;
+                if (sd_cmd_idx == 6) begin
+                    sd_in_cmd  = 1'b0;
+                    sd_cmd_idx = 0;
+                    cmd = sd_cmd_buf[0][5:0];
+                    arg = {sd_cmd_buf[1], sd_cmd_buf[2], sd_cmd_buf[3], sd_cmd_buf[4]};
+                    sd_resp_pos = 0;
+                    sd_resp_len = 0;
+                    if (sd_app_next && cmd == 6'd41) begin
+                        sd_app_next    = 1'b0;
+                        sd_resp_buf[0] = 8'h00; // Ready
+                        sd_resp_len    = 1;
+                    end else begin
+                        sd_app_next = 1'b0;
+                        case (cmd)
+                            6'd0: begin // CMD0
+                                sd_resp_buf[0] = 8'h01;
+                                sd_resp_len    = 1;
+                            end
+                            6'd8: begin // CMD8
+                                sd_resp_buf[0] = 8'h01;
+                                sd_resp_buf[1] = 8'h00;
+                                sd_resp_buf[2] = 8'h00;
+                                sd_resp_buf[3] = 8'h01;
+                                sd_resp_buf[4] = 8'hAA;
+                                sd_resp_len    = 5;
+                            end
+                            6'd55: begin // CMD55
+                                sd_app_next    = 1'b1;
+                                sd_resp_buf[0] = 8'h01;
+                                sd_resp_len    = 1;
+                            end
+                            6'd58: begin // CMD58 (OCR: SDHC CCS=1)
+                                sd_resp_buf[0] = 8'h00;
+                                sd_resp_buf[1] = 8'hC0;
+                                sd_resp_buf[2] = 8'hFF;
+                                sd_resp_buf[3] = 8'h80;
+                                sd_resp_buf[4] = 8'h00;
+                                sd_resp_len    = 5;
+                            end
+                            6'd9: begin // CMD9 (CSD v2: c_size=7 -> 8192 blocks = 4 MiB)
+                                sd_resp_buf[0] = 8'h00;
+                                sd_resp_buf[1] = 8'hFE;
+                                for (k = 0; k < 16; k = k + 1)
+                                    sd_resp_buf[2 + k] = 8'h00;
+                                sd_resp_buf[2]  = 8'h40; // CSD v2.0
+                                sd_resp_buf[11] = 8'h07; // c_size = 7 -> 8192 blocks
+                                sd_resp_buf[18] = 8'hFF;
+                                sd_resp_buf[19] = 8'hFF;
+                                sd_resp_len     = 20;
+                            end
+                            6'd17: begin // CMD17 (READ_SINGLE_BLOCK)
+                                sd_resp_buf[0] = 8'h00;
+                                sd_resp_buf[1] = 8'hFE;
+                                for (k = 0; k < 512; k = k + 1)
+                                    sd_resp_buf[2 + k] = (arg < 32'd64) ? sd_mem[{arg[5:0], k[8:0]}] : 8'h00;
+                                sd_resp_buf[514] = 8'hFF;
+                                sd_resp_buf[515] = 8'hFF;
+                                sd_resp_len      = 516;
+                            end
+                            6'd24: begin // CMD24 (WRITE_SINGLE_BLOCK)
+                                sd_resp_buf[0] = 8'h00;
+                                sd_resp_len    = 1;
+                                sd_wr_wait     = 1'b1;
+                                sd_wr_lba      = arg;
+                            end
+                            default: begin
+                                sd_resp_buf[0] = 8'h00;
+                                sd_resp_len    = 1;
+                            end
+                        endcase
+                    end
+                end
+            end
+        end
+    endtask
+
+    always @(posedge sd_clk or posedge sd_cs_n) begin
+        if (sd_cs_n) begin
+            sd_bit_cnt  <= 3'd0;
+            sd_rx_sh    <= 8'hFF;
+            sd_in_cmd   <= 1'b0;
+            sd_cmd_idx  <= 0;
+            sd_wr_wait  <= 1'b0;
+            sd_wr_data  <= 1'b0;
+            sd_resp_len <= 0;
+            sd_resp_pos <= 0;
+        end else begin
+            sd_rx_sh <= {sd_rx_sh[6:0], sd_mosi};
+            if (sd_bit_cnt == 3'd7) begin
+                sd_bit_cnt <= 3'd0;
+                sd_handle_byte({sd_rx_sh[6:0], sd_mosi});
+                if (sd_resp_pos < sd_resp_len) begin
+                    sd_next_tx  = sd_resp_buf[sd_resp_pos];
+                    sd_resp_pos = sd_resp_pos + 1;
+                end else begin
+                    sd_next_tx = 8'hFF;
+                end
+            end else begin
+                sd_bit_cnt <= sd_bit_cnt + 3'd1;
+            end
+        end
+    end
+
+    always @(negedge sd_clk or posedge sd_cs_n) begin
+        if (sd_cs_n) begin
+            sd_miso    <= 1'b1;
+            sd_tx_byte <= 8'hFF;
+            sd_next_tx <= 8'hFF;
+        end else if (sd_bit_cnt == 3'd0) begin
+            sd_miso    <= sd_next_tx[7];
+            sd_tx_byte <= {sd_next_tx[6:0], 1'b1};
+        end else begin
+            sd_miso    <= sd_tx_byte[7];
+            sd_tx_byte <= {sd_tx_byte[6:0], 1'b1};
+        end
+    end
 
     // -------------------------------------------------------------------------
     // Behavioral SPI NOR Flash Model (opcode 0x03 Read Data, 128 KiB @ 0x200000)
@@ -437,10 +769,12 @@ module rv32_soc_tb;
                     http_rx_len = http_rx_len + 1;
                 end
                 srv_seq = last_tcp_seq + last_tcp_plen + (last_tcp_flags[0] ? 32'd1 : 32'd0);
-                // Send ACK for received data (or FIN)
-                inject_tcp_frame(sport, cli_seq, srv_seq, 8'h10, "");
-                if (last_tcp_flags[0])
+                // Send ACK for received data, or FIN|ACK when closing so server socket doesn't idle in FinWait2
+                inject_tcp_frame(sport, cli_seq, srv_seq, last_tcp_flags[0] ? 8'h11 : 8'h10, "");
+                if (last_tcp_flags[0]) begin
+                    wait (tx_tcp_cnt > prev_cnt); // consume server's final ACK of our FIN
                     break;
+                end
             end
         end
     endtask
@@ -629,8 +963,48 @@ module rv32_soc_tb;
         $display("TB> HTTP GET /api/sys (live JSON telemetry via smoltcp)...");
         http_request(16'd40001, "GET /api/sys HTTP/1.1\r\nHost: 192.168.1.200\r\n\r\n");
         $display("TB> HTTP GET /api/sys received %0d bytes", http_rx_len);
-        if (!http_rx_contains("HTTP/1.1 200 OK") || !http_rx_contains("\"ip\":\"192.168.1.200\"") || !http_rx_contains("\"p9_ok\":1"))
+        if (!http_rx_contains("HTTP/1.1 200 OK") || !http_rx_contains("\"ip\":\"192.168.1.200\"") || !http_rx_contains("\"p9_ok\":1") || !http_rx_contains("\"sd_loaded\":true") || !http_rx_contains("\"sd_chip\":\"W25Q128JV\""))
             $fatal(1, "FAIL: HTTP GET /api/sys JSON mismatch");
+        #50000;
+
+        // Verify boot-time SD card defaults were applied on reset
+        $display("TB> Verifying boot-time SD defaults (JEDEC=0x%06x profile=%0d running=%0d)...", sim_jedec, sim_profile_ok, sim_spi_running);
+        if (sim_jedec !== 24'hEF4018 || !sim_profile_ok || !sim_spi_running)
+            $fatal(1, "FAIL: SD boot chip config/profile/autostart not applied");
+        begin
+            integer bi;
+            for (bi = 0; bi < 512; bi = bi + 1) begin
+                if (sim_ddr[256 + bi] !== ((bi[7:0]) ^ 8'hA5))
+                    $fatal(1, "FAIL: SD boot DDR3 mismatch at 0x%04x: got 0x%02x expected 0x%02x", 256 + bi, sim_ddr[256 + bi], ((bi[7:0]) ^ 8'hA5));
+            end
+        end
+
+        // Test live DDR3 -> SD save (/api/sd/save) and reload (/api/sd/load) round-trip
+        $display("TB> Testing POST /api/sd/save and POST /api/sd/load round-trip...");
+        begin
+            integer bi;
+            for (bi = 0; bi < 512; bi = bi + 1)
+                sim_ddr[256 + bi] = (bi[7:0]) ^ 8'h5A;
+        end
+        http_request(16'd40003, "POST /api/sd/save HTTP/1.1\r\nHost: 192.168.1.200\r\nContent-Length: 0\r\n\r\n");
+        if (!http_rx_contains("HTTP/1.1 200 OK") || !http_rx_contains("\"ok\":true") || !http_rx_contains("\"bytes\":512"))
+            $fatal(1, "FAIL: HTTP POST /api/sd/save failed");
+        #50000;
+        begin
+            integer bi;
+            for (bi = 0; bi < 512; bi = bi + 1)
+                sim_ddr[256 + bi] = 8'h00;
+        end
+        http_request(16'd40004, "POST /api/sd/load HTTP/1.1\r\nHost: 192.168.1.200\r\nContent-Length: 0\r\n\r\n");
+        if (!http_rx_contains("HTTP/1.1 200 OK") || !http_rx_contains("\"ok\":true") || !http_rx_contains("\"bytes\":512"))
+            $fatal(1, "FAIL: HTTP POST /api/sd/load failed");
+        begin
+            integer bi;
+            for (bi = 0; bi < 512; bi = bi + 1) begin
+                if (sim_ddr[256 + bi] !== ((bi[7:0]) ^ 8'h5A))
+                    $fatal(1, "FAIL: SD reload DDR3 mismatch at 0x%04x: got 0x%02x expected 0x%02x", 256 + bi, sim_ddr[256 + bi], ((bi[7:0]) ^ 8'h5A));
+            end
+        end
         #50000;
 
         $display("TB> WebSocket GET /ws -> Protocol 9 CMD_VERSION (0x30 -> 0x09)...");
@@ -707,7 +1081,7 @@ module rv32_soc_tb;
 
     // Safety timeout
     initial begin
-        #150_000_000; // 150 ms sim time
+        #250_000_000; // 250 ms sim time
         $fatal(1, "TIMEOUT: boot=%0d phy=%0d arp=%0d icmp=%0d p9=%0d stat=%0d",
                uart_boot_seen, uart_phy_seen, tx_arp_ok, tx_icmp_ok, tx_p9_ok, uart_stat_seen);
     end

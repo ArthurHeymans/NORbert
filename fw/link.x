@@ -50,4 +50,4 @@ SECTIONS
     }
 }
 
-ASSERT((_stack_top - _ebss) >= 4096, "Insufficient stack headroom in 16 KiB SRAM");
+ASSERT((_stack_top - _ebss) >= 6144, "Insufficient stack headroom in 16 KiB SRAM");
