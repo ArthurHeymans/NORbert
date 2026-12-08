@@ -203,13 +203,15 @@ VERILOG_20K_FILES := \
 	src/spi_prefetch.v \
 	src/spi_trx.v \
 	src/spi_program.v \
+	src/sd_card.v \
+	src/sd_cmd_rx.v \
 	src/sdram_client_mux.v \
 	src/host_protocol.v \
 	src/glue.v
 
 build-20k: $(BITSTREAM_20K)
 
-$(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangprimer20k.sdc
+$(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangprimer20k.sdc Makefile
 	mkdir -p $(BUILD_20K_DIR)
 	$(SILOOM) gowin \
 		$(if $(GW2A_DB),--db $(GW2A_DB)) \

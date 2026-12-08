@@ -75,6 +75,26 @@ IO_PORT "spi_power_pin" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
 IO_LOC  "spi_debug_pin" J16;
 IO_PORT "spi_debug_pin" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
 
+// 4-bit Native SD Card Emulation Interface (Dock PMOD J14, 3.3V Bank 3)
+//   Header rows: P6=CMD, T7=DAT1, P8=DAT3 (T9: Dock WS2812, leave free)
+//                T6=DAT0, R8=CLK,  T8=DAT2 (P9 spare)
+// Outputs use the weakest drive: the four DAT lines switch together into
+// cable capacitance, and 8 mA couples enough into CLK and the released CMD
+// line to break transfers on jumper wires.  Inputs use hysteresis for the
+// same reason.
+IO_LOC  "sd_clk_pin" R8;
+IO_PORT "sd_clk_pin" IO_TYPE=LVCMOS33 PULL_MODE=DOWN HYSTERESIS=HIGH;
+IO_LOC  "sd_cmd_pin" P6;
+IO_PORT "sd_cmd_pin" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=4 HYSTERESIS=HIGH;
+IO_LOC  "sd_dat_pin[0]" T6;
+IO_PORT "sd_dat_pin[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=4 HYSTERESIS=HIGH;
+IO_LOC  "sd_dat_pin[1]" T7;
+IO_PORT "sd_dat_pin[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=4 HYSTERESIS=HIGH;
+IO_LOC  "sd_dat_pin[2]" T8;
+IO_PORT "sd_dat_pin[2]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=4 HYSTERESIS=HIGH;
+IO_LOC  "sd_dat_pin[3]" P8;
+IO_PORT "sd_dat_pin[3]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=4 HYSTERESIS=HIGH;
+
 // DDR3-800 Interface (H5TQ1G63EFR, 1.5V SSTL15)
 IO_LOC  "DDR3_BA[2]" H5;
 IO_PORT "DDR3_BA[2]" IO_TYPE=SSTL15 PULL_MODE=NONE DRIVE=8 BANK_VCCIO=1.5;
@@ -167,3 +187,34 @@ IO_PORT "DDR3_DM[0]" IO_TYPE=SSTL15 PULL_MODE=NONE DRIVE=8 BANK_VCCIO=1.5;
 
 // Fix PLL location for deterministic DDR3 write/read leveling timing
 INS_LOC "pll_i/rpll_inst" PLL_L[0];
+
+// SD clock buffer.  R8 shares its IO cell with a global clock buffer.  Left
+// to the placer, that buffer site can be handed to another clock, which then
+// runs from the SD clock pad: the build still reports success and the board
+// no longer enumerates on USB.  Keep the SD clock on its own buffer.
+INS_LOC "sd_clk_bufg" R29C56;
+
+// SD pad registers.  The open flow cannot pack registers into the IO cells
+// of this family and has no I/O timing constraints, so the registers that
+// sample and drive each SD pin are pinned to the logic tile next to its pad.
+// That keeps clock-to-pad and pad-to-register delays short and equal across
+// pins from one build to the next.
+//   CMD  P6 (IOR53A), DAT0 T6 (IOR53B)
+INS_LOC "top.gen_sd_card.sd_card_i.tx_cmd_val$dff"    R53C55[0][A];
+INS_LOC "top.gen_sd_card.sd_card_i.cmd_out_neg$dff"   R53C55[1][A];
+INS_LOC "top.gen_sd_card.sd_card_i.tx_dat_val_0$dff"  R53C55[2][A];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_out_neg_0$dff" R53C55[1][B];
+INS_LOC "top.gen_sd_card.sd_card_i.cmd_in_r$dff"      R52C55[0][A];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_in_r_0$dff"    R52C55[0][B];
+INS_LOC "top.gen_sd_card.sd_card_i.cmd_in_f$dff"      R52C55[1][A];
+//   DAT1 T7 (IOR29A)
+INS_LOC "top.gen_sd_card.sd_card_i.tx_dat_val_1$dff"  R29C55[0][A];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_out_neg_1$dff" R29C55[1][A];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_in_r_1$dff"    R30C55[0][A];
+//   DAT2 T8 (IOR42B), DAT3 P8 (IOR42A)
+INS_LOC "top.gen_sd_card.sd_card_i.tx_dat_val_2$dff"  R42C55[0][A];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_out_neg_2$dff" R42C55[1][A];
+INS_LOC "top.gen_sd_card.sd_card_i.tx_dat_val_3$dff"  R42C55[2][A];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_out_neg_3$dff" R42C55[1][B];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_in_r_2$dff"    R41C55[0][A];
+INS_LOC "top.gen_sd_card.sd_card_i.dat_in_r_3$dff"    R41C55[0][B];
