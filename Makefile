@@ -245,7 +245,10 @@ test-20k:
 	vvp "$$build/ddr3_calib_tb"; \
 	iverilog -g2012 -I src -o "$$build/ulpi_usb2_tb" \
 		src/ulpi_usb2_bulk.v src/async_fifo.v tests/ulpi_usb2_tb.sv; \
-	vvp "$$build/ulpi_usb2_tb"
+	vvp "$$build/ulpi_usb2_tb"; \
+	iverilog -g2012 -I src -o "$$build/sd_card_tb" \
+		src/sd_card.v src/sd_cmd_rx.v tests/sd_card_tb.sv; \
+	vvp "$$build/sd_card_tb"
 
 clean:
 	rm -rf impl
