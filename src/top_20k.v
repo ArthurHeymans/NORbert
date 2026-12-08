@@ -34,6 +34,13 @@ module top #(
     output wire        flash_mosi,
     input  wire        flash_miso,
 
+    // Onboard TF/SD Card slot (SPI Mode 0 for RISC-V SoC)
+    output wire        sd_clk,
+    output wire        sd_mosi,
+    input  wire        sd_miso,
+    output wire        sd_cs_n,
+    input  wire        sd_det_n,
+
     // Onboard 10/100 RMII Ethernet PHY (Realtek RTL8201F on Dock)
     input  wire        eth_ref_clk,   // 50 MHz RMII reference clock from PHY (A9)
     input  wire        eth_crs_dv,
@@ -168,6 +175,13 @@ module top #(
     // 3. SPI Target I/O & Reset Gating
     // -------------------------------------------------------------------------
     wire spi_cs_in    = spi_cs_pin;
+    // Instantiate eth_ref_clk_bufg before spi_clk_bufg/ulpi_clk_bufg so siloom
+    // places it on X0Y27/BUFG0 (GB10/GB50 global clock spine to all RMII RX DFFs).
+    wire eth_ref_clk_g;
+    BUFG eth_ref_clk_bufg (
+        .I(eth_ref_clk),
+        .O(eth_ref_clk_g)
+    );
     wire spi_clk_in;
     BUFG spi_clk_bufg (
         .I(spi_clk_pin),
@@ -508,12 +522,6 @@ module top #(
     // -------------------------------------------------------------------------
     // 8. RISC-V SoC (RV32IM + SPI XIP I-Cache + RMII NIC + Debug UART)
     // -------------------------------------------------------------------------
-    wire eth_ref_clk_g;
-    BUFG eth_ref_clk_bufg (
-        .I(eth_ref_clk),
-        .O(eth_ref_clk_g)
-    );
-
     // Hold SoC in reset until shared PHY reset (ulpi_rst / F10) releases (registered to avoid async reset glitches)
     reg [1:0] phy_rst_rel_s = 2'b00;
     reg       soc_reset     = 1'b1;
@@ -559,6 +567,11 @@ module top #(
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data),
         .ddr_status({ddr_rc_done, ddr_wl_done, ddr_init_done}),
+        .sd_clk(sd_clk),
+        .sd_mosi(sd_mosi),
+        .sd_miso(sd_miso),
+        .sd_cs_n(sd_cs_n),
+        .sd_det_n(sd_det_n),
         .soc_led(soc_led)
     );
 

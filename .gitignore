@@ -3,6 +3,7 @@ impl/
 dist/
 tool/target/
 fw/target/
+sd-config/target/
 
 # Tool caches
 .direnv/
