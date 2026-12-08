@@ -54,13 +54,13 @@ module divide_by_n(
 endmodule
 
 // PWM generator
-module pwm(
+module pwm #(
+    parameter BITS = 8
+)(
     input wire clk,
     input wire [BITS-1:0] bright,
     output wire out
 );
-    parameter BITS = 8;
-
     reg [BITS-1:0] counter;
     assign out = counter < bright;
 
