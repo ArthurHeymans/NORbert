@@ -3,18 +3,29 @@
 use egui::Color32;
 use gloo_timers::future::TimeoutFuture;
 use js_sys::{Array, Function, Uint8Array};
+use norbert_sd_config::{
+    DEFAULT_IMAGE_FILENAME, SD_FLAG_AUTOSTART, SD_FLAG_FILL_REST, SD_FLAG_HAS_CHIPCONFIG,
+    SD_FLAG_HAS_CHIPPROFILE, SD_FLAG_HAS_IMAGE, SD_FLAG_HOLD, SdDefaultsConfig,
+};
 use spi_flash_tool::chip::{FlashChip, FlashChipExt};
 use spi_flash_tool::gowin::{self, FlashOptions, ProgramProgress};
+use spi_flash_tool::profile::{ChipProfile, ChipState};
+use spi_flash_tool::sfdp;
 use spi_flash_tool::spi_log::{ActivityLog, HEADER};
-use spi_flash_tool::{PrefetchFaults, WebFlashDevice, supports_chip_profile};
+use spi_flash_tool::{
+    PrefetchFaults, WebFlashDevice, capacity_erase_bursts, supports_chip_profile,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    Blob, BlobPropertyBag, File, HtmlAnchorElement, HtmlCanvasElement, HtmlInputElement, Url,
+    Blob, BlobPropertyBag, File, HtmlAnchorElement, HtmlCanvasElement, HtmlInputElement, Request,
+    RequestInit, Response, Url,
 };
+use zerocopy::IntoBytes;
+use zerocopy::little_endian::U32;
 
 #[derive(Default, PartialEq, Clone, Copy)]
 enum Panel {
@@ -55,6 +66,7 @@ struct SharedState {
     activity: ActivityLog,
     monitoring: bool,
     configured_chip: Option<Rc<FlashChip>>,
+    connected_ws_url: Option<String>,
 }
 
 impl Default for SharedState {
@@ -79,6 +91,7 @@ impl Default for SharedState {
             activity: ActivityLog::default(),
             monitoring: false,
             configured_chip: None,
+            connected_ws_url: None,
         }
     }
 }
@@ -113,6 +126,12 @@ struct NorbertWebApp {
     toctou_mask: String,
     toctou_replace: String,
     ws_url: String,
+    sd_image_name: String,
+    sd_offset: String,
+    sd_size: String,
+    sd_autostart: bool,
+    sd_hold: bool,
+    sd_fill_rest: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -173,7 +192,226 @@ impl NorbertWebApp {
             toctou_mask: "0xFFF000".to_owned(),
             toctou_replace: "0x101000".to_owned(),
             ws_url: default_ws_url(),
+            sd_image_name: DEFAULT_IMAGE_FILENAME.to_owned(),
+            sd_offset: "0x0".to_owned(),
+            sd_size: String::new(),
+            sd_autostart: true,
+            sd_hold: false,
+            sd_fill_rest: true,
         }
+    }
+
+    fn sd_http_base(&self) -> Result<String, String> {
+        let ws_url = self
+            .state
+            .borrow()
+            .connected_ws_url
+            .clone()
+            .ok_or_else(|| {
+                "SD card defaults require an Ethernet WebSocket connection".to_owned()
+            })?;
+        let trimmed = ws_url.trim().trim_end_matches('/');
+        let without_ws = trimmed.strip_suffix("/ws").unwrap_or(trimmed);
+        if let Some(rest) = without_ws.strip_prefix("wss://") {
+            Ok(format!("https://{rest}"))
+        } else if let Some(rest) = without_ws.strip_prefix("ws://") {
+            Ok(format!("http://{rest}"))
+        } else {
+            Err("Invalid WebSocket URL (expected ws:// or wss://)".to_owned())
+        }
+    }
+
+    fn sd_save(&self, ctx: &egui::Context) {
+        let offset = match parse_number(&self.sd_offset) {
+            Some(v) if (v & 7) == 0 => v,
+            Some(_) => {
+                set_error(
+                    &mut self.state.borrow_mut(),
+                    "SD image offset must be 8-byte aligned".to_owned(),
+                );
+                return;
+            }
+            None => {
+                set_error(
+                    &mut self.state.borrow_mut(),
+                    "Invalid SD image offset".to_owned(),
+                );
+                return;
+            }
+        };
+
+        let explicit_size = if self.sd_size.trim().is_empty() {
+            None
+        } else {
+            match parse_number(&self.sd_size) {
+                Some(v) => Some(v),
+                None => {
+                    set_error(
+                        &mut self.state.borrow_mut(),
+                        "Invalid SD image size".to_owned(),
+                    );
+                    return;
+                }
+            }
+        };
+
+        let mut cfg = SdDefaultsConfig::new();
+        cfg.image_offset = U32::new(offset);
+        cfg.set_image_filename(self.sd_image_name.trim());
+        cfg.set_flag(SD_FLAG_AUTOSTART, self.sd_autostart);
+        cfg.set_flag(SD_FLAG_HOLD, self.sd_hold);
+        cfg.set_flag(SD_FLAG_FILL_REST, self.sd_fill_rest);
+
+        let chip_opt = self.state.borrow().configured_chip.clone();
+
+        if let Some(chip) = chip_opt {
+            let profile = match ChipProfile::build(&chip, ChipState::default()) {
+                Ok(p) => p,
+                Err(e) => {
+                    set_error(
+                        &mut self.state.borrow_mut(),
+                        format!("SD save profile error: {e}"),
+                    );
+                    return;
+                }
+            };
+            let sfdp_bytes = match sfdp::generate_sfdp(&chip) {
+                Ok(s) if s.len() <= 128 => s,
+                Ok(s) => {
+                    set_error(
+                        &mut self.state.borrow_mut(),
+                        format!("SD save SFDP table too large ({} > 128 B)", s.len()),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    set_error(
+                        &mut self.state.borrow_mut(),
+                        format!("SD save SFDP error: {e}"),
+                    );
+                    return;
+                }
+            };
+            let Some(erase_bursts) = capacity_erase_bursts(chip.total_size) else {
+                set_error(
+                    &mut self.state.borrow_mut(),
+                    "Unsupported chip capacity for SD defaults".to_owned(),
+                );
+                return;
+            };
+            let mut jedec = [
+                chip.jedec_manufacturer,
+                (chip.jedec_device >> 8) as u8,
+                chip.jedec_device as u8,
+            ];
+            if profile.as_bytes()[11] & 64 != 0 {
+                jedec[1] = chip.jedec_device as u8;
+                jedec[2] = 0;
+            }
+            cfg.jedec_id = jedec;
+            cfg.addr_4byte = u8::from(chip.supports_4byte());
+            cfg.chip_erase_bursts = U32::new(erase_bursts);
+            cfg.chip_size = U32::new(chip.total_size);
+            cfg.sfdp_len = sfdp_bytes.len() as u8;
+            cfg.sfdp[..sfdp_bytes.len()].copy_from_slice(&sfdp_bytes);
+            cfg.profile.copy_from_slice(profile.as_bytes());
+            cfg.set_chip_name(&chip.name);
+            cfg.set_flag(SD_FLAG_HAS_CHIPCONFIG | SD_FLAG_HAS_CHIPPROFILE, true);
+
+            let img_size = explicit_size.unwrap_or_else(|| chip.total_size.saturating_sub(offset));
+            cfg.image_size = U32::new(img_size);
+            cfg.set_flag(SD_FLAG_HAS_IMAGE, img_size > 0);
+        } else if let Some(img_size) = explicit_size {
+            cfg.image_size = U32::new(img_size);
+            cfg.set_flag(SD_FLAG_HAS_IMAGE, img_size > 0);
+        } else {
+            set_error(
+                &mut self.state.borrow_mut(),
+                "Configure a chip or specify an image size before saving to SD".to_owned(),
+            );
+            return;
+        }
+        cfg.finalize_crc();
+        if let Err(e) = cfg.validate() {
+            set_error(
+                &mut self.state.borrow_mut(),
+                format!("Invalid SD defaults config: {e:?}"),
+            );
+            return;
+        }
+
+        let base = match self.sd_http_base() {
+            Ok(b) => b,
+            Err(e) => {
+                set_error(&mut self.state.borrow_mut(), e);
+                return;
+            }
+        };
+        let url = format!("{base}/api/sd/save");
+        let body_bytes = cfg.as_bytes().to_vec();
+        self.run_sd_http(
+            url,
+            Some(body_bytes),
+            "Saving defaults + DDR3 image to SD...",
+            false,
+            ctx,
+        );
+    }
+
+    fn sd_load(&self, ctx: &egui::Context) {
+        let base = match self.sd_http_base() {
+            Ok(b) => b,
+            Err(e) => {
+                set_error(&mut self.state.borrow_mut(), e);
+                return;
+            }
+        };
+        let url = format!("{base}/api/sd/load");
+        self.run_sd_http(url, None, "Reloading defaults from SD card...", true, ctx);
+    }
+
+    fn run_sd_http(
+        &self,
+        url: String,
+        body: Option<Vec<u8>>,
+        progress_msg: &'static str,
+        invalidate_device_state: bool,
+        ctx: &egui::Context,
+    ) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.busy {
+                return;
+            }
+            state.busy = true;
+            state.status = progress_msg.to_owned();
+            state.status_error = false;
+        }
+        let state = self.state.clone();
+        let ctx = ctx.clone();
+        spawn_local(async move {
+            let result = sd_http_post(&url, body.as_deref()).await;
+            {
+                let mut s = state.borrow_mut();
+                s.busy = false;
+                match result {
+                    Ok(msg) => {
+                        if invalidate_device_state {
+                            s.configured_chip = None;
+                            s.running = None;
+                            s.hold_enabled = None;
+                        }
+                        s.status = msg;
+                        s.status_error = false;
+                    }
+                    Err(err) => {
+                        s.status = err;
+                        s.status_error = true;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn connect(&self, kind: ConnectKind, ctx: &egui::Context) {
@@ -233,6 +471,10 @@ impl NorbertWebApp {
                             let mut shared = state.borrow_mut();
                             shared.device = Some(device);
                             shared.connection = ConnectionState::Connected;
+                            shared.connected_ws_url = match kind {
+                                ConnectKind::WebSocket => Some(ws_url.clone()),
+                                ConnectKind::Usb | ConnectKind::Serial => None,
+                            };
                             shared.version = Some(version);
                             shared.emulation_control = emulation_control;
                             shared.activity_log = activity_log;
@@ -1258,6 +1500,42 @@ impl NorbertWebApp {
                 }
             });
 
+            let is_websocket = self.state.borrow().connected_ws_url.is_some();
+            if is_websocket {
+                ui.add_space(16.0);
+                ui.separator();
+                ui.heading("SD Card Defaults (Applied on Reset)");
+                ui.horizontal(|ui| {
+                    ui.label("Image file:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sd_image_name).desired_width(110.0),
+                    );
+                    ui.label("Offset:");
+                    ui.add(egui::TextEdit::singleline(&mut self.sd_offset).desired_width(80.0));
+                    ui.label("Size (blank = chip):");
+                    ui.add(egui::TextEdit::singleline(&mut self.sd_size).desired_width(90.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.sd_autostart, "Autostart SPI");
+                    ui.checkbox(&mut self.sd_hold, "Assert #HOLD");
+                    ui.checkbox(&mut self.sd_fill_rest, "Fill rest with 0xFF");
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Save Current State to SD"))
+                        .clicked()
+                    {
+                        self.sd_save(ctx);
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Reload from SD"))
+                        .clicked()
+                    {
+                        self.sd_load(ctx);
+                    }
+                });
+            }
+
             ui.add_space(16.0);
             ui.separator();
             ui.heading("Memory");
@@ -1595,6 +1873,7 @@ fn clear_connection_state(state: &mut SharedState) {
     state.hold_enabled = None;
     state.prefetch_faults = None;
     state.configured_chip = None;
+    state.connected_ws_url = None;
     state.connection = ConnectionState::Disconnected;
 }
 
@@ -1674,6 +1953,40 @@ fn save_file(data: &[u8], filename: &str) {
         TimeoutFuture::new(1_000).await;
         let _ = Url::revoke_object_url(&url);
     });
+}
+
+async fn sd_http_post(url: &str, body: Option<&[u8]>) -> Result<String, String> {
+    let window = web_sys::window().ok_or_else(|| "missing browser window".to_owned())?;
+    let opts = RequestInit::new();
+    opts.set_method("POST");
+    if let Some(bytes) = body {
+        let arr = Uint8Array::from(bytes);
+        opts.set_body(&arr.into());
+    }
+    let req = Request::new_with_str_and_init(url, &opts)
+        .map_err(|e| format!("failed to build SD request: {e:?}"))?;
+    let resp_val = JsFuture::from(window.fetch_with_request(&req))
+        .await
+        .map_err(|e| format!("SD request failed: {e:?}"))?;
+    let resp: Response = resp_val
+        .dyn_into()
+        .map_err(|_| "invalid HTTP response".to_owned())?;
+    let text = JsFuture::from(
+        resp.text()
+            .map_err(|e| format!("failed to read response text: {e:?}"))?,
+    )
+    .await
+    .map_err(|e| format!("failed to await response text: {e:?}"))?
+    .as_string()
+    .unwrap_or_default();
+    if resp.ok() {
+        Ok(format!("SD operation OK: {text}"))
+    } else {
+        Err(format!(
+            "SD operation failed (HTTP {}): {text}",
+            resp.status()
+        ))
+    }
 }
 
 fn main() {

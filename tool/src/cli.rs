@@ -160,6 +160,97 @@ pub(crate) enum Commands {
     /// to confirm the data it received was not served from a burst that
     /// had not landed in time.
     Prefetch,
+
+    /// Save live NORbert DDR3 image and defaults to the onboard SD card (requires --eth)
+    SdSave {
+        /// Path to a chip database directory (defaults to rflasher compiled-in DB)
+        #[arg(long, value_name = "DIR")]
+        chip_db: Option<PathBuf>,
+
+        /// Chip name to store in defaults (e.g. "W25Q128.V")
+        #[arg(short, long)]
+        chip: Option<String>,
+
+        /// Start byte offset in DDR3/flash where the image lives (8-byte aligned)
+        #[arg(short, long, default_value = "0", value_parser = parse_address)]
+        offset: u32,
+
+        /// Image byte length to save from DDR3 (defaults to chip size when --chip is given)
+        #[arg(short, long, value_parser = parse_address)]
+        size: Option<u32>,
+
+        /// FAT 8.3 filename on the SD card for the image
+        #[arg(long, default_value = "IMAGE.BIN")]
+        image_name: String,
+
+        /// Start SPI emulation automatically on reset
+        #[arg(long)]
+        autostart: bool,
+
+        /// Assert #HOLD on reset
+        #[arg(long)]
+        hold: bool,
+
+        /// Enable SPI bus logger on reset
+        #[arg(long)]
+        log: bool,
+
+        /// Fill regions outside the image with this byte on reset (e.g. 0xff)
+        #[arg(long, value_parser = parse_byte)]
+        fill: Option<u8>,
+    },
+
+    /// Re-apply defaults from the onboard SD card immediately (requires --eth)
+    SdLoad,
+
+    /// Prepare NORBERT.CFG (and optionally copy an image) into a mounted SD card directory
+    SdPack {
+        /// Output directory (e.g. mounted TF card root)
+        #[arg(short, long)]
+        out_dir: PathBuf,
+
+        /// Path to a chip database directory (defaults to rflasher compiled-in DB)
+        #[arg(long, value_name = "DIR")]
+        chip_db: Option<PathBuf>,
+
+        /// Chip name to store in defaults (e.g. "W25Q128.V")
+        #[arg(short, long)]
+        chip: Option<String>,
+
+        /// Optional flash image file to copy onto the SD card
+        #[arg(short, long)]
+        image: Option<PathBuf>,
+
+        /// Start byte offset in DDR3/flash where the image lives (8-byte aligned)
+        #[arg(long, default_value = "0", value_parser = parse_address)]
+        offset: u32,
+
+        /// FAT 8.3 filename on the SD card for the image
+        #[arg(long, default_value = "IMAGE.BIN")]
+        image_name: String,
+
+        /// Start SPI emulation automatically on reset
+        #[arg(long)]
+        autostart: bool,
+
+        /// Assert #HOLD on reset
+        #[arg(long)]
+        hold: bool,
+
+        /// Enable SPI bus logger on reset
+        #[arg(long)]
+        log: bool,
+
+        /// Fill regions outside the image with this byte on reset (e.g. 0xff)
+        #[arg(long, value_parser = parse_byte)]
+        fill: Option<u8>,
+    },
+
+    /// Inspect a NORBERT.CFG file (from disk or fetched from --eth)
+    SdInspect {
+        /// Local path to NORBERT.CFG (omit to fetch from --eth /api/sd/config)
+        file: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -214,6 +305,11 @@ fn parse_address(s: &str) -> std::result::Result<u32, String> {
         s.parse()
             .map_err(|e: std::num::ParseIntError| e.to_string())
     }
+}
+
+fn parse_byte(s: &str) -> std::result::Result<u8, String> {
+    let val = parse_address(s)?;
+    u8::try_from(val).map_err(|_| format!("byte value out of range: {s}"))
 }
 
 #[cfg(test)]

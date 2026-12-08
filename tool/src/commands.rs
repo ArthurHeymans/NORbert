@@ -1,8 +1,10 @@
 mod diagnostics;
 mod monitor;
+mod sd;
 
 use diagnostics::{cmd_ft_list, cmd_probe};
 use monitor::cmd_monitor;
+use sd::{SdConfigParams, cmd_sd_inspect, cmd_sd_load, cmd_sd_pack, cmd_sd_save};
 
 use crate::chip::{self, FlashChipExt};
 use crate::cli::{Cli, HoldState, ToctouAction};
@@ -523,6 +525,58 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
         Commands::Stop => cmd_stop(cli),
         Commands::Status => cmd_status(cli),
         Commands::Prefetch => cmd_prefetch(cli),
+        Commands::SdSave {
+            chip_db,
+            chip,
+            offset,
+            size,
+            image_name,
+            autostart,
+            hold,
+            log,
+            fill,
+        } => cmd_sd_save(
+            cli,
+            SdConfigParams {
+                chip_db: chip_db.as_deref(),
+                chip: chip.as_deref(),
+                offset: *offset,
+                size: *size,
+                image_name,
+                autostart: *autostart,
+                hold: *hold,
+                log: *log,
+                fill: *fill,
+            },
+        ),
+        Commands::SdLoad => cmd_sd_load(cli),
+        Commands::SdPack {
+            out_dir,
+            chip_db,
+            chip,
+            image,
+            offset,
+            image_name,
+            autostart,
+            hold,
+            log,
+            fill,
+        } => cmd_sd_pack(
+            out_dir,
+            image.as_deref(),
+            SdConfigParams {
+                chip_db: chip_db.as_deref(),
+                chip: chip.as_deref(),
+                offset: *offset,
+                size: None,
+                image_name,
+                autostart: *autostart,
+                hold: *hold,
+                log: *log,
+                fill: *fill,
+            },
+        ),
+        Commands::SdInspect { file } => cmd_sd_inspect(cli, file.as_deref()),
     }
 }
 
