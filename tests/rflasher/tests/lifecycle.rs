@@ -1,8 +1,9 @@
 use futures_lite::future::block_on;
 use norbert_rflasher_integration::{RtlMaster, hex};
 use rflasher_chips::{ChipDatabase, Features, FlashChip, Unlock, WriteGranularity};
+use rflasher_core::chip::ChipIdentity;
 use rflasher_core::flash::{
-    FlashContext, FlashDevice, ProbeOptions, SpiFlashDevice, probe_with_options,
+    FlashContext, FlashDevice, ProbeOptions, ProbeSource, SpiFlashDevice, probe_with_options,
 };
 
 const UID: [u8; 8] = [0x4e, 0x4f, 0x52, 0x62, 0x65, 0x72, 0x74, 0x38];
@@ -55,7 +56,11 @@ fn profile(chip: &FlashChip) -> [u8; 128] {
         16
     } else {
         0
-    } | if chip.features.contains(Features::AT25F_ID) {
+    } | if chip
+        .ids
+        .iter()
+        .any(|id| matches!(id, ChipIdentity::At25f { .. }))
+    {
         64
     } else {
         0
@@ -206,10 +211,12 @@ async fn mutate_and_verify(device: &mut SpiFlashDevice<RtlMaster>, address: u32)
     assert_eq!(readback, data);
     assert_eq!(device.master().memory(address, 7), [0xff; 7]);
     assert_eq!(device.master().memory(address + 520, 8), [0xff; 8]);
-    device
-        .write(address + 11, &[0xf0; 17])
+    // A raw program over programmed bytes: the driver's write would demand an
+    // erased target, while the array must AND the new data in.
+    let ctx = device.context().clone();
+    rflasher_core::flash::spi_program(device.master(), &ctx, address + 11, &[0xf0; 17])
         .await
-        .expect("NOR RMW second write");
+        .expect("NOR RMW second program");
     let expected: Vec<u8> = data[4..21].iter().map(|b| b & 0xf0).collect();
     assert_eq!(device.master().memory(address + 11, 17), expected);
     let mut readback = [0; 17];
@@ -262,8 +269,10 @@ fn broad_vendor_jedec_probe_and_mutation() {
             )
             .await
             .unwrap_or_else(|e| panic!("probe {name}: {e:?}"));
-            assert!(result.from_database);
-            assert!(result.sfdp.is_none());
+            assert!(
+                matches!(result.source, ProbeSource::Database { sfdp: None }),
+                "{name}: database match without SFDP"
+            );
             assert_eq!(result.chip.name, expected.name);
             assert_eq!(result.chip.total_size, expected.total_size);
             assert_eq!(result.chip.page_size, expected.page_size);
@@ -288,7 +297,8 @@ fn broad_vendor_jedec_probe_and_mutation() {
                 device.master().seed(0x4000, &[0; 256]);
                 device.master().seed(0x3ff8, &[0x69; 8]);
                 device.master().seed(0x4100, &[0x96; 8]);
-                device
+                // Memory inspection below checks the erase independently.
+                let _ = device
                     .erase_operation(&rflasher_core::flash::OptimalEraseOp {
                         start: 0x4000,
                         size: 256,
@@ -828,7 +838,7 @@ fn custom_50_nonuniform_eraser_preserves_region_boundaries() {
                 size,
                 erase_block: eraser.clone(),
             };
-            device
+            let _ = device
                 .erase_operation(&operation)
                 .await
                 .expect("custom addressed eraser");
@@ -848,14 +858,15 @@ fn extended_address_and_ear7_helpers_select_real_array_banks() {
     use rflasher_chips::EraseBlock;
     use rflasher_core::{programmer::SpiMaster, protocol, spi::SpiCommand};
     block_on(async {
-        for (capability, flag, read_opcode) in [
-            (Features::EXT_ADDR_REG_C5C8, 8, 0xc8),
-            (Features::EXT_ADDR_REG_1716, 16, 0x16),
+        // EAR7 four-byte entry sets bit 7 of the 17h/16h bank register only.
+        for (capability, flag, read_opcode, ear7) in [
+            (Features::EXT_ADDR_REG_C5C8, 8, 0xc8, false),
+            (Features::EXT_ADDR_REG_1716, 16, 0x16, true),
         ] {
             // Test-only 32MiB shape; not a claim that W25Q128 itself has EAR.
             let mut chip = chip("W25Q128.V");
             chip.total_size = 32 * 1024 * 1024;
-            chip.erase_blocks = vec![EraseBlock::with_count(0x20, 4096, 8192)];
+            chip.erase_blocks = vec![EraseBlock::with_count(0x20, 4096, 8192)].into();
             let mut p = profile(&chip);
             p[10] = flag | 4;
             let mut device = configured_profile(chip, &p);
@@ -877,6 +888,9 @@ fn extended_address_and_ear7_helpers_select_real_array_banks() {
                 .await
                 .unwrap();
             assert_eq!(data, [0x19; 32]);
+            if !ear7 {
+                continue;
+            }
             let mode = capability | Features::FOUR_BYTE_ENTER_EAR7;
             protocol::enter_4byte_mode_with_features(device.master(), mode)
                 .await

@@ -9,10 +9,9 @@ make -C tests/rflasher test-rflasher \
   NORBERT_RTL_ROOT=/path/to/NORbert BUILD=/absolute/build/path
 ```
 
-`Cargo.lock` pins actual rflasher PR73 core/chips commit
-`54c4a43981f68bd0ec498bb2471b107b3eb47266`. Initial Cargo execution needs
-network access unless dependencies are cached. This project is its own
-workspace; Cargo artifacts stay in ignored `tests/rflasher/target` by default.
+`Cargo.toml` pins an rflasher commit. Initial Cargo execution needs network
+access unless dependencies are cached. This project is its own workspace;
+Cargo artifacts stay in ignored `tests/rflasher/target` by default.
 
 ## Real engines, modeled memory
 
