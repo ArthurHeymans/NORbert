@@ -1,6 +1,6 @@
 //! End-to-end PR73 operations against the Verilated NORbert SPI/host engines.
 
-use rflasher_core::programmer::{SpiFeatures, SpiMaster, default_execute};
+use rflasher_core::programmer::{SpiFeatures, SpiMaster};
 use rflasher_core::spi::SpiCommand;
 use rflasher_core::{Error, Result};
 use std::io::{BufRead, BufReader, Write};
@@ -103,10 +103,10 @@ impl SpiMaster for RtlMaster {
         {
             return Err(Error::ProgrammerError);
         }
-        default_execute(command, self.features(), |write, read| {
-            read.copy_from_slice(&self.raw(write, read.len()));
-            Ok(())
-        })
+        let frame = command.single_io_frame()?;
+        let read = self.raw(&frame, command.read_buf.len());
+        command.read_buf.copy_from_slice(&read);
+        Ok(())
     }
     async fn delay_us(&mut self, us: u32) {
         assert!(self.request(&format!("D {us}")).is_empty());
