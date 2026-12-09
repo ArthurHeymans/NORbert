@@ -64,6 +64,14 @@ fn host_protocol_matches_rtl() {
         ("CMD_LOGPOLL", CMD_LOGPOLL),
         ("CMD_PREFETCH", CMD_PREFETCH),
         ("CMD_CHIPPROFILE", CMD_CHIPPROFILE),
+        ("CMD_MODE", CMD_MODE),
+        ("CMD_SDCONFIG", CMD_SDCONFIG),
+        ("MODE_NOR", MODE_NOR),
+        ("MODE_SD", MODE_SD),
+        ("MODE_QUERY", MODE_QUERY),
+        ("MODE_REPLY_NOR", MODE_REPLY_NOR),
+        ("MODE_REPLY_SD", MODE_REPLY_SD),
+        ("MODE_REPLY_REJECT", MODE_REPLY_REJECT),
         ("PREFETCH_UNDERRUN", PREFETCH_UNDERRUN),
         ("PREFETCH_THIN", PREFETCH_THIN),
         ("PREFETCH_VALID", PREFETCH_VALID),
@@ -79,6 +87,7 @@ fn host_protocol_matches_rtl() {
         ("LOG_PKT_END", LOG_END),
         ("LOG_PKT_TRAP", LOG_TRAP),
         ("LOG_PKT_LOST", LOG_LOST),
+        ("LOG_PKT_SD_CMD", LOG_SD_CMD),
     ]
     .into_iter()
     .collect();

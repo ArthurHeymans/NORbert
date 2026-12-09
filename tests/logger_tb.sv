@@ -19,6 +19,11 @@ module logger_tb;
     reg spi_active = 0;
     reg [23:0] spi_log_byte_count = 0;
 
+    reg sd_enable = 0, sd_log_cmd_toggle = 0;
+    reg sd_log_is_acmd = 0, sd_log_crc_err = 0;
+    reg [5:0] sd_log_cmd_idx = 0;
+    reg [31:0] sd_log_cmd_arg = 0;
+
     // Trap notification (system clock domain)
     reg trap_notify_strobe = 0;
     reg [1:0] trap_notify_index = 0;
@@ -39,6 +44,9 @@ module logger_tb;
         .trap_notify_strobe(trap_notify_strobe),
         .trap_notify_index(trap_notify_index),
         .trap_notify_addr(trap_notify_addr),
+        .sd_enable(sd_enable), .sd_log_cmd_toggle(sd_log_cmd_toggle),
+        .sd_log_is_acmd(sd_log_is_acmd), .sd_log_crc_err(sd_log_crc_err),
+        .sd_log_cmd_idx(sd_log_cmd_idx), .sd_log_cmd_arg(sd_log_cmd_arg),
         .out_data_available(out_data_available),
         .out_read_data(out_read_data),
         .out_read_strobe(out_read_strobe)
@@ -435,6 +443,27 @@ module logger_tb;
             if (out_data_available !== 1'b0)
                 $fatal(1, "empty logger reports data");
         end
+
+        // SD log carries both flags and the big-endian argument. STOP
+        // resets the producer's toggle after the drain without a new event.
+        @(negedge clk); sd_enable = 1;
+        settle(8);
+        @(negedge clk);
+        sd_log_cmd_idx = 6'd41;
+        sd_log_cmd_arg = 32'h1234_5678;
+        sd_log_is_acmd = 1;
+        sd_log_crc_err = 1;
+        sd_log_cmd_toggle = 1;
+        expect_byte(8'hA7); expect_byte(8'hE9);
+        expect_byte(8'h12); expect_byte(8'h34); expect_byte(8'h56); expect_byte(8'h78);
+        drain(6);
+        compare_stream("SD command with CRC error");
+        @(negedge clk); sd_enable = 0;
+        settle(4);
+        @(negedge clk); sd_log_cmd_toggle = 0;
+        drain(1, 64);
+        compare_stream("SD STOP toggle reset emits nothing");
+        total_packets = total_packets + 1;
 
         $display("PASS LOGGER: %0d packets, byte-exact stream, capture order, full-ring cross-type order, loss counts, enable gate and wrap",
                  total_packets);

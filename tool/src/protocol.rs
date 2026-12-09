@@ -9,7 +9,7 @@
 
 use zerocopy::{Immutable, IntoBytes};
 
-pub const PROTOCOL_VERSION: u8 = 9;
+pub const PROTOCOL_VERSION: u8 = 10;
 
 /// Upper bound on how long the FPGA parser can stay inside an abandoned
 /// command before its idle timeout returns it to idle: about 35 ms inside
@@ -74,9 +74,23 @@ pub const CMD_TOCTOU: u8 = 0x39;
 pub const CMD_LOGPOLL: u8 = 0x3A;
 pub const CMD_PREFETCH: u8 = 0x3B;
 pub const CMD_CHIPPROFILE: u8 = 0x3C;
+pub const CMD_MODE: u8 = 0x3D;
+pub const CMD_SDCONFIG: u8 = 0x3E;
+
+pub const MODE_NOR: u8 = 0x00;
+pub const MODE_SD: u8 = 0x01;
+pub const MODE_QUERY: u8 = 0xFF;
+
+pub const MODE_REPLY_NOR: u8 = 0x01;
+pub const MODE_REPLY_SD: u8 = 0x02;
+pub const MODE_REPLY_REJECT: u8 = 0x03;
 
 pub const fn supports_chip_profile(version: u8) -> bool {
     version >= 9
+}
+
+pub const fn supports_sd_card(version: u8) -> bool {
+    version >= 10
 }
 
 pub const PREFETCH_UNDERRUN: u8 = 0x01;
@@ -97,6 +111,7 @@ pub const LOG_ADDR: u8 = 0xA2;
 pub const LOG_END: u8 = 0xA3;
 pub const LOG_TRAP: u8 = 0xA4;
 pub const LOG_LOST: u8 = 0xA6;
+pub const LOG_SD_CMD: u8 = 0xA7;
 
 #[derive(Clone, Copy, Debug, Eq, Immutable, IntoBytes, PartialEq)]
 #[repr(transparent)]
@@ -206,6 +221,39 @@ impl ControlRequest {
             command: CMD_TOCTOU,
             value: TOCTOU_RESET_ALL,
         }
+    }
+
+    pub const fn mode(value: u8) -> Self {
+        Self {
+            command: CMD_MODE,
+            value,
+        }
+    }
+}
+
+/// Maximum SD sector count backed by 128 MiB RAM (262,144 x 512 B).
+pub const MAX_SD_SECTORS: u32 = 262_144;
+/// CSD v2.0 capacity granularity in 512-byte sectors (512 KiB).
+pub const SD_SECTOR_GRANULARITY: u32 = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Immutable, IntoBytes, PartialEq)]
+#[repr(C)]
+pub struct SdConfigRequest {
+    command: u8,
+    sectors: BeU24,
+    flags: u8,
+}
+
+impl SdConfigRequest {
+    pub fn new(sectors: u32, readonly: bool, hs_enable: bool, fall_launch: bool) -> Option<Self> {
+        let valid_sectors = sectors == 0
+            || ((SD_SECTOR_GRANULARITY..=MAX_SD_SECTORS).contains(&sectors)
+                && sectors.is_multiple_of(SD_SECTOR_GRANULARITY));
+        valid_sectors.then(|| Self {
+            command: CMD_SDCONFIG,
+            sectors: BeU24::new(sectors),
+            flags: (readonly as u8) | ((hs_enable as u8) << 1) | ((fall_launch as u8) << 2),
+        })
     }
 }
 

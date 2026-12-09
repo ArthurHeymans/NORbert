@@ -28,7 +28,9 @@
 `default_nettype none
 
 module host_protocol #(
-    parameter integer MAX_BURST_BITS = 23
+    parameter integer MAX_BURST_BITS = 23,
+    parameter integer SD_SUPPORTED   = 0,
+    parameter [23:0]  SD_MAX_SECTORS = 24'd262144
 ) (
     input wire clk,
     input wire reset,
@@ -135,6 +137,13 @@ module host_protocol #(
     output reg trap_notify_strobe,
     output reg [1:0] trap_notify_index,
     output reg [23:0] trap_notify_addr,
+
+    // Emulation mode & SD card configuration (written while stopped)
+    output reg emulation_mode,       // 0 = SPI NOR, 1 = 4-bit SD
+    output reg [23:0] cfg_sd_sectors,
+    output reg cfg_sd_readonly,
+    output reg cfg_sd_hs_enable,
+    output reg cfg_sd_fall_launch,
 
     output reg [7:0] led
 );
@@ -268,7 +277,8 @@ module host_protocol #(
         begin
             case (op)
             CMD_VERSION, CMD_START, CMD_STOP, CMD_STATUS, CMD_PREFETCH,
-            CMD_LOGPOLL, CMD_HOLDCTL, CMD_LOGCTL, CMD_TOCTOU:
+            CMD_LOGPOLL, CMD_HOLDCTL, CMD_LOGCTL, CMD_TOCTOU,
+            CMD_MODE, CMD_SDCONFIG:
                 ungated_opcode = 1'b1;
             default:
                 ungated_opcode = 1'b0;
@@ -299,7 +309,8 @@ module host_protocol #(
     // registered strobes, so rx_hold spaces pops two cycles apart (well
     // within the FT245's ~22-cycle byte delivery).
     reg rx_hold;
-    wire cmd_ungated = cmd == CMD_HOLDCTL || cmd == CMD_LOGCTL || cmd == CMD_TOCTOU;
+    wire cmd_ungated = cmd == CMD_HOLDCTL || cmd == CMD_LOGCTL || cmd == CMD_TOCTOU ||
+                       cmd == CMD_MODE || cmd == CMD_SDCONFIG;
     wire fast_write_rx_ok = (cmd == CMD_RAMWRITE) &&
                             (in_count == 8'd6) && !write_buf_full && (write_rx_len != 16'd0);
     wire rx_waiting_for_byte = (in_count != 0) &&
@@ -372,6 +383,7 @@ module host_protocol #(
     reg [23:0] cfg_jedec_buf;
     reg cfg_4byte_buf;
     reg [23:0] cfg_erase_buf;
+    reg [23:0] sd_sectors_buf;
     reg cfg_sfdp_reject;
     reg [6:0] sfdp_wr_pos;
     reg [7:0] cfg_sfdp_remaining;
@@ -618,6 +630,13 @@ module host_protocol #(
             sfdp_wdata <= 8'hFF;
             sfdp_wren <= 0;
             sfdp_valid_len <= 0;
+
+            emulation_mode <= 1'b0;      // Default: SPI NOR
+            cfg_sd_sectors <= 24'd0;     // 0 = full backing store
+            cfg_sd_readonly <= 1'b0;     // Read-write
+            cfg_sd_hs_enable <= 1'b0;    // 25 MHz Default Speed only
+            cfg_sd_fall_launch <= 1'b0;  // Default Speed drives on the rising edge
+            sd_sectors_buf <= 24'd0;
         end
         else begin
             txd_strobe_buf <= 0;
@@ -869,15 +888,16 @@ module host_protocol #(
                     reply_data <= VERSION;
                 end
                 CMD_START: begin
-                    spi_run_requested <= !profile_incomplete;
+                    spi_run_requested <= !(!emulation_mode && profile_incomplete);
                     // The init completion path replies to an earlier START.
                     // Include this edge's final write to avoid losing an
                     // ACK when START coincides with initialization completion.
-                    if (profile_incomplete || pp_init_done || pp_init_finishing) begin
+                    if ((!emulation_mode && profile_incomplete) ||
+                        pp_init_done || pp_init_finishing) begin
                         start_ack_pending <= 1'b0;
                         reply_pending <= 1'b1;
                         reply_port <= active_port;
-                        reply_data <= profile_incomplete ? 8'h02 : 8'h01;
+                        reply_data <= (!emulation_mode && profile_incomplete) ? 8'h02 : 8'h01;
                     end else begin
                         start_ack_pending <= 1'b1;
                         start_ack_port <= active_port;
@@ -1020,6 +1040,14 @@ module host_protocol #(
                         end
                         else if (rxd_data_buf == CMD_TOCTOU) begin
                             cmd <= CMD_TOCTOU;
+                            in_count <= 1;
+                        end
+                        else if (rxd_data_buf == CMD_MODE) begin
+                            cmd <= CMD_MODE;
+                            in_count <= 1;
+                        end
+                        else if (rxd_data_buf == CMD_SDCONFIG) begin
+                            cmd <= CMD_SDCONFIG;
                             in_count <= 1;
                         end
                         else if (!spi_run_requested) begin
@@ -1211,6 +1239,66 @@ module host_protocol #(
                         reply_data <= 8'h01;
                         in_count <= 0;
                         cmd <= CMD_NOP;
+                    end
+                    else if (cmd == CMD_MODE) begin
+                        // -----------------------------------------------
+                        // MODE protocol:
+                        //   Byte 1: 0xFF = query, 0x00 = NOR, 0x01 = SD
+                        // Response: 0x01 = NOR, 0x02 = SD, 0x03 = rejected
+                        // -----------------------------------------------
+                        reply_pending <= 1'b1;
+                        reply_port <= active_port;
+                        if (rxd_data_buf == MODE_QUERY) begin
+                            reply_data <= emulation_mode ? MODE_REPLY_SD : MODE_REPLY_NOR;
+                        end else if (!spi_run_requested && !spi_writing && !stop_ack_pending &&
+                                     (rxd_data_buf == MODE_NOR ||
+                                      (rxd_data_buf == MODE_SD && SD_SUPPORTED != 0))) begin
+                            emulation_mode <= rxd_data_buf[0];
+                            reply_data <= rxd_data_buf[0] ? MODE_REPLY_SD : MODE_REPLY_NOR;
+                        end else begin
+                            reply_data <= MODE_REPLY_REJECT;
+                        end
+                        in_count <= 0;
+                        cmd <= CMD_NOP;
+                    end
+                    else if (cmd == CMD_SDCONFIG) begin
+                        // -----------------------------------------------
+                        // SDCONFIG protocol (4 payload bytes):
+                        //   Bytes 1..3: sectors[23:0] big-endian (0 = full RAM,
+                        //               else 1024..SD_MAX_SECTORS in 1024-sector steps)
+                        //   Byte 4:     flags (bit 0 = readonly, bit 1 = hs_enable,
+                        //               bit 2 = fall_launch)
+                        // Response: 0x01 = accepted, 0x02 = rejected
+                        // -----------------------------------------------
+                        if (in_count == 1) begin
+                            sd_sectors_buf[23:16] <= rxd_data_buf;
+                            in_count <= 2;
+                        end else if (in_count == 2) begin
+                            sd_sectors_buf[15:8] <= rxd_data_buf;
+                            in_count <= 3;
+                        end else if (in_count == 3) begin
+                            sd_sectors_buf[7:0] <= rxd_data_buf;
+                            in_count <= 4;
+                        end else begin
+                            reply_pending <= 1'b1;
+                            reply_port <= active_port;
+                            if (SD_SUPPORTED != 0 && !spi_run_requested &&
+                                !spi_writing && !stop_ack_pending &&
+                                (sd_sectors_buf == 24'd0 ||
+                                 (sd_sectors_buf >= 24'd1024 &&
+                                  sd_sectors_buf <= SD_MAX_SECTORS &&
+                                  sd_sectors_buf[9:0] == 10'd0))) begin
+                                cfg_sd_sectors   <= sd_sectors_buf;
+                                cfg_sd_readonly  <= rxd_data_buf[0];
+                                cfg_sd_hs_enable <= rxd_data_buf[1];
+                                cfg_sd_fall_launch <= rxd_data_buf[2];
+                                reply_data <= 8'h01;
+                            end else begin
+                                reply_data <= 8'h02;
+                            end
+                            in_count <= 0;
+                            cmd <= CMD_NOP;
+                        end
                     end
                     else if (cmd == CMD_TOCTOU) begin
                         // -----------------------------------------------

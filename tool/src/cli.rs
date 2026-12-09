@@ -156,6 +156,42 @@ pub(crate) enum Commands {
     /// to confirm the data it received was not served from a burst that
     /// had not landed in time.
     Prefetch,
+
+    /// Query or switch emulation mode (SPI NOR vs 4-bit native SD card)
+    Mode {
+        /// Target mode (omit to query current mode)
+        #[arg(value_enum)]
+        mode: Option<CliMode>,
+    },
+
+    /// Configure emulated SD card geometry and options (must be stopped)
+    SdConfig {
+        /// Capacity in 512-byte sectors (0 = full backing RAM)
+        #[arg(long, default_value = "0", value_parser = parse_address)]
+        sectors: u32,
+
+        /// Mark the emulated SD card read-only (reject writes and erase)
+        #[arg(long)]
+        readonly: bool,
+
+        /// Offer 50 MHz High Speed mode to the host (default: 25 MHz
+        /// Default Speed only; High Speed needs short, well-grounded wiring)
+        #[arg(long)]
+        hs: bool,
+
+        /// Drive CMD and DAT on the falling clock edge in Default Speed, as
+        /// the SD specification says. By default the card drives on the
+        /// rising edge, which gives the host half a clock more time to
+        /// sample; only a host that samples at the falling edge needs this
+        #[arg(long)]
+        falling_launch: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum CliMode {
+    Nor,
+    Sd,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

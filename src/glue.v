@@ -2,7 +2,9 @@
 // SDRAM client ownership and acceptance routing live in sdram_client_mux.
 `default_nettype none
 module glue #(
-    parameter integer MAX_BURST_BITS = 23
+    parameter integer MAX_BURST_BITS = 23,
+    parameter integer SD_SUPPORTED   = 0,
+    parameter [23:0]  SD_MAX_SECTORS = 24'd262144
 ) (
     input wire clk, reset,
     input wire rxd_strobe,
@@ -55,6 +57,18 @@ module glue #(
     output wire trap_notify_strobe,
     output wire [1:0] trap_notify_index,
     output wire [23:0] trap_notify_addr,
+    // SD card mode & DMA client interface
+    output wire emulation_mode,
+    output wire [23:0] cfg_sd_sectors,
+    output wire cfg_sd_readonly,
+    output wire cfg_sd_hs_enable,
+    output wire cfg_sd_fall_launch,
+    input wire sd_dma_busy,
+    input wire [1:0] sd_ram_cmd,
+    input wire [25:0] sd_ram_addr,
+    input wire [63:0] sd_ram_data,
+    input wire sd_ram_inhibit,
+    output wire sd_ram_accept,
     output wire [7:0] led
 );
     wire spi_writing, pp_init_done, pp_init_finishing, program_allowed;
@@ -85,7 +99,11 @@ module glue #(
     wire host_inhibit, program_inhibit, host_accept, program_accept;
     wire busy = sdram_access_cmd != 0 || sdram_cmd_busy || sdram_read_busy;
 
-    host_protocol #(.MAX_BURST_BITS(MAX_BURST_BITS)) host_i(
+    host_protocol #(
+        .MAX_BURST_BITS(MAX_BURST_BITS),
+        .SD_SUPPORTED(SD_SUPPORTED),
+        .SD_MAX_SECTORS(SD_MAX_SECTORS)
+    ) host_i(
         .clk(clk), .reset(reset), .rxd_strobe(rxd_strobe), .rxd_data(rxd_data),
         .txd_ready(txd_ready), .txd_strobe(txd_strobe), .txd_data(txd_data),
         .ft_bus_reset(ft_bus_reset),
@@ -96,7 +114,8 @@ module glue #(
         .sdram_write_buffer(host_data), .sdram_inhibit_refresh(host_inhibit),
         .sdram_access_accept(host_accept), .sdram_cmd_busy(sdram_cmd_busy),
         .sdram_read_busy(sdram_read_busy), .sdram_read_buffer(sdram_read_buffer),
-        .spi_reset(spi_reset), .spi_csel(spi_csel), .spi_writing(spi_writing),
+        .spi_reset(spi_reset), .spi_csel(spi_csel),
+        .spi_writing(emulation_mode ? sd_dma_busy : spi_writing),
         .pp_init_done(pp_init_done), .pp_init_finishing(pp_init_finishing),
         .program_allowed(program_allowed), .trap_triggered(trap_triggered),
         .cfg_jedec_id(cfg_jedec_id), .cfg_4byte(cfg_4byte),
@@ -114,23 +133,31 @@ module glue #(
         .redirect_active(redirect_active), .trap_check_pending(trap_check_pending),
         .redirect_mask(redirect_mask), .redirect_base(redirect_base),
         .trap_notify_strobe(trap_notify_strobe), .trap_notify_index(trap_notify_index),
-        .trap_notify_addr(trap_notify_addr), .led(led));
+        .trap_notify_addr(trap_notify_addr),
+        .emulation_mode(emulation_mode),
+        .cfg_sd_sectors(cfg_sd_sectors), .cfg_sd_readonly(cfg_sd_readonly),
+        .cfg_sd_hs_enable(cfg_sd_hs_enable),
+        .cfg_sd_fall_launch(cfg_sd_fall_launch), .led(led));
     spi_program program_i(
         .clk(clk), .reset(reset || cancel_program), .deselected(program_allowed),
         .command(spi_cmd_write && program_armed && !spi_reset && !cancel_pending), .command_type(spi_write_type),
         .command_addr(spi_write_addr), .command_len(spi_write_len),
         .command_partial(spi_write_partial),
         .byte_strobe(spi_write_buf_strobe && program_armed && !spi_reset && !cancel_pending), .byte_offset(spi_write_buf_offset),
-        .byte_value(spi_write_buf_val), .busy(busy), .accept(program_accept),
+        .byte_value(spi_write_buf_val), .busy(busy), .accept(program_accept && !emulation_mode),
         .read_data(sdram_read_buffer), .writing(spi_writing), .done(spi_write_done),
         .init_done(pp_init_done), .init_finishing(pp_init_finishing),
         .inhibit(program_inhibit), .access_cmd(program_cmd),
         .access_addr(program_addr), .write_data(program_data));
+    assign sd_ram_accept = program_accept && emulation_mode;
     sdram_client_mux mux_i(
-        .program_owner(spi_writing), .accept(sdram_access_accept),
+        .program_owner(emulation_mode ? sd_dma_busy : spi_writing), .accept(sdram_access_accept),
         .host_cmd(host_cmd), .host_addr(host_addr), .host_data(host_data),
-        .program_cmd(program_cmd), .program_addr(program_addr), .program_data(program_data),
-        .host_inhibit(host_inhibit), .program_inhibit(program_inhibit),
+        .program_cmd(emulation_mode ? sd_ram_cmd : program_cmd),
+        .program_addr(emulation_mode ? sd_ram_addr : program_addr),
+        .program_data(emulation_mode ? sd_ram_data : program_data),
+        .host_inhibit(host_inhibit),
+        .program_inhibit(emulation_mode ? sd_ram_inhibit : program_inhibit),
         .access_cmd(sdram_access_cmd), .access_addr(sdram_access_addr),
         .write_data(sdram_write_buffer), .inhibit(sdram_inhibit_refresh),
         .host_accept(host_accept), .program_accept(program_accept));
