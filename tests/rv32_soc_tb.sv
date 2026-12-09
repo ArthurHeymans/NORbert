@@ -29,20 +29,82 @@ module rv32_soc_tb;
     wire       eth_mdio;
     wire [3:0] soc_led;
 
-    // Behavioral Protocol 9 Port 0 responder (answers 0x30 CMD_VERSION -> 0x09)
-    wire       p9_rxd_strobe, p9_txd_ready, p9_rxd_abort;
-    wire [7:0] p9_rxd_data;
-    reg        p9_txd_strobe = 1'b0;
-    reg  [7:0] p9_txd_data   = 8'd0;
-    integer    p9_exec_count = 0;
+    // glue (host_protocol) behind Port 0, with Port 1 driven by the test as
+    // the USB host, and a 128 KiB DDR3 model.
+    wire       p9_rxd_strobe, p9_rxd_ready, p9_txd_ready, p9_rxd_abort, p9_txd_strobe;
+    wire       p9_port_idle;
+    wire [7:0] p9_rxd_data, p9_txd_data;
+    wire       fw_open, fw_wr, fw_commit, fw_accept;
+    wire [7:0] fw_op, fw_wdata;
+    wire [31:0] fw_status;
+
+    localparam integer FT_Q_SIZE = 8192;
+    reg [7:0] ft_queue [0:FT_Q_SIZE-1];
+    integer   ft_head = 0, ft_tail = 0;
+    wire      ft_pop, ft_tx_strobe;
+    wire [7:0] ft_tx_data;
+    reg [7:0] ft_replies [$];
+
+    wire [1:0]  ram_access;
+    wire [25:0] ram_access_addr;
+    wire [63:0] ram_write_buffer;
+    reg  [63:0] ram_read_buffer = 64'd0;
+    reg         ram_busy = 1'b0, ram_accept = 1'b0;
+    integer     ram_busy_cycles = 0;
+    localparam integer RAM_BURSTS = 16384;
+    reg  [63:0] ram [0:RAM_BURSTS-1];
+    wire        spi_running, spi_write_done;
+    wire [23:0] cfg_jedec_id;
+
+    glue #(.MAX_BURST_BITS(24)) glue_i (
+        .clk(clk), .reset(reset), .spi_clk(clk),
+        .rxd_abort(p9_rxd_abort), .rxd_strobe(p9_rxd_strobe), .rxd_data(p9_rxd_data),
+        .rxd_ready(p9_rxd_ready), .txd_ready(p9_txd_ready), .txd_strobe(p9_txd_strobe),
+        .txd_data(p9_txd_data),
+        .ft_bus_reset(1'b0), .ft_rx_data_available(ft_head != ft_tail),
+        .ft_rx_data(ft_queue[ft_head % FT_Q_SIZE]), .ft_rx_pop(ft_pop),
+        .ft_txd_ready(1'b1), .ft_txd_strobe(ft_tx_strobe), .ft_txd_data(ft_tx_data),
+        .sdram_access_cmd(ram_access), .sdram_access_addr(ram_access_addr),
+        .sdram_cmd_busy(ram_busy), .sdram_access_accept(ram_accept),
+        .sdram_read_buffer(ram_read_buffer), .sdram_read_busy(1'b0),
+        .sdram_write_buffer(ram_write_buffer),
+        .spi_reset(!spi_running), .spi_csel(1'b1), .spi_cmd_write(1'b0),
+        .spi_write_type(2'd0), .spi_write_addr(24'd0), .spi_write_len(24'd0),
+        .spi_write_partial(1'b0), .spi_write_done(spi_write_done),
+        .spi_write_buf_strobe(1'b0), .spi_write_buf_offset(8'd0), .spi_write_buf_val(8'd0),
+        .cfg_jedec_id(cfg_jedec_id), .sfdp_raddr(7'd0),
+        .spi_running(spi_running),
+        .log_fifo_data_available(1'b0), .log_fifo_read_data(8'd0),
+        .log_addr_valid_sync(1'b0), .log_addr_sync(24'd0), .spi_active_sync(1'b0),
+        .prefetch_underrun(1'b0), .prefetch_thin(1'b0),
+        .fw_open(fw_open), .fw_op(fw_op), .fw_wr(fw_wr), .fw_wdata(fw_wdata),
+        .fw_commit(fw_commit), .fw_accept(fw_accept), .fw_status(fw_status),
+        .port0_idle(p9_port_idle));
+
     always @(posedge clk) begin
-        p9_txd_strobe <= 1'b0;
-        if (!reset && p9_rxd_strobe && p9_rxd_data == 8'h30) begin
-            p9_txd_strobe <= 1'b1;
-            p9_txd_data   <= 8'h09;
-            p9_exec_count <= p9_exec_count + 1;
+        ram_accept <= 1'b0;
+        if (ram_busy_cycles > 0) begin
+            ram_busy_cycles <= ram_busy_cycles - 1;
+            if (ram_busy_cycles == 1) ram_busy <= 1'b0;
         end
+        if (ram_access != 2'd0 && !ram_busy && !ram_accept) begin
+            ram_accept <= 1'b1; ram_busy <= 1'b1;
+            ram_busy_cycles <= ram_access == 2'd3 ? 3 : 10;
+            if (ram_access_addr[25:16] == 10'd0) begin
+                if (ram_access == 2'd1) ram_read_buffer <= ram[ram_access_addr[15:2]];
+                if (ram_access == 2'd2) ram[ram_access_addr[15:2]] <= ram_write_buffer;
+            end
+        end
+        if (ft_pop) ft_head <= ft_head + 1;
+        if (ft_tx_strobe) ft_replies.push_back(ft_tx_data);
     end
+
+    // Port 0 CMD_VERSION executions (UDP and WebSocket requests).
+    integer p9_exec_count = 0;
+    always @(posedge clk)
+        if (glue_i.host_i.rxd_strobe_buf && glue_i.host_i.cmd_idle && !glue_i.host_i.active_port &&
+            glue_i.host_i.rxd_data_buf == 8'h30)
+            p9_exec_count <= p9_exec_count + 1;
 
     soc_top #(
         .FLASH_BASE(24'h20_0000),
@@ -67,14 +129,283 @@ module rv32_soc_tb;
         .eth_mdio(eth_mdio),
         .p9_rxd_strobe(p9_rxd_strobe),
         .p9_rxd_data(p9_rxd_data),
-        .p9_rxd_ready(1'b1),
+        .p9_rxd_ready(p9_rxd_ready),
         .p9_rxd_abort(p9_rxd_abort),
         .p9_txd_ready(p9_txd_ready),
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data),
+        .p9_port_idle(p9_port_idle),
         .ddr_status(3'b111),
+        .fw_open(fw_open), .fw_op(fw_op), .fw_wr(fw_wr), .fw_wdata(fw_wdata),
+        .fw_commit(fw_commit), .fw_accept(fw_accept), .fw_status(fw_status),
+        .tf_clk(tf_clk), .tf_mosi(tf_mosi), .tf_miso(tf_miso), .tf_cs_n(tf_cs_n),
+        .tf_det_n(1'b0),
         .soc_led(soc_led)
     );
+
+    // -------------------------------------------------------------------------
+    // SD card in SPI mode (SDHC, 32 MiB), backed by a FAT16 image from
+    // `make test-soc`. Mode 0: MOSI is sampled on the rising edge and MISO
+    // changes on the falling edge.
+    // -------------------------------------------------------------------------
+    wire tf_clk, tf_mosi, tf_cs_n;
+    wire tf_miso;
+    localparam integer TF_BYTES = 32 * 1024 * 1024;
+    reg [7:0] tf_mem [0:TF_BYTES-1];
+    reg [7:0] tf_tx_q [$];
+    reg [7:0] tf_rx = 8'hFF, tf_tx = 8'hFF;
+    integer   tf_bits = 0;
+    reg       tf_load = 1'b0;
+    reg [7:0] tf_cmd [0:5];
+    integer   tf_cmd_len = 0;
+    reg       tf_idle = 1'b1, tf_app = 1'b0;
+    integer   tf_wr_lba = -1, tf_wr_len = 0;
+    reg [7:0] tf_wr_buf [0:513];
+    integer   tf_blocks_read = 0, tf_blocks_written = 0;
+    assign tf_miso = tf_tx[7];
+
+    function automatic [15:0] crc16(input integer base, input integer len, input reg is_csd);
+        reg [15:0] c;
+        reg [7:0] b;
+        c = 16'd0;
+        for (int i = 0; i < len; i++) begin
+            b = is_csd ? tf_csd(i) : tf_mem[base + i];
+            c = c ^ {b, 8'd0};
+            for (int k = 0; k < 8; k++)
+                c = c[15] ? {c[14:0], 1'b0} ^ 16'h1021 : {c[14:0], 1'b0};
+        end
+        return c;
+    endfunction
+
+    // CSD v2.0: C_SIZE = 63, (63 + 1) * 512 KiB = 32 MiB.
+    function automatic [7:0] tf_csd(input integer i);
+        case (i)
+            0: return 8'h40;
+            5: return 8'h59; // READ_BL_LEN = 9
+            9: return 8'h3F;
+            15: return 8'h01;
+            default: return 8'h00;
+        endcase
+    endfunction
+
+    task automatic tf_reply_data(input integer base, input reg is_csd, input integer len);
+        reg [15:0] c;
+        c = crc16(base, len, is_csd);
+        tf_tx_q.push_back(8'hFF);
+        tf_tx_q.push_back(8'hFE);
+        for (int i = 0; i < len; i++) tf_tx_q.push_back(is_csd ? tf_csd(i) : tf_mem[base + i]);
+        tf_tx_q.push_back(c[15:8]);
+        tf_tx_q.push_back(c[7:0]);
+    endtask
+
+    task automatic tf_command;
+        reg [5:0] cmd;
+        reg [31:0] arg;
+        cmd = tf_cmd[0][5:0];
+        arg = {tf_cmd[1], tf_cmd[2], tf_cmd[3], tf_cmd[4]};
+        tf_tx_q.push_back(8'hFF);  // N_CR
+        if (tf_app) begin
+            tf_app = 1'b0;
+            if (cmd != 6'd41) $fatal(1, "TF: unexpected ACMD%0d", cmd);
+            tf_idle = 1'b0;
+            tf_tx_q.push_back(8'h00);
+            return;
+        end
+        case (cmd)
+            6'd0:  begin tf_idle = 1'b1; tf_tx_q.push_back(8'h01); end
+            6'd8:  begin
+                tf_tx_q.push_back(8'h01);
+                tf_tx_q.push_back(8'h00); tf_tx_q.push_back(8'h00);
+                tf_tx_q.push_back(8'h01); tf_tx_q.push_back(8'hAA);
+            end
+            6'd59: tf_tx_q.push_back(tf_idle ? 8'h01 : 8'h00);
+            6'd55: begin tf_app = 1'b1; tf_tx_q.push_back(tf_idle ? 8'h01 : 8'h00); end
+            6'd58: begin
+                tf_tx_q.push_back(8'h00);
+                tf_tx_q.push_back(8'hC0); tf_tx_q.push_back(8'hFF);
+                tf_tx_q.push_back(8'h80); tf_tx_q.push_back(8'h00);
+            end
+            6'd9:  begin tf_tx_q.push_back(8'h00); tf_reply_data(0, 1'b1, 16); end
+            6'd13: begin tf_tx_q.push_back(8'h00); tf_tx_q.push_back(8'h00); end
+            6'd17: begin
+                if (arg >= TF_BYTES / 512) $fatal(1, "TF: read past the card (%0d)", arg);
+                tf_tx_q.push_back(8'h00);
+                tf_reply_data(arg * 512, 1'b0, 512);
+                tf_blocks_read++;
+            end
+            6'd24: begin
+                if (arg >= TF_BYTES / 512) $fatal(1, "TF: write past the card (%0d)", arg);
+                tf_tx_q.push_back(8'h00);
+                tf_wr_lba = arg;
+                tf_wr_len = -1;
+            end
+            default: $fatal(1, "TF: unsupported CMD%0d", cmd);
+        endcase
+    endtask
+
+    task automatic tf_byte(input [7:0] b);
+        if (tf_wr_lba >= 0) begin
+            if (tf_wr_len < 0) begin
+                if (b == 8'hFE) tf_wr_len = 0;
+                else if (b != 8'hFF) $fatal(1, "TF: bad data token %h", b);
+            end else begin
+                tf_wr_buf[tf_wr_len] = b;
+                tf_wr_len++;
+                if (tf_wr_len == 514) begin
+                    for (int i = 0; i < 512; i++) tf_mem[tf_wr_lba * 512 + i] = tf_wr_buf[i];
+                    tf_wr_lba = -1;
+                    tf_blocks_written++;
+                    tf_tx_q.push_back(8'h05);  // data accepted, not busy afterwards
+                end
+            end
+        end else if (tf_cmd_len > 0) begin
+            tf_cmd[tf_cmd_len] = b;
+            tf_cmd_len++;
+            if (tf_cmd_len == 6) begin
+                tf_cmd_len = 0;
+                tf_command();
+            end
+        end else if (b[7:6] == 2'b01) begin
+            tf_cmd[0] = b;
+            tf_cmd_len = 1;
+        end
+    endtask
+
+    always @(posedge tf_clk or posedge tf_cs_n) begin
+        if (tf_cs_n) begin
+            tf_bits = 0;
+        end else begin
+            tf_rx = {tf_rx[6:0], tf_mosi};
+            tf_bits++;
+            if (tf_bits == 8) begin
+                tf_bits = 0;
+                tf_byte(tf_rx);
+                tf_load = 1'b1;
+            end
+        end
+    end
+
+    always @(negedge tf_clk) begin
+        if (!tf_cs_n) begin
+            if (tf_load) begin
+                tf_tx = tf_tx_q.size() != 0 ? tf_tx_q.pop_front() : 8'hFF;
+                tf_load = 1'b0;
+            end else begin
+                tf_tx = {tf_tx[6:0], 1'b1};
+            end
+        end
+    end
+
+    // Firmware job states, as the host would see them.
+    reg [7:0] fw_state_seen = 8'h00, fw_progress_seen = 8'h00;
+    always @(posedge clk)
+        if (fw_status[7:0] != fw_state_seen || (fw_status[7:0] == 8'h83 && fw_status[31:24] != fw_progress_seen)) begin
+            fw_progress_seen <= fw_status[31:24];
+            fw_state_seen <= fw_status[7:0];
+            $display("TB> FWSTAT state %h job %h error %h progress %0d at %0t", fw_status[7:0],
+                     fw_status[15:8], fw_status[23:16], fw_status[31:24], $time);
+        end
+
+    // Boot defaults: the image and manifest `make test-soc` put on the card.
+    localparam integer IMG_MAX = 65536;
+    reg [7:0] img [0:IMG_MAX-1];
+    integer   img_len = 0;
+    reg [7:0] manifest [0:511];
+    integer   manifest_len = 0;
+    // The same, naming a file not yet on the card, for the save.
+    reg [7:0] save_manifest [0:511];
+    integer   save_manifest_len = 0;
+
+    initial begin
+        string path;
+        integer fd, n;
+        reg [7:0] b;
+        if (!$value$plusargs("tfimg=%s", path)) $fatal(1, "missing +tfimg");
+        fd = $fopen(path, "rb");
+        if (fd == 0) $fatal(1, "cannot open %s", path);
+        n = $fread(tf_mem, fd);
+        $fclose(fd);
+        if (n != TF_BYTES) $fatal(1, "TF image is %0d bytes", n);
+        if (!$value$plusargs("tfimage=%s", path)) $fatal(1, "missing +tfimage");
+        fd = $fopen(path, "rb");
+        while (img_len < IMG_MAX && $fread(b, fd) == 1) begin img[img_len] = b; img_len++; end
+        $fclose(fd);
+        if (!$value$plusargs("tfmanifest=%s", path)) $fatal(1, "missing +tfmanifest");
+        fd = $fopen(path, "rb");
+        while (manifest_len < 512 && $fread(b, fd) == 1) begin manifest[manifest_len] = b; manifest_len++; end
+        $fclose(fd);
+        if (!$value$plusargs("tfsave=%s", path)) $fatal(1, "missing +tfsave");
+        fd = $fopen(path, "rb");
+        while (save_manifest_len < 512 && $fread(b, fd) == 1) begin
+            save_manifest[save_manifest_len] = b;
+            save_manifest_len++;
+        end
+        $fclose(fd);
+    end
+
+    // -------------------------------------------------------------------------
+    // Port 1 (USB) host helpers
+    // -------------------------------------------------------------------------
+    task automatic usb_send(input reg [7:0] b);
+        ft_queue[ft_tail % FT_Q_SIZE] = b;
+        ft_tail = ft_tail + 1;
+    endtask
+
+    task automatic usb_reply(output reg [7:0] b);
+        integer waited = 0;
+        while (ft_replies.size() == 0) begin
+            @(posedge clk);
+            waited++;
+            if (waited > 5_000_000) $fatal(1, "USB: no reply");
+        end
+        b = ft_replies.pop_front();
+    endtask
+
+    task automatic usb_expect(input reg [7:0] want, input string what);
+        reg [7:0] b;
+        usb_reply(b);
+        if (b !== want) $fatal(1, "%s: reply %h, expected %h", what, b, want);
+    endtask
+
+    // Wait for the firmware job to finish; fail on a firmware error.
+    task automatic usb_wait_job(input string what);
+        reg [7:0] st [0:3];
+        integer polls = 0;
+        forever begin
+            usb_send(8'h40);
+            for (int i = 0; i < 4; i++) usb_reply(st[i]);
+            if (st[0] == 8'h84) break;
+            if (st[0] == 8'h85) $fatal(1, "%s: firmware job failed, error %h", what, st[2]);
+            if (st[0] != 8'h82 && st[0] != 8'h83) $fatal(1, "%s: status %h", what, st[0]);
+            polls++;
+            repeat (20000) @(posedge clk);
+        end
+        $display("TB> %s done after %0d status polls", what, polls);
+    endtask
+
+    // RAMWRITE the test image (or zeros) at burst address `burst` over USB.
+    task automatic usb_ram_write(input integer burst, input integer len, input reg invert);
+        integer bursts;
+        bursts = len / 8;
+        usb_send(8'h32);
+        usb_send(burst[23:16]); usb_send(burst[15:8]); usb_send(burst[7:0]);
+        usb_send(bursts[15:8]); usb_send(bursts[7:0]);
+        for (int i = 0; i < len; i++) usb_send(invert ? ~img[i] : 8'h00);
+        usb_expect(8'h01, "USB RAMWRITE");
+    endtask
+
+    function automatic reg [7:0] ram_byte(input integer addr);
+        reg [63:0] w;
+        w = ram[addr / 8];
+        return w[(addr % 8) * 8 +: 8];
+    endfunction
+
+    task automatic check_ddr_image(input integer offset, input reg invert, input string what);
+        for (int i = 0; i < img_len; i++)
+            if (ram_byte(offset + i) !== (invert ? ~img[i] : img[i]))
+                $fatal(1, "%s: DDR3 0x%h is %h, expected %h", what, offset + i, ram_byte(offset + i),
+                       invert ? ~img[i] : img[i]);
+    endtask
 
     // -------------------------------------------------------------------------
     // Behavioral SPI NOR Flash Model (opcode 0x03 Read Data, 128 KiB @ 0x200000)
@@ -511,10 +842,10 @@ module rv32_soc_tb;
                     // Check ICMP Echo Reply (ethertype 0x0800, proto=1, type=0)
                     if (tx_cap[12] == 8'h08 && tx_cap[13] == 8'h00 && tx_cap[23] == 8'h01 && tx_cap[34] == 8'h00)
                         tx_icmp_ok = tx_icmp_ok + 1;
-                    // Check NORbert P9 UDP Reply (src_port=5346=0x14E2, magic=0x4E, status=0, payload[0]=0x09)
+                    // Check NORbert P9 UDP Reply (src_port=5346=0x14E2, magic=0x4E, status=0, payload[0]=0x0A)
                     if (tx_cap[12] == 8'h08 && tx_cap[13] == 8'h00 && tx_cap[23] == 8'h11 &&
                         tx_cap[34] == 8'h14 && tx_cap[35] == 8'hE2 &&
-                        tx_cap[42] == 8'h4E && tx_cap[48] == 8'h00 && tx_cap[50] == 8'h09)
+                        tx_cap[42] == 8'h4E && tx_cap[48] == 8'h00 && tx_cap[50] == 8'h0A)
                         tx_p9_ok = tx_p9_ok + 1;
                     // Check TCP from port 80 (proto=6, src_port=80)
                     if (tx_cap[12] == 8'h08 && tx_cap[13] == 8'h00 && tx_cap[23] == 8'h06 &&
@@ -633,7 +964,7 @@ module rv32_soc_tb;
             $fatal(1, "FAIL: HTTP GET /api/sys JSON mismatch");
         #50000;
 
-        $display("TB> WebSocket GET /ws -> Protocol 9 CMD_VERSION (0x30 -> 0x09)...");
+        $display("TB> WebSocket GET /ws -> Protocol 9 CMD_VERSION (0x30 -> 0x0A)...");
         begin
             integer prev_cnt, k, ws_got_reply;
             reg [31:0] cli_seq, srv_seq;
@@ -671,7 +1002,7 @@ module rv32_soc_tb;
             prev_cnt = tx_tcp_cnt;
             inject_tcp_frame(16'd40002, cli_seq, srv_seq, 8'h18, ws_bin);
             cli_seq = cli_seq + 7;
-            // Expect unmasked binary WS frame: [0x82, 0x01, 0x09]
+            // Expect unmasked binary WS frame: [0x82, 0x01, 0x0A]
             ws_got_reply = 0;
             forever begin
                 wait (tx_tcp_cnt > prev_cnt);
@@ -679,14 +1010,14 @@ module rv32_soc_tb;
                 if (last_tcp_plen >= 3) begin
                     integer off;
                     off = 34 + ({28'd0, tx_cap[46][7:4]} * 4);
-                    if (tx_cap[off] == 8'h82 && tx_cap[off + 1] == 8'h01 && tx_cap[off + 2] == 8'h09) begin
+                    if (tx_cap[off] == 8'h82 && tx_cap[off + 1] == 8'h01 && tx_cap[off + 2] == 8'h0A) begin
                         ws_got_reply = 1;
                         break;
                     end
                 end
             end
             if (ws_got_reply != 1)
-                $fatal(1, "FAIL: WebSocket P9 CMD_VERSION did not return 0x09");
+                $fatal(1, "FAIL: WebSocket P9 CMD_VERSION did not return 0x0A");
         end
         #50000;
 
@@ -696,8 +1027,68 @@ module rv32_soc_tb;
         wait (uart_stat_seen > 0);
         #200000;
 
+        // 5. Boot defaults on the TF card, packed by `spi-flash-tool boot pack`.
+        begin
+            integer offset, fill_size;
+            reg [7:0] fill_byte;
+            reg [23:0] jedec;
+            offset    = {manifest[11], manifest[10], manifest[9], manifest[8]};
+            fill_byte = manifest[6];
+            fill_size = {manifest[19], manifest[18], manifest[17], manifest[16]};
+            // First recorded request: CHIPCONFIG, JEDEC ID in bytes 1-3 (glue
+            // keeps the first byte in the low bits).
+            jedec     = {manifest[43], manifest[42], manifest[41]};
+            if (offset < 8 || fill_size < offset + img_len) $fatal(1, "test image layout");
+
+            // a) Applied at power-on, alongside the network traffic above.
+            $display("TB> Power-on boot defaults...");
+            usb_wait_job("power-on apply");
+            if (cfg_jedec_id !== jedec) $fatal(1, "JEDEC ID %h, expected %h", cfg_jedec_id, jedec);
+            if (!spi_running) $fatal(1, "emulation not started at power-on");
+            check_ddr_image(offset, 1'b0, "power-on apply");
+            if (ram_byte(0) !== fill_byte || ram_byte(fill_size - 1) !== fill_byte)
+                $fatal(1, "fill byte missing");
+
+            // b) Save a different image over USB, to a new file.
+            $display("TB> USB: STOP, load the inverted image, FWCALL save...");
+            usb_send(8'h35); usb_expect(8'h01, "STOP");
+            usb_ram_write(offset / 8, img_len, 1'b1);
+            usb_send(8'h3F); usb_send(8'h02);
+            usb_send(save_manifest_len[15:8]); usb_send(save_manifest_len[7:0]);
+            for (int i = 0; i < save_manifest_len; i++) usb_send(save_manifest[i]);
+            usb_expect(8'h01, "FWCALL save");
+            usb_wait_job("save");
+
+            // c) Clear DDR3 and apply the card again over USB.
+            $display("TB> USB: clear the image, FWCALL apply...");
+            usb_ram_write(offset / 8, img_len, 1'b0);
+            usb_send(8'h3F); usb_send(8'h01); usb_send(8'h00); usb_send(8'h00);
+            usb_expect(8'h01, "FWCALL apply");
+            usb_wait_job("apply");
+            check_ddr_image(offset, 1'b1, "apply after save");
+            if (!spi_running) $fatal(1, "emulation not started by apply");
+            $display("TB> TF card: %0d blocks read, %0d written", tf_blocks_read, tf_blocks_written);
+        end
+
+        // The firmware paints the stack at boot; untouched words remain.
+        begin
+            integer first, unused;
+            first = -1;
+            unused = 0;
+            for (int i = 0; i < 4096; i++) begin
+                if ({dut.sram3[i], dut.sram2[i], dut.sram1[i], dut.sram0[i]} == 32'h5354_414B) begin
+                    if (first < 0) first = i;
+                    unused++;
+                end else if (first >= 0) begin
+                    break;
+                end
+            end
+            $display("TB> Stack: %0d bytes never used", unused * 4);
+            if (unused * 4 < 1024) $fatal(1, "FAIL: less than 1 KiB of stack headroom");
+        end
+
         if (uart_phy_seen > 0 && tx_arp_ok > 0 && tx_icmp_ok > 0 && tx_p9_ok == 2 && p9_exec_count == 2 && uart_stat_seen > 0) begin
-            $display("PASS: RV32IM XIP + I-Cache + MDIO + smoltcp ARP/ICMP/HTTP/WS-P9 + UDP-P9-FastPath + UART all verified!");
+            $display("PASS: RV32IM XIP + I-Cache + MDIO + smoltcp ARP/ICMP/HTTP/WS-P9 + UDP-P9-FastPath + UART + TF boot defaults all verified!");
             $finish(0);
         end else begin
             $fatal(1, "FAIL: phy=%0d arp=%0d icmp=%0d p9=%0d exec=%0d stat=%0d",
@@ -707,7 +1098,7 @@ module rv32_soc_tb;
 
     // Safety timeout
     initial begin
-        #150_000_000; // 150 ms sim time
+        #600_000_000; // 600 ms sim time
         $fatal(1, "TIMEOUT: boot=%0d phy=%0d arp=%0d icmp=%0d p9=%0d stat=%0d",
                uart_boot_seen, uart_phy_seen, tx_arp_ok, tx_icmp_ok, tx_p9_ok, uart_stat_seen);
     end

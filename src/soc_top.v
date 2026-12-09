@@ -18,6 +18,7 @@
  *       0x18 SYS_DDR_STAT    (R: [0]=init_done, [1]=wl_done, [2]=rc_done)
  *   0x2000_0200 .. 0x2000_02FF : RMII NIC Control / Status / MDIO
  *   0x2000_0300 .. 0x2000_03FF : Zero-Copy Protocol 9 Hardware Streamer
+ *   0x2000_0400 .. 0x2000_04FF : TF card SPI master
  *   0x2000_0800 .. 0x2000_0FFF : Firmware mailbox (CMD_FWCALL / CMD_FWSTAT)
  *   0x2000_1000 .. 0x2000_17FF : RMII NIC TX Packet Buffer (2048 B, W)
  *   0x2000_2000 .. 0x2000_27FF : RMII NIC RX Packet Buffer (2048 B, R)
@@ -74,6 +75,13 @@ module soc_top #(
     output wire        fw_accept,
     output wire [31:0] fw_status,
 
+    // Dock TF card slot
+    output wire        tf_clk,
+    output wire        tf_mosi,
+    input  wire        tf_miso,
+    output wire        tf_cs_n,
+    input  wire        tf_det_n,
+
     // Status output
     output reg  [3:0]  soc_led
 );
@@ -117,6 +125,7 @@ module soc_top #(
     wire sel_sys    = (dbus_addr[31:8]  == 24'h2000_01);            // 0x2000_0100 .. 0x2000_01FF
     wire sel_nic    = (dbus_addr[31:8]  == 24'h2000_02);            // 0x2000_0200 .. 0x2000_02FF
     wire sel_p9     = (dbus_addr[31:8]  == 24'h2000_03);            // 0x2000_0300 .. 0x2000_03FF
+    wire sel_tf     = (dbus_addr[31:8]  == 24'h2000_04);            // 0x2000_0400 .. 0x2000_04FF
     wire sel_mbox   = (dbus_addr[31:11] == 21'h04_0001);            // 0x2000_0800 .. 0x2000_0FFF
     wire sel_txbuf  = (dbus_addr[31:11] == 21'h0400_02);            // 0x2000_1000 .. 0x2000_17FF
     wire sel_rxbuf  = (dbus_addr[31:11] == 21'h0400_04);            // 0x2000_2000 .. 0x2000_27FF
@@ -295,6 +304,23 @@ module soc_top #(
         .p9_port_idle(p9_port_idle)
     );
 
+    wire [31:0] tf_reg_rdata;
+
+    tf_spi tf_spi_i (
+        .clk(clk),
+        .reset(reset),
+        .reg_valid(dbus_valid && sel_tf && !dbus_ready && !bus_wait_cycle),
+        .reg_wstrb(dbus_wstrb),
+        .reg_addr(dbus_addr[3:0]),
+        .reg_wdata(dbus_wdata),
+        .reg_rdata(tf_reg_rdata),
+        .tf_clk(tf_clk),
+        .tf_mosi(tf_mosi),
+        .tf_miso(tf_miso),
+        .tf_cs_n(tf_cs_n),
+        .tf_det_n(tf_det_n)
+    );
+
     wire [31:0] mbox_reg_rdata;
 
     fw_mailbox mbox_i (
@@ -385,14 +411,14 @@ module soc_top #(
                     dbus_ready     <= 1'b1;
                     dbus_rdata     <= p9_reg_rdata;
                 end
-            end else if (sel_mbox) begin
-                // 1-cycle registered read/write to mailbox registers
+            end else if (sel_tf || sel_mbox) begin
+                // 1-cycle registered read/write to TF SPI or mailbox registers
                 if (!bus_wait_cycle) begin
                     bus_wait_cycle <= 1'b1;
                 end else begin
                     bus_wait_cycle <= 1'b0;
                     dbus_ready     <= 1'b1;
-                    dbus_rdata     <= mbox_reg_rdata;
+                    dbus_rdata     <= sel_tf ? tf_reg_rdata : mbox_reg_rdata;
                 end
             end else if (sel_uart) begin
                 dbus_ready <= 1'b1;

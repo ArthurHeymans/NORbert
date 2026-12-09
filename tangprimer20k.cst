@@ -37,6 +37,18 @@ IO_PORT "flash_mosi" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
 IO_LOC  "flash_miso" P10;
 IO_PORT "flash_miso" IO_TYPE=LVCMOS33 PULL_MODE=UP;
 
+// Dock TF card slot in SPI mode (CLK, CMD/MOSI, DAT0/MISO, DAT3/CS#, detect)
+IO_LOC  "tf_clk" N10;
+IO_PORT "tf_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "tf_mosi" R14;
+IO_PORT "tf_mosi" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "tf_miso" M8;
+IO_PORT "tf_miso" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "tf_cs_n" N11;
+IO_PORT "tf_cs_n" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "tf_det_n" D15;
+IO_PORT "tf_det_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
 // Dock 10/100 RMII Ethernet PHY (Realtek RTL8201F; shared reset on ulpi_rst F10)
 IO_LOC  "eth_ref_clk" A9;
 IO_PORT "eth_ref_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;

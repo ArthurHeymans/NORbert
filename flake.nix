@@ -236,6 +236,10 @@
           wasmBindgenCli
           pkg-config
           udev
+          # TF card images for `make test-soc`
+          dosfstools
+          mtools
+          util-linux
         ];
       in
       {

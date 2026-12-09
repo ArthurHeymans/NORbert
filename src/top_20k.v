@@ -34,6 +34,13 @@ module top #(
     output wire        flash_mosi,
     input  wire        flash_miso,
 
+    // Dock TF card slot, used in SPI mode by the SoC
+    output wire        tf_clk,
+    output wire        tf_mosi,
+    input  wire        tf_miso,
+    output wire        tf_cs_n,
+    input  wire        tf_det_n,
+
     // Onboard 10/100 RMII Ethernet PHY (Realtek RTL8201F on Dock)
     input  wire        eth_ref_clk,   // 50 MHz RMII reference clock from PHY (A9)
     input  wire        eth_crs_dv,
@@ -575,6 +582,11 @@ module top #(
         .fw_commit(fw_commit),
         .fw_accept(fw_accept),
         .fw_status(fw_status),
+        .tf_clk(tf_clk),
+        .tf_mosi(tf_mosi),
+        .tf_miso(tf_miso),
+        .tf_cs_n(tf_cs_n),
+        .tf_det_n(tf_det_n),
         .soc_led(soc_led)
     );
 

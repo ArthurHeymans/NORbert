@@ -194,6 +194,7 @@ VERILOG_20K_FILES := \
 	src/spi_xip_icache.v \
 	src/rmii_nic.v \
 	src/eth_p9_bridge.v \
+	src/tf_spi.v \
 	src/fw_mailbox.v \
 	src/soc_top.v \
 	src/uart.v \
@@ -263,16 +264,35 @@ webui-bundle-20k: webui
 webui-flash-20k: webui-bundle-20k
 	openFPGALoader -b tangprimer20k $(if $(BUSDEV_20K),--busdev-num $(BUSDEV_20K)) --external-flash -o 0x400000 $(BUILD_20K_DIR)/webui.nrbw
 
+# The SoC test boots the firmware against a FAT16 TF card holding boot
+# defaults packed by spi-flash-tool for a 128 KiB chip: a 4 KiB image at
+# 0x1000 over a 0xA5 fill. The save it requests names a new file, SAVED.BIN.
 test-soc: fw-build
 	@set -eu; build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
 	python3 -c 'data = open("fw/target/norbert20k-fw.bin","rb").read(); open("fw/target/norbert20k-fw.hex","w").write("".join(f"{b:02x}\n" for b in data))'; \
+	cargo build --quiet --manifest-path tool/Cargo.toml --bin spi-flash-tool; \
+	python3 -c 'import random; random.seed(20); open("'"$$build"'/image.bin","wb").write(bytes(random.randrange(256) for _ in range(4096)))'; \
+	mkdir "$$build/card" "$$build/save"; \
+	tool/target/debug/spi-flash-tool boot pack --chip W25X10 --offset 0x1000 --fill 0xa5 --start \
+		--image "$$build/image.bin" --out-dir "$$build/card" >/dev/null; \
+	tool/target/debug/spi-flash-tool boot pack --chip W25X10 --offset 0x1000 --fill 0xa5 --start \
+		--image "$$build/image.bin" --name SAVED.BIN --out-dir "$$build/save" >/dev/null; \
+	truncate -s 32M "$$build/tf.img"; \
+	echo 'start=63, type=06' | sfdisk --quiet "$$build/tf.img"; \
+	mkfs.fat -F 16 -s 8 --offset 63 "$$build/tf.img" 32736 >/dev/null; \
+	mcopy -i "$$build/tf.img@@32256" "$$build/card/BOOT.NRB" "$$build/card/IMAGE.BIN" ::; \
 	verilator --binary --timing -j 4 --top-module rv32_soc_tb -Isrc \
 		-Wno-CASEINCOMPLETE -Wno-PINMISSING -Wno-TIMESCALEMOD \
 		--Mdir "$$build/rv32_soc_tb" \
-		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v src/fw_mailbox.v src/soc_top.v \
+		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v \
+		src/tf_spi.v src/fw_mailbox.v src/soc_top.v \
+		src/glue.v src/host_protocol.v src/chip_profile_store.v src/spi_program.v \
+		src/sdram_client_mux.v \
 		src/uart.v src/fifo.v src/util.v tests/rv32_soc_tb.sv >"$$build/rv32_soc_tb.log" 2>&1 \
 		|| { cat "$$build/rv32_soc_tb.log"; exit 1; }; \
-	"$$build/rv32_soc_tb/Vrv32_soc_tb"
+	"$$build/rv32_soc_tb/Vrv32_soc_tb" +tfimg="$$build/tf.img" \
+		+tfimage="$$build/image.bin" +tfmanifest="$$build/card/BOOT.NRB" \
+		+tfsave="$$build/save/BOOT.NRB"
 
 clean:
 	rm -rf impl
