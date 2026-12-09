@@ -62,6 +62,7 @@ build: $(BITSTREAM)
 test-formal:
 	mkdir -p impl/formal
 	sby -f --prefix impl/formal/ddr3_stale_read tests/formal/ddr3_stale_read.sby
+	sby -f --prefix impl/formal/host_write_abort tests/formal/host_write_abort.sby
 
 check-clocks:
 	python3 tests/check_clocks.py --oss-sdc $(OSS_SDC)

@@ -14,7 +14,7 @@ module host_protocol_tb;
     reg clk = 0;
     always #4.167 clk = ~clk;
     reg reset = 1, uart_strobe = 0, cs = 1, program_command = 0;
-    reg uart_tx_ready = 1, ft_tx_ready = 1;
+    reg uart_tx_ready = 1, ft_tx_ready = 1, ft_bus_reset = 0;
     reg [7:0] uart_data = 0;
     reg [6:0] sfdp_raddr = 0;
     reg log_addr_valid = 0, spi_active = 0;
@@ -33,7 +33,7 @@ module host_protocol_tb;
     wire write_done;
     reg [63:0] read_buffer = 0;
     reg busy = 0, accept = 0, stall_sdram = 0;
-    integer busy_cycles = 0;
+    integer busy_cycles = 0, accepted_writes = 0;
     reg [63:0] memory [0:255];
 
     localparam integer FT_Q_SIZE = 1024;
@@ -48,6 +48,7 @@ module host_protocol_tb;
 
     glue dut(.clk(clk), .reset(reset), .rxd_strobe(uart_strobe), .rxd_data(uart_data),
         .txd_ready(uart_tx_ready), .txd_strobe(uart_tx_strobe), .txd_data(uart_tx_data),
+        .ft_bus_reset(ft_bus_reset),
         .ft_rx_data_available(ft_available), .ft_rx_data(ft_queue[ft_head % FT_Q_SIZE]),
         .ft_rx_pop(ft_pop), .ft_txd_ready(ft_tx_ready), .ft_txd_strobe(ft_tx_strobe),
         .ft_txd_data(ft_tx_data),
@@ -83,7 +84,10 @@ module host_protocol_tb;
             accept <= 1; busy <= 1; busy_cycles <= access == 3 ? 3 : 10;
             if (access_addr[25:10] == 0) begin
                 if (access == 1) read_buffer <= memory[access_addr[9:2]];
-                if (access == 2) memory[access_addr[9:2]] <= write_buffer;
+                if (access == 2) begin
+                    memory[access_addr[9:2]] <= write_buffer;
+                    accepted_writes <= accepted_writes + 1;
+                end
             end
         end
     end
@@ -116,6 +120,12 @@ module host_protocol_tb;
 
     task ft_push_now(input [7:0] b);
         ft_queue[ft_tail % FT_Q_SIZE] = b; ft_tail = ft_tail + 1;
+    endtask
+
+    task ft_write_burst(input [7:0] addr, input [63:0] data);
+        ft_push_now(8'h32); ft_push_now(0); ft_push_now(0); ft_push_now(addr);
+        ft_push_now(0); ft_push_now(1);
+        for (integer i = 0; i < 8; i++) ft_push_now(data[i*8 +: 8]);
     endtask
 
     task automatic expect_reply(ref reg [7:0] q [$], input [7:0] want, input string what);
@@ -251,6 +261,48 @@ module host_protocol_tb;
                 memory[18] !== 64'h2726252423222120)
                 $fatal(1, "prefilled RAMWRITE corrupted: %h %h %h",
                        memory[16], memory[17], memory[18]);
+        end
+
+        // USB session reset while a write is posted, then again at retirement.
+        // Both already-issued bursts must land once, but only the new session
+        // may see its own success reply.
+        begin
+            integer writes_before;
+            localparam [63:0] OLD = 64'h0123_4567_89ab_cdef;
+            localparam [63:0] NEW = 64'h9876_5432_10fe_dcba;
+            localparam [63:0] RETIRING = 64'h4243_4445_4647_4849;
+            writes_before = accepted_writes;
+            stall_sdram = 1;
+            ft_write_burst(8'h20, OLD);
+            while (access != 2'b10) tick(1);
+            ft_bus_reset = 1; tick(2); ft_bus_reset = 0;
+            ft_write_burst(8'h21, NEW);
+            tick(40);
+            if (ft_available) $fatal(1, "new RAMWRITE was not parsed while DRAM stalled");
+            if (access != 2'b10 || access_addr != 26'h80 || write_buffer != OLD)
+                $fatal(1, "USB reset retargeted the pending write: addr=%h data=%h", access_addr, write_buffer);
+            stall_sdram = 0;
+            expect_reply(ft_replies, 8'h01, "new RAMWRITE after USB reset");
+            if (accepted_writes != writes_before + 2 || memory[32] !== OLD || memory[33] !== NEW)
+                $fatal(1, "USB reset lost, duplicated, or retargeted a write");
+            expect_quiet(ft_replies, "aborted posted RAMWRITE must not reply");
+
+            ft_write_burst(8'h22, RETIRING);
+            while (access != 2'b10) tick(1);
+            while (access != 0 || busy) tick(1);
+            ft_bus_reset = 1; tick(2); ft_bus_reset = 0;
+            ft_push_now(8'h30);
+            expect_reply(ft_replies, 8'h09, "VERSION after USB reset at RAMWRITE retirement");
+            if (accepted_writes != writes_before + 3 || memory[34] !== RETIRING)
+                $fatal(1, "USB reset lost or duplicated the retiring write");
+
+            // The drained USB reply left its port tag behind. Assert the
+            // reset exactly when dispatching a fresh UART VERSION reply.
+            uart_data = 8'h30; uart_strobe = 1; tick(1); uart_strobe = 0;
+            while (!dut.host_i.rxd_strobe_buf) tick(1);
+            ft_bus_reset = 1; tick(2); ft_bus_reset = 0;
+            expect_reply(uart_replies, 8'h09, "UART VERSION concurrent with USB reset");
+            expect_quiet(ft_replies, "USB reset must not redirect UART VERSION");
         end
 
         // 8. Zero-length RAMREAD and RAMWRITE rejected cleanly without
@@ -604,7 +656,7 @@ module host_protocol_tb;
             spi_active = 0;
         end
 
-        $display("PASS HOST_PROTOCOL: admission, framing, reply retention, cross-port START/STOP, LOGPOLL, and atomic TOCTOU");
+        $display("PASS HOST_PROTOCOL: admission, framing, reply retention, USB abort, START/STOP, LOGPOLL, TOCTOU");
         $finish;
     end
 
