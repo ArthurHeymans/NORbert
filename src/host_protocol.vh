@@ -5,7 +5,7 @@
 // tool/src/rtl_sync.rs parses this file and checks tool/src/protocol.rs
 // against it, so `cargo test` fails if the two drift apart.
 
-localparam VERSION = 8'h09;  // Version 9: permissive controller compatibility
+localparam VERSION = 8'h0A;  // Version 10: firmware jobs (FWCALL/FWSTAT)
 
 localparam
     CMD_NOP          = 8'h00,
@@ -21,7 +21,24 @@ localparam
     CMD_TOCTOU       = 8'h39,  // TOCTOU trap management
     CMD_LOGPOLL      = 8'h3A,  // Drain logger ring FIFO
     CMD_PREFETCH     = 8'h3B,  // Read and clear the SDRAM prefetch fault flags
-    CMD_CHIPPROFILE  = 8'h3C;  // 128-byte behavior profile; only while stopped
+    CMD_CHIPPROFILE  = 8'h3C,  // 128-byte behavior profile; only while stopped
+    CMD_FWCALL       = 8'h3F,  // Queue a firmware job: op, 16-bit length, payload
+    CMD_FWSTAT       = 8'h40;  // Read the 4-byte firmware job status
+
+// CMD_FWCALL reply byte
+localparam
+    FWCALL_QUEUED    = 8'h01,
+    FWCALL_BUSY      = 8'h02,  // A job is pending or running
+    FWCALL_REJECTED  = 8'h03;  // No firmware, or payload over 512 bytes
+
+// First CMD_FWSTAT byte. Bit 7 is always set so the reply is never 0x00.
+localparam
+    FW_STATE_ABSENT  = 8'h80,  // Board without firmware
+    FW_STATE_IDLE    = 8'h81,
+    FW_STATE_QUEUED  = 8'h82,  // Set by the mailbox when a call is committed
+    FW_STATE_BUSY    = 8'h83,
+    FW_STATE_DONE    = 8'h84,
+    FW_STATE_FAILED  = 8'h85;
 
 // CMD_PREFETCH reply byte. The FPGA keeps both flags set until a host read
 // reports and clears them, so a fault hit during a long read is still

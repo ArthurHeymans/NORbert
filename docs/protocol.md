@@ -4,13 +4,13 @@
 
 All opcodes reply with a single `0x01` ACK unless noted otherwise. The parser accepts commands from whichever port (Port 0 or Port 1) delivers a byte while idle and routes replies back to that port. A parser left mid-command returns to idle after ~546 µs without a byte in a header, or ~35–42 ms inside a `RAMWRITE` payload.
 
-`VERSION` reports protocol `0x09`. The host tool supports versions 3 through 9 and enables features by capability.
+`VERSION` reports protocol `0x0A`. The host tool supports versions 3 through 10 and enables features by capability.
 
 ## Opcodes
 
 | Opcode | Name | Args | Reply |
 |---|---|---|---|
-| `0x30` | `VERSION` | none | 1 byte (current: `0x09`) |
+| `0x30` | `VERSION` | none | 1 byte (current: `0x0A`) |
 | `0x31` | `RAMREAD` | 3-byte burst addr + 2-byte burst count | `count * 8` data bytes |
 | `0x32` | `RAMWRITE` | 3-byte burst addr + 2-byte burst count + data | `0x01` |
 | `0x33` | `CHIPCONFIG` | JEDEC(3) + flags + erase_bursts(3) + `sfdp_len` + SFDP | `0x01` |
@@ -23,8 +23,21 @@ All opcodes reply with a single `0x01` ACK unless noted otherwise. The parser ac
 | `0x3A` | `LOGPOLL` | none | escaped log bytes terminated by `0xA0` |
 | `0x3B` | `PREFETCH` | none | `0x80` valid \| `0x01` underrun \| `0x02` thin |
 | `0x3C` | `CHIPPROFILE` | 128-byte format-2 profile (while stopped) | `0x01` accepted / `0x02` invalid |
+| `0x3F` | `FWCALL` | job + 2-byte big-endian length + payload (at most 512 bytes) | `0x01` queued / `0x02` busy / `0x03` rejected |
+| `0x40` | `FWSTAT` | none | 4 bytes: state, job, error, progress |
 
 `RAMREAD`, `RAMWRITE`, `CHIPCONFIG`, and `CHIPPROFILE` require stopped emulation. `STOP` acts as a drain barrier and ACKs only after accepted SPI program/erase work finishes. `HOLDCTL`, `LOGCTL`, `TOCTOU`, `STATUS`, `VERSION`, `LOGPOLL`, and `PREFETCH` are always-safe while running.
+
+## Firmware Jobs (`FWCALL`, `FWSTAT`)
+
+`FWCALL` hands a job to the Tang Primer 20K firmware from any port, so USB and Ethernet hosts reach the TF card the same way. The payload is always consumed in full. A job is refused with `0x02` while another is queued or running, and with `0x03` on boards without firmware or for an oversized payload. The firmware reaches DDR3 through Port 0 like any host, one whole request at a time between other Port 0 traffic.
+
+| Job | Name | Payload |
+|---|---|---|
+| `0x01` | apply | none — apply the card's boot defaults, as at power-on |
+| `0x02` | save | a `BOOT.NRB` manifest — copy its image from DDR3 to the card, then write the manifest |
+
+`FWSTAT` returns the state (`0x80` no firmware, `0x81` idle, `0x82` queued, `0x83` busy, `0x84` done, `0x85` failed), the job, an error code when failed (`norbert_proto::fw::Error`), and progress in percent. The mailbox sets "queued" as it accepts a call, so a host polling after `0x01` never sees the previous job's result.
 
 ## TOCTOU Sub-Commands (`0x39`)
 

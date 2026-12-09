@@ -10,6 +10,8 @@
 //   port's bytes wait until it ends.
 // - A RAMWRITE payload survives a USB stall longer than the header idle
 //   timeout, so payload bytes are never reinterpreted as commands.
+// - FWCALL queues one job in fw_mailbox, consumes refused payloads in full,
+//   and FWSTAT returns the status word the firmware writes.
 module host_protocol_tb;
     reg clk = 0;
     always #4.167 clk = ~clk;
@@ -46,6 +48,10 @@ module host_protocol_tb;
     integer log_head = 0, log_tail = 0;
     wire log_available = log_head != log_tail;
 
+    wire fw_open, fw_wr, fw_commit, fw_accept;
+    wire [7:0] fw_op, fw_wdata;
+    wire [31:0] fw_status, mbox_rdata;
+
     glue dut(.clk(clk), .reset(reset), .rxd_strobe(uart_strobe), .rxd_data(uart_data),
         .txd_ready(uart_tx_ready), .txd_strobe(uart_tx_strobe), .txd_data(uart_tx_data),
         .ft_rx_data_available(ft_available), .ft_rx_data(ft_queue[ft_head % FT_Q_SIZE]),
@@ -70,7 +76,33 @@ module host_protocol_tb;
         .log_addr_valid_sync(log_addr_valid), .log_addr_sync(log_addr),
         .spi_active_sync(spi_active),
         .prefetch_underrun(prefetch_underrun_in), .prefetch_thin(prefetch_thin_in),
-        .redirect_active(redirect_active), .redirect_base(redirect_base));
+        .redirect_active(redirect_active), .redirect_base(redirect_base),
+        .fw_open(fw_open), .fw_op(fw_op), .fw_wr(fw_wr), .fw_wdata(fw_wdata),
+        .fw_commit(fw_commit), .fw_accept(fw_accept), .fw_status(fw_status));
+
+    // Firmware mailbox with the CPU side driven by the test.
+    reg mbox_valid = 0;
+    reg [3:0] mbox_wstrb = 0;
+    reg [10:0] mbox_addr = 0;
+    reg [31:0] mbox_wdata = 0;
+    fw_mailbox mbox(.clk(clk), .reset(reset), .reg_valid(mbox_valid), .reg_wstrb(mbox_wstrb),
+        .reg_addr(mbox_addr), .reg_wdata(mbox_wdata), .reg_rdata(mbox_rdata),
+        .host_open(fw_open), .host_op(fw_op), .host_wr(fw_wr), .host_wdata(fw_wdata),
+        .host_commit(fw_commit), .host_accept(fw_accept), .host_status(fw_status));
+
+    task mbox_write(input [10:0] a, input [31:0] d);
+        @(negedge clk); mbox_valid = 1; mbox_wstrb = 4'hf; mbox_addr = a; mbox_wdata = d;
+        @(negedge clk); mbox_valid = 0; mbox_wstrb = 0;
+    endtask
+
+    task automatic mbox_read(input [10:0] a, output [31:0] d);
+        @(negedge clk); mbox_valid = 1; mbox_wstrb = 0; mbox_addr = a;
+        @(negedge clk); mbox_valid = 0; d = mbox_rdata;
+    endtask
+
+    task automatic expect_fwstat(ref reg [7:0] q [$], input [31:0] want, input string what);
+        for (int i = 0; i < 4; i++) expect_reply(q, want[i*8 +: 8], what);
+    endtask
 
     // SDRAM model: 256 bursts of row 0, bank 0; everything else is ignored.
     always @(posedge clk) begin
@@ -183,7 +215,7 @@ module host_protocol_tb;
         expect_reply(ft_replies, 8'h01, "FT245 TOCTOU SET across a UART byte");
         if (dut.host_i.trap_replace[1] !== 24'h005600)
             $fatal(1, "UART byte leaked into the FT245 command");
-        expect_reply(uart_replies, 8'h09, "queued UART VERSION");
+        expect_reply(uart_replies, 8'h0A, "queued UART VERSION");
 
         // Wait for the program, then stop emulation for SDRAM commands.
         while (dut.spi_writing) tick(1);
@@ -245,7 +277,7 @@ module host_protocol_tb;
             expect_quiet(ft_replies, "RAMWRITE final ACK while TX stalled");
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h01, "prefilled stalled RAMWRITE ACK");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after RAMWRITE");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after RAMWRITE");
             if (memory[16] !== 64'h1716151413121110 ||
                 memory[17] !== 64'h1f1e1d1c1b1a1918 ||
                 memory[18] !== 64'h2726252423222120)
@@ -261,13 +293,13 @@ module host_protocol_tb;
             ft_push_now(8'h31); ft_push_now(0); ft_push_now(0); ft_push_now(8'h05);
             ft_push_now(0); ft_push_now(0);
             ft_push_now(8'h30); // pipelined VERSION
-            expect_reply(ft_replies, 8'h09, "zero-length RAMREAD emits no data before VERSION");
+            expect_reply(ft_replies, 8'h0A, "zero-length RAMREAD emits no data before VERSION");
 
             ft_push_now(8'h32); ft_push_now(0); ft_push_now(0); ft_push_now(8'h05);
             ft_push_now(0); ft_push_now(0);
             ft_push_now(8'h30); // pipelined VERSION
             expect_reply(ft_replies, 8'h02, "zero-length RAMWRITE rejected");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after zero-length RAMWRITE");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after zero-length RAMWRITE");
             if (memory[5] !== mem5_before) $fatal(1, "zero-length RAMWRITE modified SDRAM");
         end
 
@@ -281,7 +313,7 @@ module host_protocol_tb;
             ft_push_now(8'h39); ft_push_now(8'h99);
             ft_push_now(8'h30); // pipelined VERSION
             expect_reply(ft_replies, 8'h02, "unknown TOCTOU subcommand rejected");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after unknown TOCTOU");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after unknown TOCTOU");
             if (dut.host_i.trap_start[2] !== start2_before ||
                 dut.host_i.trap_mask[2]  !== mask2_before ||
                 dut.host_i.trap_replace[2] !== repl2_before)
@@ -311,7 +343,7 @@ module host_protocol_tb;
             end
             ft_push_now(8'h30);
             expect_reply(ft_replies, 8'h01, "CHIPCONFIG 128-byte SFDP with stall");
-            expect_reply(ft_replies, 8'h09, "VERSION after 128-byte CHIPCONFIG");
+            expect_reply(ft_replies, 8'h0A, "VERSION after 128-byte CHIPCONFIG");
             if (cfg_jedec_id !== 24'h1740ef)
                 $fatal(1, "valid CHIPCONFIG JEDEC %h", cfg_jedec_id);
             sfdp_raddr = 7'd0; tick(2);
@@ -331,7 +363,7 @@ module host_protocol_tb;
                     ft_push_now(i[0] ? 8'h30 : 8'h37);
                 ft_push_now(8'h30); // pipelined VERSION after frame
                 expect_reply(ft_replies, 8'h02, "malformed CHIPCONFIG rejected");
-                expect_reply(ft_replies, 8'h09, "VERSION after malformed CHIPCONFIG");
+                expect_reply(ft_replies, 8'h0A, "VERSION after malformed CHIPCONFIG");
                 if (cfg_jedec_id !== 24'h1740ef)
                     $fatal(1, "malformed CHIPCONFIG (%0d) overwrote JEDEC to %h",
                            bad_lens[k], cfg_jedec_id);
@@ -373,7 +405,7 @@ module host_protocol_tb;
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h01, "CHIPPROFILE accepted after TX stall");
             if (!cfg_profile_valid) $fatal(1, "CHIPPROFILE did not publish valid profile");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after CHIPPROFILE");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after CHIPPROFILE");
         end
 
         // 12. Immediate replies and PREFETCH read-and-clear are retained while
@@ -402,7 +434,7 @@ module host_protocol_tb;
             expect_quiet(ft_replies, "FT245 replies while TX stalled");
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h82, "FT245 PREFETCH retained thin reply");
-            expect_reply(ft_replies, 8'h09, "FT245 VERSION after TX stall");
+            expect_reply(ft_replies, 8'h0A, "FT245 VERSION after TX stall");
             expect_reply(ft_replies, 8'h02, "FT245 STATUS after TX stall");
             expect_quiet(uart_replies, "no UART leak from FT245 stalled replies");
         end
@@ -420,7 +452,7 @@ module host_protocol_tb;
             tick(12);
             if (running) $fatal(1, "early UART START enabled SPI before pp_init_done");
             ft_byte(8'h30); ft_byte(8'h36);
-            expect_reply(ft_replies, 8'h09, "FT245 VERSION while UART START deferred");
+            expect_reply(ft_replies, 8'h0A, "FT245 VERSION while UART START deferred");
             expect_reply(ft_replies, 8'h02, "FT245 STATUS=stopped while UART START deferred");
             while (!running) tick(1);
             tick(20);
@@ -440,12 +472,12 @@ module host_protocol_tb;
             if (running) $fatal(1, "early FT245 START enabled SPI before pp_init_done");
             @(negedge clk); uart_data = 8'h30; uart_strobe = 1;
             @(negedge clk); uart_strobe = 0;
-            expect_reply(uart_replies, 8'h09, "UART VERSION while FT245 START deferred");
+            expect_reply(uart_replies, 8'h0A, "UART VERSION while FT245 START deferred");
             while (!running) tick(1);
             tick(20);
             expect_quiet(ft_replies, "deferred FT245 START while FT245 TX stalled");
             uart_byte(8'h30);
-            expect_reply(uart_replies, 8'h09, "UART VERSION after pp_init_done");
+            expect_reply(uart_replies, 8'h0A, "UART VERSION after pp_init_done");
             expect_quiet(uart_replies, "UART must not receive FT245 deferred START ACK");
             ft_tx_ready = 1;
             expect_reply(ft_replies, 8'h01, "FT245 deferred START ACK after unstall");
@@ -526,7 +558,7 @@ module host_protocol_tb;
                 $fatal(1, "LOGPOLL1+VERSION got %0d bytes, expected %0d", ft_replies.size(), expected_len);
             for (idx = 0; idx < want_poll1.size(); idx++)
                 expect_reply(ft_replies, want_poll1[idx], "LOGPOLL1 byte");
-            expect_reply(ft_replies, 8'h09, "pipelined VERSION after LOGPOLL1");
+            expect_reply(ft_replies, 8'h0A, "pipelined VERSION after LOGPOLL1");
             if ((log_tail - log_head) != 5)
                 $fatal(1, "LOGPOLL1 left %0d bytes in FIFO, expected 5", log_tail - log_head);
 
@@ -604,7 +636,66 @@ module host_protocol_tb;
             spi_active = 0;
         end
 
-        $display("PASS HOST_PROTOCOL: admission, framing, reply retention, cross-port START/STOP, LOGPOLL, and atomic TOCTOU");
+        // FWCALL / FWSTAT through the firmware mailbox, with the SPI master
+        // holding CS low: neither touches SDRAM.
+        cs = 0;
+        begin
+            reg [31:0] word;
+            ft_byte(8'h40);
+            expect_fwstat(ft_replies, 32'h0000_0081, "FWSTAT idle");
+
+            // A 6-byte job over USB is queued and readable by the CPU.
+            ft_byte(8'h3f); ft_byte(8'h02); ft_byte(8'h00); ft_byte(8'h06);
+            ft_byte(8'h11); ft_byte(8'h22); ft_byte(8'h33); ft_byte(8'h44);
+            ft_byte(8'h55); ft_byte(8'h66);
+            expect_reply(ft_replies, 8'h01, "FWCALL queued");
+            mbox_read(11'h000, word);
+            if (word !== {6'd0, 10'd6, 8'h02, 7'd0, 1'b1}) $fatal(1, "mailbox CTRL %h", word);
+            mbox_read(11'h400, word);
+            if (word !== 32'h1111_1111) $fatal(1, "mailbox byte 0 %h", word);
+            mbox_read(11'h405, word);
+            if (word[7:0] !== 8'h66) $fatal(1, "mailbox byte 5 %h", word);
+            ft_byte(8'h40);
+            expect_fwstat(ft_replies, 32'h0000_0082, "FWSTAT queued");
+
+            // A second call over UART is refused but fully consumed.
+            uart_byte(8'h3f); uart_byte(8'h01); uart_byte(8'h00); uart_byte(8'h02);
+            uart_byte(8'h30); uart_byte(8'h30);
+            expect_reply(uart_replies, 8'h02, "FWCALL while pending");
+            uart_byte(8'h30);
+            expect_reply(uart_replies, 8'h0A, "VERSION after refused FWCALL");
+            mbox_read(11'h403, word);
+            if (word[7:0] !== 8'h44) $fatal(1, "refused FWCALL overwrote the payload");
+
+            // The firmware takes the job and reports progress.
+            mbox_write(11'h004, 32'h3200_0283);
+            mbox_write(11'h000, 32'h1);
+            uart_byte(8'h40);
+            expect_fwstat(uart_replies, 32'h3200_0283, "FWSTAT busy");
+            ft_byte(8'h3f); ft_byte(8'h01); ft_byte(8'h00); ft_byte(8'h00);
+            expect_reply(ft_replies, 8'h02, "FWCALL while busy");
+
+            // Done: an empty call is accepted again.
+            mbox_write(11'h004, 32'h6400_0284);
+            ft_byte(8'h3f); ft_byte(8'h01); ft_byte(8'h00); ft_byte(8'h00);
+            expect_reply(ft_replies, 8'h01, "empty FWCALL after done");
+            mbox_read(11'h000, word);
+            if (word !== {6'd0, 10'd0, 8'h01, 7'd0, 1'b1}) $fatal(1, "empty call CTRL %h", word);
+            mbox_write(11'h004, 32'h0000_0284);
+            mbox_write(11'h000, 32'h1);
+
+            // Oversized payloads are refused and consumed.
+            ft_byte(8'h3f); ft_byte(8'h02); ft_byte(8'h02); ft_byte(8'h01);
+            for (int i = 0; i < 513; i++) ft_byte(8'h30);
+            ft_byte(8'h30);
+            expect_reply(ft_replies, 8'h03, "oversized FWCALL");
+            expect_reply(ft_replies, 8'h0A, "VERSION after oversized FWCALL");
+            mbox_read(11'h000, word);
+            if (word[0]) $fatal(1, "oversized FWCALL was queued");
+        end
+        cs = 1;
+
+        $display("PASS HOST_PROTOCOL: admission, framing, reply retention, cross-port START/STOP, LOGPOLL, atomic TOCTOU, and FWCALL/FWSTAT");
         $finish;
     end
 

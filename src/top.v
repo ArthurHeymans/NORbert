@@ -689,6 +689,12 @@ module top(
         .trap_notify_index(trap_notify_index),
         .trap_notify_addr(trap_notify_addr),
 
+        // No firmware on this board: CMD_FWCALL is rejected.
+        .fw_open(), .fw_op(), .fw_wr(), .fw_wdata(), .fw_commit(),
+        .fw_accept(1'b0),
+        .fw_status(32'h0000_0080),
+        .port0_idle(),
+
         .led(led_out)
     );
     

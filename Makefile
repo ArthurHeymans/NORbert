@@ -194,6 +194,7 @@ VERILOG_20K_FILES := \
 	src/spi_xip_icache.v \
 	src/rmii_nic.v \
 	src/eth_p9_bridge.v \
+	src/fw_mailbox.v \
 	src/soc_top.v \
 	src/uart.v \
 	src/fifo.v \
@@ -268,7 +269,7 @@ test-soc: fw-build
 	verilator --binary --timing -j 4 --top-module rv32_soc_tb -Isrc \
 		-Wno-CASEINCOMPLETE -Wno-PINMISSING -Wno-TIMESCALEMOD \
 		--Mdir "$$build/rv32_soc_tb" \
-		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v src/soc_top.v \
+		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v src/fw_mailbox.v src/soc_top.v \
 		src/uart.v src/fifo.v src/util.v tests/rv32_soc_tb.sv >"$$build/rv32_soc_tb.log" 2>&1 \
 		|| { cat "$$build/rv32_soc_tb.log"; exit 1; }; \
 	"$$build/rv32_soc_tb/Vrv32_soc_tb"
