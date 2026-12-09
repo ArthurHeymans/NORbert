@@ -11,7 +11,8 @@ timeout 120
 
 [engines]
 prove: abc pdr
-cover: smtbmc --nopresat --syn --stbv z3
+# Keep the cover model word-level; gate mapping is unnecessary here.
+cover: smtbmc --nopresat --stbv z3
 
 [script]
 prove: read_verilog -formal -sv host_protocol.v chip_profile_store.v fifo.v host_write_abort.sv
