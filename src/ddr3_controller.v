@@ -6,8 +6,9 @@
 //     tRCD during SPI address reception.
 //   - 64-bit BL8 reads (2x 32-bit back-to-back with early data_ready_lo for
 //     progressive SPI beat publish) and single-shot 64-bit BC4 writes (din64).
-//   - Per-lane write leveling, read calibration, and fail-closed boot-time
-//     write-phase auto-training (WRITE_TRAIN).
+//   - Per-lane write leveling, read-gate calibration (READ_CALIB),
+//     fail-closed write-phase auto-training (WRITE_TRAIN), and boot-time
+//     per-lane DQSR90 read-eye centering (READ_EYE_CAL).
 //   - JEDEC-compliant tRFC = 12 pclk (120 ns) for 1Gb DDR3 auto-refresh.
 //   - Shared RESET net (~rst_lock_n) across OSER8_MEM and IDES8_MEM for clean
 //     Siloom IOLOGIC packing.
@@ -68,7 +69,7 @@ module ddr3_controller #(
     output reg                    data_ready = 1'b0,
     output reg                    busy       = 1'b1,
     output wire                   row_open,  // 1 when in ROW_OPEN and ready for rd_open/pre
-    output wire                   init_done, // 1 when write leveling + read calib + write train passed
+    output wire                   init_done, // 1 when write leveling + read calib + write train + read-eye cal passed
 
     // Calibration diagnostics
     output wire                   write_level_done,
@@ -179,25 +180,26 @@ module ddr3_controller #(
     assign dout64 = {dq_in[1], dq_in[0], data_ready_lo ? {dq_in[1], dq_in[0]} : dout64_lo};
 
     // FSM states
-    localparam [3:0]
-        RST_WAIT       = 4'd0,
-        CKE_WAIT       = 4'd1,
-        CONFIG         = 4'd2,
-        ZQCL           = 4'd3,
-        IDLE           = 4'd4,
-        READ           = 4'd5,
-        WRITE          = 4'd6,
-        REFRESH        = 4'd7,
-        WRITE_LEVELING = 4'd8,
-        READ_CALIB     = 4'd9,
-        ACT_WAIT       = 4'd10,
-        ROW_OPEN       = 4'd11,
-        READ_OPEN      = 4'd12,
-        PRE_WAIT       = 4'd13,
-        WRITE_TRAIN    = 4'd14,
-        PRE_HOLD       = 4'd15;
+    localparam [4:0]
+        RST_WAIT       = 5'd0,
+        CKE_WAIT       = 5'd1,
+        CONFIG         = 5'd2,
+        ZQCL           = 5'd3,
+        IDLE           = 5'd4,
+        READ           = 5'd5,
+        WRITE          = 5'd6,
+        REFRESH        = 5'd7,
+        WRITE_LEVELING = 5'd8,
+        READ_CALIB     = 5'd9,
+        ACT_WAIT       = 5'd10,
+        ROW_OPEN       = 5'd11,
+        READ_OPEN      = 5'd12,
+        PRE_WAIT       = 5'd13,
+        WRITE_TRAIN    = 5'd14,
+        PRE_HOLD       = 5'd15,
+        READ_EYE_CAL   = 5'd16;
 
-    reg [3:0]  state = RST_WAIT;
+    reg [4:0]  state = RST_WAIT;
     reg [4:0]  cycle = 5'd0;
     reg [2:0]  ras_cnt = 3'd0; // pclk cycles since split ACTIVATE (tRAS >= 15 nCK = 4 pclk)
     reg        tick  = 1'b0;
@@ -210,7 +212,6 @@ module ddr3_controller #(
     reg [63:0] din64_q = 64'd0;
 
     assign row_open  = (state == ROW_OPEN) && !busy;
-    assign init_done = wtrain_ok0 && wtrain_ok1 && wtrain_done;
 
     // {nRAS, nCAS, nWE} commands
     localparam [2:0]
@@ -285,13 +286,97 @@ module ddr3_controller #(
     assign rclkpos          = rclkpos0;
     assign rclksel          = rclksel0;
 
+    // Boot-time per-lane DQSR90 read-eye sweep & centering (READ_EYE_CAL)
+    localparam [3:0]
+        EYE_WRITE     = 4'd0,
+        EYE_RELOAD    = 4'd1,
+        EYE_LOAD_REL  = 4'd2,
+        EYE_STEP_NEG  = 4'd3,
+        EYE_DIR_WAIT  = 4'd4,
+        EYE_READ      = 4'd5,
+        EYE_EVAL      = 4'd6,
+        EYE_STEP_UP   = 4'd7,
+        EYE_PARK_INIT = 4'd8,
+        EYE_PARK      = 4'd9;
+
+    reg        eye_cal_done   = 1'b0;
+    reg        eye_cal_ok0    = 1'b0;
+    reg        eye_cal_ok1    = 1'b0;
+    reg [3:0]  eye_sub        = EYE_WRITE;
+    reg [1:0]  eye_pat        = 2'd0;
+    reg [1:0]  eye_rep        = 2'd0;
+    reg        eye_pass0      = 1'b1;
+    reg        eye_pass1      = 1'b1;
+    reg [5:0]  eye_neg_limit  = 6'd0;
+    reg [5:0]  eye_sweep_max  = 6'd0;
+    reg [5:0]  eye_idx        = 6'd0;
+    reg [5:0]  eye_move_rem0  = 6'd0;
+    reg [5:0]  eye_move_rem1  = 6'd0;
+    reg        eye_move_hi    = 1'b0;
+    reg [1:0]  eye_settle     = 2'd0;
+    reg        eye_in_run0    = 1'b0;
+    reg        eye_in_run1    = 1'b0;
+    reg [5:0]  eye_cur_lo0    = 6'd0;
+    reg [5:0]  eye_cur_lo1    = 6'd0;
+    reg [5:0]  eye_cur_len0   = 6'd0;
+    reg [5:0]  eye_cur_len1   = 6'd0;
+    reg [5:0]  eye_best_lo0   = 6'd0;
+    reg [5:0]  eye_best_hi0   = 6'd0;
+    reg [5:0]  eye_best_len0  = 6'd0;
+    reg [5:0]  eye_best_lo1   = 6'd0;
+    reg [5:0]  eye_best_hi1   = 6'd0;
+    reg [5:0]  eye_best_len1  = 6'd0;
+    reg        dll_stop       = 1'b0;
+    reg [7:0]  dllstep_q      = 8'd0;
+    reg        wtrain_shifting = 1'b0;
+
+    reg        dqs_rloadn0    = 1'b0;
+    reg        dqs_rloadn1    = 1'b0;
+    reg        dqs_rmove0     = 1'b0;
+    reg        dqs_rmove1     = 1'b0;
+    reg        dqs_rdir0      = 1'b0;
+    reg        dqs_rdir1      = 1'b0;
+
+    function [63:0] eye_pattern(input [1:0] pat);
+        case (pat)
+            2'd0: eye_pattern = 64'hFF00_00FF_AA55_55AA;
+            2'd1: eye_pattern = 64'h807F_7F80_00FF_FF00;
+            2'd2: eye_pattern = 64'h33CC_CC33_0F0F_F0F0;
+            2'd3: eye_pattern = 64'h0000_FFFF_FFFF_0000;
+        endcase
+    endfunction
+
+    wire [63:0] eye_exp_data = eye_pattern(eye_pat);
+    wire        eye_lane0_ok = ({dout64[55:48], dout64[39:32], dout64[23:16], dout64[7:0]} ==
+                                {eye_exp_data[55:48], eye_exp_data[39:32], eye_exp_data[23:16], eye_exp_data[7:0]});
+    wire        eye_lane1_ok = ({dout64[63:56], dout64[47:40], dout64[31:24], dout64[15:8]} ==
+                                {eye_exp_data[63:56], eye_exp_data[47:40], eye_exp_data[31:24], eye_exp_data[15:8]});
+
 `ifdef SIM
     localparam WLEVEL_COUNT = 2;
     localparam RCALIB_COUNT = 2;
+    localparam [1:0] EYE_REPS_MAX  = 2'd1;
+    localparam [5:0] EYE_NEG_MAX   = 6'd12;
+    localparam [5:0] EYE_POS_MAX   = 6'd12;
+    localparam [5:0] EYE_MIN_WIDTH = 6'd3;
 `else
     localparam WLEVEL_COUNT = 8;
     localparam RCALIB_COUNT = 8;
+    localparam [1:0] EYE_REPS_MAX  = 2'd3;
+    localparam [5:0] EYE_NEG_MAX   = 6'd24;
+    localparam [5:0] EYE_POS_MAX   = 6'd24;
+    localparam [5:0] EYE_MIN_WIDTH = 6'd3;
 `endif
+
+    wire [6:0]  eye_mid0_sum  = {1'b0, eye_best_lo0}  + {1'b0, eye_best_hi0};
+    wire [6:0]  eye_mid1_sum  = {1'b0, eye_best_lo1}  + {1'b0, eye_best_hi1};
+    wire [7:0]  dllstep;
+    wire [7:0]  dll_headroom  = (dllstep_q >= 8'd127) ? 8'd0 : (8'd127 - dllstep_q);
+    wire [5:0]  eye_neg_clamp = (dllstep_q > {2'b00, EYE_NEG_MAX}) ? EYE_NEG_MAX : dllstep_q[5:0];
+    wire [5:0]  eye_pos_clamp = (dll_headroom > {2'b00, EYE_POS_MAX}) ? EYE_POS_MAX : dll_headroom[5:0];
+
+    assign init_done = wtrain_ok0 && wtrain_ok1 && wtrain_done &&
+                       eye_cal_ok0 && eye_cal_ok1 && eye_cal_done;
 
     // Main FSM
     always @(posedge pclk) begin
@@ -518,7 +603,7 @@ module ddr3_controller #(
 
                 // ---------------------------------------------------------
                 // Full READ (ACTIVATE on c0.s2 + lower-32b READ on c2.s2 +
-                //            upper-32b READ+AP on c9.s2 when wtrain_done)
+                //            upper-32b READ+AP on c10.s2 when wtrain_done)
                 // ---------------------------------------------------------
                 READ: begin
                     if (cycle == 5'(RCD/4 + 1)) begin // cycle 2 (8 nCK after ACTIVATE)
@@ -533,7 +618,7 @@ module ddr3_controller #(
                         A[3]  <= {1'b1, 1'b0, !wtrain_done, addr_q[COL_WIDTH-1:0]};
                         dqs_hold <= 1'b1;
                     end else if (cycle == 5'((RCD + CAS + SERDES)/4 + 2)) begin // cycle 9
-                        if (wtrain_done)
+                        if (wtrain_done && eye_cal_done)
                             data_ready_lo <= 1'b1;
                     end else if (cycle == 5'((RCD + CAS + SERDES)/4 + 3)) begin // cycle 10
                         if (wtrain_done) begin
@@ -566,10 +651,30 @@ module ddr3_controller #(
                         end
                     end else if (cycle == 5'd11 && wtrain_done) begin
                         dqs_hold <= 1'b1;
-                    end else if (cycle == 5'd17 && wtrain_done) begin
+                    end else if (cycle == 5'd17 && wtrain_done && eye_cal_done) begin
                         data_ready <= 1'b1;
                         busy       <= 1'b0;
                         state      <= IDLE;
+                    end else if (cycle == 5'd18 && wtrain_done && !eye_cal_done) begin
+                        // Upper 32b read issued at c10 arrives on dq_in at c18 (+8 pclk,
+                        // matching dout64_lo capture at c10 after c2 read and bridge capture
+                        // one cycle after data_ready <= 1 at c17).
+                        eye_pass0 <= eye_pass0 & eye_lane0_ok;
+                        eye_pass1 <= eye_pass1 & eye_lane1_ok;
+                        if (eye_pat == 2'd3) begin
+                            eye_pat <= 2'd0;
+                            if (eye_rep == EYE_REPS_MAX) begin
+                                eye_sub <= EYE_EVAL;
+                            end else begin
+                                eye_rep <= eye_rep + 2'd1;
+                                eye_sub <= EYE_READ;
+                            end
+                        end else begin
+                            eye_pat <= eye_pat + 2'd1;
+                            eye_sub <= EYE_READ;
+                        end
+                        cycle <= 5'd0;
+                        state <= READ_EYE_CAL;
                     end
                 end
 
@@ -726,13 +831,24 @@ module ddr3_controller #(
                             dm_out1[4]      <= wtrain_done ? 1'b0 : !(addr_q[1:0] == 2'b11);
                         end
                     end else if (cycle == 5'd7) begin // 28 nCK -> full tWR+tRP margin
-                        if (wtrain_done) begin
-                            busy  <= 1'b0;
-                            state <= IDLE;
-                        end else begin
+                        if (!wtrain_done) begin
                             wtrain_step <= wtrain_step + 3'd1;
                             cycle       <= 5'd0;
                             state       <= WRITE_TRAIN;
+                        end else if (!eye_cal_done) begin
+                            if (eye_pat == 2'd3) begin
+                                eye_pat    <= 2'd0;
+                                eye_settle <= 2'd0;
+                                eye_sub    <= EYE_RELOAD;
+                            end else begin
+                                eye_pat <= eye_pat + 2'd1;
+                                eye_sub <= EYE_WRITE;
+                            end
+                            cycle <= 5'd0;
+                            state <= READ_EYE_CAL;
+                        end else begin
+                            busy  <= 1'b0;
+                            state <= IDLE;
                         end
                     end
                 end
@@ -742,8 +858,13 @@ module ddr3_controller #(
                 // ---------------------------------------------------------
                 REFRESH: begin
                     if (cycle == 5'(RFC/4)) begin // cycle 12
-                        busy  <= 1'b0;
-                        state <= IDLE;
+                        if (wtrain_done && !eye_cal_done) begin
+                            cycle <= 5'd0;
+                            state <= READ_EYE_CAL;
+                        end else begin
+                            busy  <= 1'b0;
+                            state <= IDLE;
+                        end
                     end
                 end
 
@@ -817,7 +938,8 @@ module ddr3_controller #(
                 end
 
                 // ---------------------------------------------------------
-                // Read Calibration (independent per DQS byte lane)
+                // Read Calibration (independent per DQS byte lane: lock on
+                // the DQS preamble leading edge where RBURST first fires)
                 // ---------------------------------------------------------
                 READ_CALIB: begin
                     if (cycle == 5'd0) begin
@@ -829,10 +951,10 @@ module ddr3_controller #(
                         rcalib_done1 <= 1'b0;
                         rcalib_cnt0  <= 4'd0;
                         rcalib_cnt1  <= 4'd0;
-`ifdef SIM
-                        rclkpos0 <= 2'd1; rclksel0 <= 3'd6;
-                        rclkpos1 <= 2'd1; rclksel1 <= 3'd6;
-`endif
+                        rclkpos0     <= 2'd0;
+                        rclksel0     <= 3'd0;
+                        rclkpos1     <= 2'd0;
+                        rclksel1     <= 3'd0;
                     end else if (cycle == 5'(RCD/4 + 1)) begin
                         {nRAS[2], nCAS[2], nWE[2]} <= CMD_Read;
                         A[0] <= 13'h1000; A[1] <= 13'h1000; A[2] <= 13'h1000; A[3] <= 13'h1000; // BL8, col 0
@@ -870,13 +992,6 @@ module ddr3_controller #(
                             cycle <= 5'(RCD/4 + 1);
                         end
                     end else if (cycle == 5'(RCD/4 + 11 + RP/4 + 1)) begin
-`ifdef SIM
-                        wtrain_ok0  <= 1'b1;
-                        wtrain_ok1  <= 1'b1;
-                        wtrain_done <= 1'b1;
-                        busy        <= 1'b0;
-                        state       <= IDLE;
-`else
                         wtrain_step  <= 3'd0;
                         wtrain_pass0 <= 2'd0;
                         wtrain_pass1 <= 2'd0;
@@ -885,16 +1000,43 @@ module ddr3_controller #(
                         wr_phase1    <= 2'd0;
                         cycle        <= 5'd0;
                         state        <= WRITE_TRAIN;
-`endif
                     end
                 end
 
                 // ---------------------------------------------------------
                 // Per-lane write phase auto-training (fail-closed, fresh
-                // pattern per try, single 64-bit BL8 readback verification)
+                // pattern per try, single 64-bit BL8 readback verification).
+                // Tries 0..2 test wr_phase 0..2 at nominal DLLSTEP; if a lane
+                // still fails (read eye offset from nominal), tries 3..5 shift
+                // that lane -10 taps and tries 6..8 shift it +10 taps so
+                // WRITE_TRAIN can lock before READ_EYE_CAL sweeps both lanes.
                 // ---------------------------------------------------------
                 WRITE_TRAIN: begin
-                    if (wtrain_step <= 3'd3) begin
+                    if (wtrain_shifting) begin
+                        if (eye_settle != 2'd0) begin
+                            dqs_rmove0 <= 1'b0;
+                            dqs_rmove1 <= 1'b0;
+                            eye_settle <= eye_settle - 2'd1;
+                            if (eye_settle == 2'd1 && eye_move_rem0 == 6'd0 && eye_move_rem1 == 6'd0)
+                                wtrain_shifting <= 1'b0;
+                        end else if (eye_move_rem0 == 6'd0 && eye_move_rem1 == 6'd0) begin
+                            dqs_rmove0 <= 1'b0;
+                            dqs_rmove1 <= 1'b0;
+                            eye_settle <= 2'd2;
+                        end else if (!eye_move_hi) begin
+                            dqs_rmove0  <= (eye_move_rem0 != 6'd0);
+                            dqs_rmove1  <= (eye_move_rem1 != 6'd0);
+                            eye_move_hi <= 1'b1;
+                        end else begin
+                            dqs_rmove0  <= 1'b0;
+                            dqs_rmove1  <= 1'b0;
+                            eye_move_hi <= 1'b0;
+                            if (eye_move_rem0 != 6'd0)
+                                eye_move_rem0 <= eye_move_rem0 - 6'd1;
+                            if (eye_move_rem1 != 6'd0)
+                                eye_move_rem1 <= eye_move_rem1 - 6'd1;
+                        end
+                    end else if (wtrain_step <= 3'd3) begin
                         {nRAS[2], nCAS[2], nWE[2]} <= CMD_BankActivate;
                         BA[0] <= 3'd0; BA[1] <= 3'd0; BA[2] <= 3'd0; BA[3] <= 3'd0;
                         A[0]  <= {ROW_WIDTH{1'b0}}; A[1] <= {ROW_WIDTH{1'b0}};
@@ -919,11 +1061,28 @@ module ddr3_controller #(
                         state    <= READ;
                     end else begin
                         if (wtrain_pass0 == 2'b11 && wtrain_pass1 == 2'b11) begin
-                            wtrain_ok0  <= 1'b1;
-                            wtrain_ok1  <= 1'b1;
-                            wtrain_done <= 1'b1;
-                            busy        <= 1'b0;
-                            state       <= IDLE;
+                            wtrain_ok0    <= 1'b1;
+                            wtrain_ok1    <= 1'b1;
+                            wtrain_done   <= 1'b1;
+                            eye_sub       <= EYE_WRITE;
+                            eye_pat       <= 2'd0;
+                            eye_rep       <= 2'd0;
+                            eye_pass0     <= 1'b1;
+                            eye_pass1     <= 1'b1;
+                            eye_in_run0   <= 1'b0;
+                            eye_in_run1   <= 1'b0;
+                            eye_cur_lo0   <= 6'd0;
+                            eye_cur_lo1   <= 6'd0;
+                            eye_cur_len0  <= 6'd0;
+                            eye_cur_len1  <= 6'd0;
+                            eye_best_lo0  <= 6'd0;
+                            eye_best_hi0  <= 6'd0;
+                            eye_best_len0 <= 6'd0;
+                            eye_best_lo1  <= 6'd0;
+                            eye_best_hi1  <= 6'd0;
+                            eye_best_len1 <= 6'd0;
+                            cycle         <= 5'd0;
+                            state         <= READ_EYE_CAL;
                         end else if (wtrain_tries == 4'd8) begin
                             // Fail closed: keep busy=1 and init_done=0
                             wtrain_ok0  <= (wtrain_pass0 == 2'b11);
@@ -935,6 +1094,31 @@ module ddr3_controller #(
                                 wr_phase0 <= (wr_phase0 == 2'd2) ? 2'd0 : (wr_phase0 + 2'd1);
                             if (wtrain_pass1 != 2'b11)
                                 wr_phase1 <= (wr_phase1 == 2'd2) ? 2'd0 : (wr_phase1 + 2'd1);
+                            if (wtrain_tries == 4'd2) begin
+                                // After trying all 3 write phases at nominal DLLSTEP,
+                                // shift any failing lane -10 taps (RDIR=1).
+                                dqs_rloadn0     <= (wtrain_pass0 != 2'b11) ? 1'b1 : dqs_rloadn0;
+                                dqs_rloadn1     <= (wtrain_pass1 != 2'b11) ? 1'b1 : dqs_rloadn1;
+                                dqs_rdir0       <= 1'b1;
+                                dqs_rdir1       <= 1'b1;
+                                eye_move_rem0   <= (wtrain_pass0 != 2'b11) ? 6'd10 : 6'd0;
+                                eye_move_rem1   <= (wtrain_pass1 != 2'b11) ? 6'd10 : 6'd0;
+                                eye_move_hi     <= 1'b0;
+                                eye_settle      <= 2'd2;
+                                wtrain_shifting <= 1'b1;
+                            end else if (wtrain_tries == 4'd5) begin
+                                // After trying all 3 write phases at -10 taps,
+                                // shift any still-failing lane +20 taps (to +10, RDIR=0).
+                                dqs_rloadn0     <= (wtrain_pass0 != 2'b11) ? 1'b1 : dqs_rloadn0;
+                                dqs_rloadn1     <= (wtrain_pass1 != 2'b11) ? 1'b1 : dqs_rloadn1;
+                                dqs_rdir0       <= 1'b0;
+                                dqs_rdir1       <= 1'b0;
+                                eye_move_rem0   <= (wtrain_pass0 != 2'b11) ? 6'd20 : 6'd0;
+                                eye_move_rem1   <= (wtrain_pass1 != 2'b11) ? 6'd20 : 6'd0;
+                                eye_move_hi     <= 1'b0;
+                                eye_settle      <= 2'd2;
+                                wtrain_shifting <= 1'b1;
+                            end
                             wtrain_tries <= wtrain_tries + 4'd1;
                             wtrain_pass0 <= 2'd0;
                             wtrain_pass1 <= 2'd0;
@@ -943,13 +1127,260 @@ module ddr3_controller #(
                     end
                 end
 
+                // ---------------------------------------------------------
+                // Per-lane DQSR90 read-eye sweep & centering (fail-closed).
+                // Freezes DLL while reloading DLLSTEP (RLOADN=0 -> 1), sweeps
+                // RMOVE symmetrically across [-neg_clamp .. +pos_clamp] within
+                // [0..127] with periodic DDR3 AUTO REFRESH every 4 taps, and
+                // parks each lane at the midpoint of its longest passing window
+                // (width >= EYE_MIN_WIDTH) with RLOADN=1.
+                // ---------------------------------------------------------
+                READ_EYE_CAL: begin
+                    case (eye_sub)
+                        EYE_WRITE: begin
+                            {nRAS[2], nCAS[2], nWE[2]} <= CMD_BankActivate;
+                            BA[0] <= 3'd0; BA[1] <= 3'd0; BA[2] <= 3'd0; BA[3] <= 3'd0;
+                            A[0]  <= {ROW_WIDTH{1'b0}}; A[1] <= {ROW_WIDTH{1'b0}};
+                            A[2]  <= {ROW_WIDTH{1'b0}}; A[3] <= {ROW_WIDTH{1'b0}};
+                            addr_q  <= {22'd0, eye_pat, 2'b00};
+                            din64_q <= eye_exp_data;
+                            cycle   <= 5'd1;
+                            state   <= WRITE;
+                        end
+
+                        EYE_RELOAD: begin
+                            // Pause DLL updates and pulse RLOADN=0 for 2 cycles so both
+                            // DQS delay lines and dllstep_q capture the exact same tap.
+                            dll_stop    <= 1'b1;
+                            dqs_rloadn0 <= 1'b0;
+                            dqs_rloadn1 <= 1'b0;
+                            dqs_rmove0  <= 1'b0;
+                            dqs_rmove1  <= 1'b0;
+                            dqs_rdir0   <= 1'b1;
+                            dqs_rdir1   <= 1'b1;
+                            dllstep_q   <= dllstep;
+                            if (eye_settle == 2'd2) begin
+                                eye_settle <= 2'd0;
+                                eye_sub    <= EYE_LOAD_REL;
+                            end else begin
+                                eye_settle <= eye_settle + 2'd1;
+                            end
+                        end
+
+                        EYE_LOAD_REL: begin
+                            // Release RLOADN=1 while DLL is stopped, then unfreeze DLL
+                            // once both DQS blocks have latched DLLSTEP.
+                            dqs_rloadn0   <= 1'b1;
+                            dqs_rloadn1   <= 1'b1;
+                            dqs_rmove0    <= 1'b0;
+                            dqs_rmove1    <= 1'b0;
+                            dqs_rdir0     <= 1'b1; // RDIR=1 decreases delay
+                            dqs_rdir1     <= 1'b1;
+                            dll_stop      <= 1'b0;
+                            eye_neg_limit <= eye_neg_clamp;
+                            eye_sweep_max <= eye_neg_clamp + eye_pos_clamp;
+                            eye_move_rem0 <= eye_neg_clamp;
+                            eye_move_rem1 <= eye_neg_clamp;
+                            eye_move_hi   <= 1'b0;
+                            if (eye_settle == 2'd1) begin
+                                eye_settle <= 2'd0;
+                                eye_sub    <= EYE_STEP_NEG;
+                            end else begin
+                                eye_settle <= eye_settle + 2'd1;
+                            end
+                        end
+
+                        EYE_STEP_NEG: begin
+                            if (eye_move_rem0 == 6'd0) begin
+                                dqs_rmove0 <= 1'b0;
+                                dqs_rmove1 <= 1'b0;
+                                eye_settle <= 2'd2;
+                                eye_sub    <= EYE_DIR_WAIT;
+                            end else if (!eye_move_hi) begin
+                                dqs_rmove0  <= 1'b1;
+                                dqs_rmove1  <= 1'b1;
+                                eye_move_hi <= 1'b1;
+                            end else begin
+                                dqs_rmove0    <= 1'b0;
+                                dqs_rmove1    <= 1'b0;
+                                eye_move_hi   <= 1'b0;
+                                eye_move_rem0 <= eye_move_rem0 - 6'd1;
+                                eye_move_rem1 <= eye_move_rem1 - 6'd1;
+                            end
+                        end
+
+                        EYE_DIR_WAIT: begin
+                            // Wait 2 idle pclk cycles after the last RMOVE falling edge
+                            // before flipping RDIR to 0 (increase delay).
+                            dqs_rmove0 <= 1'b0;
+                            dqs_rmove1 <= 1'b0;
+                            if (eye_settle == 2'd0) begin
+                                dqs_rdir0 <= 1'b0;
+                                dqs_rdir1 <= 1'b0;
+                                eye_idx   <= 6'd0;
+                                eye_pat   <= 2'd0;
+                                eye_rep   <= 2'd0;
+                                eye_pass0 <= 1'b1;
+                                eye_pass1 <= 1'b1;
+                                eye_sub   <= EYE_READ;
+                            end else begin
+                                eye_settle <= eye_settle - 2'd1;
+                            end
+                        end
+
+                        EYE_READ: begin
+                            {nRAS[2], nCAS[2], nWE[2]} <= CMD_BankActivate;
+                            BA[0] <= 3'd0; BA[1] <= 3'd0; BA[2] <= 3'd0; BA[3] <= 3'd0;
+                            A[0]  <= {ROW_WIDTH{1'b0}}; A[1] <= {ROW_WIDTH{1'b0}};
+                            A[2]  <= {ROW_WIDTH{1'b0}}; A[3] <= {ROW_WIDTH{1'b0}};
+                            addr_q   <= {22'd0, eye_pat, 2'b00};
+                            dqs_hold <= 1'b1;
+                            cycle    <= 5'd1;
+                            state    <= READ;
+                        end
+
+                        EYE_EVAL: begin
+                            // Lane 0 longest contiguous passing run
+                            if (eye_pass0) begin
+                                if (!eye_in_run0) begin
+                                    eye_in_run0  <= 1'b1;
+                                    eye_cur_lo0  <= eye_idx;
+                                    eye_cur_len0 <= 6'd1;
+                                    if (eye_best_len0 == 6'd0) begin
+                                        eye_best_len0 <= 6'd1;
+                                        eye_best_lo0  <= eye_idx;
+                                        eye_best_hi0  <= eye_idx;
+                                    end
+                                end else begin
+                                    eye_cur_len0 <= eye_cur_len0 + 6'd1;
+                                    if ((eye_cur_len0 + 6'd1) > eye_best_len0) begin
+                                        eye_best_len0 <= eye_cur_len0 + 6'd1;
+                                        eye_best_lo0  <= eye_cur_lo0;
+                                        eye_best_hi0  <= eye_idx;
+                                    end
+                                end
+                            end else begin
+                                eye_in_run0  <= 1'b0;
+                                eye_cur_len0 <= 6'd0;
+                            end
+
+                            // Lane 1 longest contiguous passing run
+                            if (eye_pass1) begin
+                                if (!eye_in_run1) begin
+                                    eye_in_run1  <= 1'b1;
+                                    eye_cur_lo1  <= eye_idx;
+                                    eye_cur_len1 <= 6'd1;
+                                    if (eye_best_len1 == 6'd0) begin
+                                        eye_best_len1 <= 6'd1;
+                                        eye_best_lo1  <= eye_idx;
+                                        eye_best_hi1  <= eye_idx;
+                                    end
+                                end else begin
+                                    eye_cur_len1 <= eye_cur_len1 + 6'd1;
+                                    if ((eye_cur_len1 + 6'd1) > eye_best_len1) begin
+                                        eye_best_len1 <= eye_cur_len1 + 6'd1;
+                                        eye_best_lo1  <= eye_cur_lo1;
+                                        eye_best_hi1  <= eye_idx;
+                                    end
+                                end
+                            end else begin
+                                eye_in_run1  <= 1'b0;
+                                eye_cur_len1 <= 6'd0;
+                            end
+
+                            if (eye_idx == eye_sweep_max) begin
+                                eye_settle <= 2'd2;
+                                eye_sub    <= EYE_PARK_INIT;
+                            end else begin
+                                eye_idx     <= eye_idx + 6'd1;
+                                eye_move_hi <= 1'b0;
+                                eye_sub     <= EYE_STEP_UP;
+                                // Periodic JEDEC AUTO REFRESH every 4 taps (~12 us < 9*tREFI)
+                                if (eye_idx[1:0] == 2'b11) begin
+                                    {nRAS[2], nCAS[2], nWE[2]} <= CMD_AutoRefresh;
+                                    cycle <= 5'd1;
+                                    state <= REFRESH;
+                                end
+                            end
+                        end
+
+                        EYE_STEP_UP: begin
+                            if (!eye_move_hi) begin
+                                dqs_rmove0  <= 1'b1;
+                                dqs_rmove1  <= 1'b1;
+                                eye_move_hi <= 1'b1;
+                            end else begin
+                                dqs_rmove0  <= 1'b0;
+                                dqs_rmove1  <= 1'b0;
+                                eye_move_hi <= 1'b0;
+                                eye_pat     <= 2'd0;
+                                eye_rep     <= 2'd0;
+                                eye_pass0   <= 1'b1;
+                                eye_pass1   <= 1'b1;
+                                eye_sub     <= EYE_READ;
+                            end
+                        end
+
+                        EYE_PARK_INIT: begin
+                            // Wait 2 idle pclk cycles before flipping RDIR=1, then step
+                            // back from eye_sweep_max to each lane's eye midpoint.
+                            dqs_rmove0 <= 1'b0;
+                            dqs_rmove1 <= 1'b0;
+                            if (eye_settle != 2'd0) begin
+                                eye_settle <= eye_settle - 2'd1;
+                                if (eye_settle == 2'd1) begin
+                                    dqs_rdir0 <= 1'b1; // RDIR=1 decreases delay
+                                    dqs_rdir1 <= 1'b1;
+                                end
+                            end else begin
+                                eye_move_rem0 <= eye_sweep_max - ((eye_best_len0 >= EYE_MIN_WIDTH) ? eye_mid0_sum[6:1] : eye_neg_limit);
+                                eye_move_rem1 <= eye_sweep_max - ((eye_best_len1 >= EYE_MIN_WIDTH) ? eye_mid1_sum[6:1] : eye_neg_limit);
+                                eye_move_hi   <= 1'b0;
+                                eye_sub       <= EYE_PARK;
+                            end
+                        end
+
+                        EYE_PARK: begin
+                            if (eye_move_rem0 == 6'd0 && eye_move_rem1 == 6'd0) begin
+                                dqs_rmove0   <= 1'b0;
+                                dqs_rmove1   <= 1'b0;
+                                eye_cal_ok0  <= (eye_best_len0 >= EYE_MIN_WIDTH);
+                                eye_cal_ok1  <= (eye_best_len1 >= EYE_MIN_WIDTH);
+                                eye_cal_done <= 1'b1;
+                                if (eye_best_len0 >= EYE_MIN_WIDTH && eye_best_len1 >= EYE_MIN_WIDTH) begin
+                                    busy  <= 1'b0;
+                                    state <= IDLE;
+                                end else begin
+                                    // Fail closed: keep busy=1 and init_done=0
+                                    busy <= 1'b1;
+                                end
+                            end else if (!eye_move_hi) begin
+                                dqs_rmove0  <= (eye_move_rem0 != 6'd0);
+                                dqs_rmove1  <= (eye_move_rem1 != 6'd0);
+                                eye_move_hi <= 1'b1;
+                            end else begin
+                                dqs_rmove0  <= 1'b0;
+                                dqs_rmove1  <= 1'b0;
+                                eye_move_hi <= 1'b0;
+                                if (eye_move_rem0 != 6'd0)
+                                    eye_move_rem0 <= eye_move_rem0 - 6'd1;
+                                if (eye_move_rem1 != 6'd0)
+                                    eye_move_rem1 <= eye_move_rem1 - 6'd1;
+                            end
+                        end
+
+                        default: eye_sub <= EYE_WRITE;
+                    endcase
+                end
+
                 default: state <= RST_WAIT;
             endcase
         end else begin
             busy          <= 1'b1;
             data_ready_lo <= 1'b0;
             data_ready    <= 1'b0;
-            DDR3_CKE     <= 1'b0;
+            dqs_hold      <= 1'b0;
+            DDR3_CKE      <= 1'b0;
             {nRAS[0], nCAS[0], nWE[0]} <= CMD_NOP;
             {nRAS[1], nCAS[1], nWE[1]} <= CMD_NOP;
             {nRAS[2], nCAS[2], nWE[2]} <= CMD_NOP;
@@ -959,36 +1390,72 @@ module ddr3_controller #(
 `else
             tick_counter <= 17'd60_000;
 `endif
-            tick         <= 1'b0;
-            cycle        <= 5'd0;
-            ras_cnt      <= 3'd0;
-            wlevel_done  <= 1'b0;
-            wlevel_done0 <= 1'b0;
-            wlevel_done1 <= 1'b0;
-            wlevel_cnt0  <= 4'd0;
-            wlevel_cnt1  <= 4'd0;
-            wstep_lane0  <= 8'd0;
-            wstep_lane1  <= 8'd0;
-            wr_phase0    <= 2'd1;
-            wr_phase1    <= 2'd0;
-            wtrain_done  <= 1'b0;
-            wtrain_ok0   <= 1'b0;
-            wtrain_ok1   <= 1'b0;
-            wtrain_step  <= 3'd0;
-            wtrain_pass0 <= 2'd0;
-            wtrain_pass1 <= 2'd0;
-            wtrain_tries <= 4'd0;
-            rcalib_done  <= 1'b0;
-            rcalib_done0 <= 1'b0;
-            rcalib_done1 <= 1'b0;
-            rcalib_cnt0  <= 4'd0;
-            rcalib_cnt1  <= 4'd0;
-            rclkpos0     <= 2'd0;
-            rclkpos1     <= 2'd0;
-            rclksel0     <= 3'd0;
-            rclksel1     <= 3'd0;
-            resetn_delay <= 1'b0;
-            state        <= RST_WAIT;
+            tick           <= 1'b0;
+            cycle          <= 5'd0;
+            ras_cnt        <= 3'd0;
+            wlevel_done    <= 1'b0;
+            wlevel_done0   <= 1'b0;
+            wlevel_done1   <= 1'b0;
+            wlevel_cnt0    <= 4'd0;
+            wlevel_cnt1    <= 4'd0;
+            wstep_lane0    <= 8'd0;
+            wstep_lane1    <= 8'd0;
+            wr_phase0      <= 2'd1;
+            wr_phase1      <= 2'd0;
+            wtrain_done    <= 1'b0;
+            wtrain_ok0     <= 1'b0;
+            wtrain_ok1     <= 1'b0;
+            wtrain_step    <= 3'd0;
+            wtrain_pass0   <= 2'd0;
+            wtrain_pass1   <= 2'd0;
+            wtrain_tries   <= 4'd0;
+            rcalib_done    <= 1'b0;
+            rcalib_done0   <= 1'b0;
+            rcalib_done1   <= 1'b0;
+            rcalib_cnt0    <= 4'd0;
+            rcalib_cnt1    <= 4'd0;
+            rclkpos0       <= 2'd0;
+            rclkpos1       <= 2'd0;
+            rclksel0       <= 3'd0;
+            rclksel1       <= 3'd0;
+            eye_cal_done   <= 1'b0;
+            eye_cal_ok0    <= 1'b0;
+            eye_cal_ok1    <= 1'b0;
+            eye_sub        <= EYE_WRITE;
+            eye_pat        <= 2'd0;
+            eye_rep        <= 2'd0;
+            eye_pass0      <= 1'b1;
+            eye_pass1      <= 1'b1;
+            eye_neg_limit  <= 6'd0;
+            eye_sweep_max  <= 6'd0;
+            eye_idx        <= 6'd0;
+            eye_move_rem0  <= 6'd0;
+            eye_move_rem1  <= 6'd0;
+            eye_move_hi     <= 1'b0;
+            eye_settle      <= 2'd0;
+            eye_in_run0     <= 1'b0;
+            eye_in_run1     <= 1'b0;
+            eye_cur_lo0     <= 6'd0;
+            eye_cur_lo1     <= 6'd0;
+            eye_cur_len0    <= 6'd0;
+            eye_cur_len1    <= 6'd0;
+            eye_best_lo0    <= 6'd0;
+            eye_best_hi0    <= 6'd0;
+            eye_best_len0   <= 6'd0;
+            eye_best_lo1    <= 6'd0;
+            eye_best_hi1    <= 6'd0;
+            eye_best_len1   <= 6'd0;
+            dll_stop        <= 1'b0;
+            dllstep_q       <= 8'd0;
+            wtrain_shifting <= 1'b0;
+            dqs_rloadn0    <= 1'b0;
+            dqs_rloadn1    <= 1'b0;
+            dqs_rmove0     <= 1'b0;
+            dqs_rmove1     <= 1'b0;
+            dqs_rdir0      <= 1'b0;
+            dqs_rdir1      <= 1'b0;
+            resetn_delay   <= 1'b0;
+            state          <= RST_WAIT;
         end
     end
 
@@ -1028,7 +1495,6 @@ module ddr3_controller #(
     // -------------------------------------------------------------------------
     // Gowin GW2A-18C SERDES IOLOGIC for DDR3
     // -------------------------------------------------------------------------
-    wire [7:0] dllstep;
 
 `ifdef SIM
     assign dllstep = 8'd25;
@@ -1040,7 +1506,7 @@ module ddr3_controller #(
     ) dll (
         .CLKIN(fclk),
         .RESET(~resetn),
-        .STOP(1'b0),
+        .STOP(dll_stop),
         .UPDNCNTL(1'b0),
         .STEP(dllstep),
         .LOCK(dlllock)
@@ -1052,31 +1518,6 @@ module ddr3_controller #(
     wire       clk_dqsr    [0:1];
     wire       clk_dqsw    [0:1];
     wire       clk_dqsw270 [0:1];
-
-    // Shift Lane 1 DQSR90 read strobe into the center of the DQ[15] eye (10 distinct
-    // RMOVE pulses, RDIR=1) after READ_CALIB to compensate Tang Primer 20K Lane 1 skew/SSO;
-    // Lane 0 stays at nominal DLLSTEP (RLOADN=0).
-    reg        dqs1_rloadn   = 1'b0;
-    reg        dqs1_rmove    = 1'b0;
-    reg  [4:0] dqs1_rcal_cnt = 5'd0;
-    always @(posedge pclk) begin
-        if (serdes_rst || !rcalib_done) begin
-            dqs1_rloadn   <= 1'b0;
-            dqs1_rmove    <= 1'b0;
-            dqs1_rcal_cnt <= 5'd0;
-        end else if (dqs1_rcal_cnt == 5'd0) begin
-            dqs1_rloadn   <= 1'b1; // Release load 1 cycle before stepping
-            dqs1_rmove    <= 1'b0;
-            dqs1_rcal_cnt <= 5'd1;
-        end else if (dqs1_rcal_cnt <= 5'd20) begin
-            dqs1_rloadn   <= 1'b1;
-            dqs1_rmove    <= dqs1_rcal_cnt[0]; // 10 distinct 1-cycle RMOVE pulses (RDIR=1)
-            dqs1_rcal_cnt <= dqs1_rcal_cnt + 5'd1;
-        end else begin
-            dqs1_rloadn   <= 1'b1;
-            dqs1_rmove    <= 1'b0;
-        end
-    end
 
     genvar i0, i1, i2, i3, i4;
     generate
@@ -1090,10 +1531,10 @@ module ddr3_controller #(
                 .DQSIN(DDR3_DQS[i0]),
                 .RESET(serdes_rst),
                 .HOLD(dqs_hold),
-                .RLOADN(i0 == 1 ? dqs1_rloadn : 1'b0),
+                .RLOADN(i0 == 0 ? dqs_rloadn0 : dqs_rloadn1),
                 .WLOADN(1'b0),
-                .RMOVE(i0 == 1 ? dqs1_rmove : 1'b0),
-                .RDIR(1'b1),
+                .RMOVE(i0 == 0 ? dqs_rmove0 : dqs_rmove1),
+                .RDIR(i0 == 0 ? dqs_rdir0 : dqs_rdir1),
                 .WMOVE(1'b0),
                 .DLLSTEP(dllstep),
                 .WSTEP(i0 == 0 ? wstep_lane0 : wstep_lane1),
