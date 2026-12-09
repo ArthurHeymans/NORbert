@@ -2,6 +2,7 @@
 impl/
 dist/
 tool/target/
+fw/target/
 
 # Tool caches
 .direnv/

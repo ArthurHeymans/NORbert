@@ -28,9 +28,11 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 // UART reads must complete inside the SDRAM refresh window. At 2 Mbaud a
 // 4 KiB read takes about 20 ms, leaving adequate margin.
 const UART_READ_BLOCK_SIZE: usize = 4_096;
+#[cfg(feature = "cli")]
+const ETHERNET_BLOCK_SIZE: usize = 1_440; // 180 x 8-byte DDR bursts; fits in 1500B MTU UDP datagram
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
 pub(crate) const SDRAM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
-#[cfg(any(feature = "ftdi", feature = "wasm", test))]
+#[cfg(any(feature = "ftdi", feature = "wasm", feature = "cli", test))]
 pub(crate) const DDR3_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +41,8 @@ pub(crate) enum ConnectionKind {
     Ft245,
     #[cfg(any(feature = "ftdi", feature = "wasm", test))]
     UsbBulk,
+    #[cfg(feature = "cli")]
+    Ethernet,
     Uart,
 }
 
@@ -49,6 +53,8 @@ impl ConnectionKind {
             Self::Ft245 => FT245_READ_BLOCK_SIZE,
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => ETHERNET_BLOCK_SIZE,
             Self::Uart => UART_READ_BLOCK_SIZE,
         }
     }
@@ -57,6 +63,8 @@ impl ConnectionKind {
         match self {
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => ETHERNET_BLOCK_SIZE,
             _ => MAX_WRITE_BLOCK_SIZE,
         }
     }
@@ -67,6 +75,8 @@ impl ConnectionKind {
             Self::Ft245 => SDRAM_SIZE_BYTES,
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => DDR3_SIZE_BYTES,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => DDR3_SIZE_BYTES,
             Self::Uart => SDRAM_SIZE_BYTES,
         }
     }
@@ -107,6 +117,26 @@ pub(crate) trait Transport {
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize>;
     async fn disconnect(&mut self) -> Result<()>;
     fn is_connected(&self) -> bool;
+
+    async fn bulk_read_aligned(
+        &mut self,
+        _address: u32,
+        _length: usize,
+        _block_size: usize,
+        _on_chunk: &mut dyn FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        None
+    }
+
+    async fn bulk_write_aligned(
+        &mut self,
+        _address: u32,
+        _data: &[u8],
+        _block_size: usize,
+        _progress: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Option<Result<()>> {
+        None
+    }
 }
 
 pub(crate) struct FlashDevice {
@@ -406,6 +436,19 @@ impl FlashDevice {
             remaining -= count;
         }
 
+        if remaining >= 8 {
+            let aligned_len = remaining / 8 * 8;
+            if let Some(res) = self
+                .transport
+                .bulk_read_aligned(current, aligned_len, self.read_block_size, &mut on_chunk)
+                .await
+            {
+                res?;
+                current += aligned_len as u32;
+                remaining -= aligned_len;
+            }
+        }
+
         while remaining >= 8 {
             let count = self.read_block_size.min(remaining / 8 * 8);
             let block = self.read_block(current, count).await?;
@@ -490,6 +533,24 @@ impl FlashDevice {
             remaining = &remaining[count..];
             progress(count)?;
             operation_number += 1;
+        }
+
+        if remaining.len() >= 8 {
+            let aligned_len = remaining.len() / 8 * 8;
+            if let Some(res) = self
+                .transport
+                .bulk_write_aligned(
+                    current_address,
+                    &remaining[..aligned_len],
+                    self.write_block_size,
+                    &mut progress,
+                )
+                .await
+            {
+                res?;
+                current_address += aligned_len as u32;
+                remaining = &remaining[aligned_len..];
+            }
         }
 
         while remaining.len() >= 8 {
