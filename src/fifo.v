@@ -31,7 +31,12 @@
    -1
 `endif
 
-module fifo(
+module fifo #(
+    parameter WIDTH = 8,
+    parameter NUM = 256,
+    parameter BITS = `CLOG2(NUM),
+    parameter [BITS-1:0] FREESPACE = 1
+)(
     input wire clk,
     input wire reset,
     // Write side
@@ -44,11 +49,6 @@ module fifo(
     output wire [WIDTH-1:0] read_data,
     input wire read_strobe
 );
-    parameter WIDTH = 8;
-    parameter NUM = 256;
-    parameter BITS = `CLOG2(NUM);
-    parameter [BITS-1:0] FREESPACE = 1;
-
     reg [BITS:0] count;
     reg [BITS-1:0] rd_ptr;
     reg [BITS-1:0] wr_ptr;
