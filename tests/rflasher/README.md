@@ -26,7 +26,9 @@ process; tests run serially.
 request acceptance and 12-system-tick busy latency. SPI is mode 0 with 12
 system ticks per half-SCK. Each IO0-IO3 line carries the host's level when the
 host drives it, else the flash's, else its pull-up; a lane both sides drive,
-or a flash output still enabled after CS# rises, is a bus fault. This tests
+or a flash output still enabled after CS# rises, is a bus fault. Byte-level
+requests run over the same pin path and fail on any fault; pin clients read
+the counts with `E`. This tests
 protocol/state behavior, not physical timing margins. Independent memory
 inspection checks array effects. Read chunks are capped at 512 bytes to keep
 pipe responses bounded.

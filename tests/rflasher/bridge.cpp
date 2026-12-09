@@ -121,30 +121,35 @@ public:
         }
         return host_output;
     }
+    // Plain SPI over the pin path, so byte requests get the same bus checks
+    // as pin clients; any fault fails the request.
     std::vector<uint8_t> spi(const std::vector<uint8_t>& data, bool finish = true) {
-        if (!dut.running) throw std::runtime_error("SPI transfer while STOPPED");
+        const uint32_t seen = contention + faults;
         // Byte requests own the bus as plain SPI; a pin client re-declares
         // its lanes only on a change, so do not interleave the two.
-        host_oe = 1;
-        dut.sck = 0; dut.cs = 0; dut.eval(); ticks(16);
+        drive(1);
         std::vector<uint8_t> output;
         for (uint8_t b : data) {
             uint8_t r = 0;
             for (int bit = 7; bit >= 0; --bit) {
-                host_val = (b >> bit) & 1; ticks(12);
-                dut.sck = 1; lines(); dut.eval(); prefetch(); ticks(12);
-                lines();
-                r = uint8_t((r << 1) | ((dut.io_in >> 1) & 1));
-                dut.sck = 0; dut.eval(); prefetch();
+                const uint8_t io0 = uint8_t(((b >> bit) & 1) << 2);
+                pins(io0);
+                pins(io0 | 1);
+                r = uint8_t((r << 1) | ((sample() >> 1) & 1));
             }
             output.push_back(r);
         }
+        fail_on_faults(seen);
         if (finish) release();
         return output;
     }
     void release() {
-        dut.cs = 1; dut.eval(); ticks(32);
-        if (dut.io_oe) throw std::runtime_error("flash still drives IO after CS high");
+        const uint32_t seen = contention + faults;
+        pins(2);
+        fail_on_faults(seen);
+    }
+    void fail_on_faults(uint32_t seen) const {
+        if (contention + faults != seen) throw std::runtime_error("bus fault in SPI request");
     }
     // Remote bitbang pin byte: bit 0 SCK, bit 1 CS#, bits 2-5 IO0-IO3.
     void pins(uint8_t value) {
