@@ -122,6 +122,76 @@ impl ProtocolCapabilities {
     }
 }
 
+fn validate_chip_config(total_size: u32, sfdp_table: &[u8], ram_size_bytes: u64) -> Result<u32> {
+    let erase_bursts = capacity_erase_bursts(total_size)
+        .context("chip size must be a power of two between 8 bytes and 128 MiB")?;
+    if u64::from(total_size) > ram_size_bytes {
+        bail!(
+            "chip size {} MiB exceeds {} MiB backing store",
+            total_size / (1024 * 1024),
+            ram_size_bytes / (1024 * 1024)
+        );
+    }
+    if sfdp_table.len() > 128 {
+        bail!("SFDP table exceeds 128 bytes");
+    }
+    Ok(erase_bursts)
+}
+
+/// The CHIPCONFIG and CHIPPROFILE requests that make the board emulate a
+/// chip, byte for byte as sent. Boot defaults record these same bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct ChipRequests {
+    pub(crate) config: Vec<u8>,
+    pub(crate) profile: Vec<u8>,
+}
+
+impl ChipRequests {
+    pub(crate) fn build(
+        chip: &crate::chip::FlashChip,
+        state: crate::profile::ChipState,
+        ram_size_bytes: u64,
+    ) -> Result<Self> {
+        use crate::chip::FlashChipExt;
+        let profile = crate::profile::ChipProfile::build(chip, state)?;
+        let sfdp = crate::sfdp::generate_sfdp(chip)?;
+        let erase_bursts = validate_chip_config(chip.total_size, &sfdp, ram_size_bytes)?;
+        let mut jedec = chip.jedec_id_bytes();
+        // Opcode 15 returns manufacturer + the legacy one-byte device ID.
+        if profile.as_bytes()[11] & 64 != 0 {
+            jedec[1] = chip.jedec_device as u8;
+            jedec[2] = 0;
+        }
+        let header = ChipConfigHeader::new(
+            jedec,
+            u8::from(chip.supports_4byte()),
+            erase_bursts,
+            sfdp.len() as u8,
+        )
+        .context("chip erase burst count exceeds the protocol field")?;
+        let mut config = Vec::with_capacity(size_of::<ChipConfigHeader>() + sfdp.len());
+        config.extend_from_slice(header.as_bytes());
+        config.extend_from_slice(&sfdp);
+        let mut request = Vec::with_capacity(129);
+        request.push(CMD_CHIPPROFILE);
+        request.extend_from_slice(profile.as_bytes());
+        Ok(Self {
+            config,
+            profile: request,
+        })
+    }
+}
+
+#[maybe_async::sync_impl]
+fn pause_ms(ms: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+}
+
+#[maybe_async::async_impl]
+async fn pause_ms(ms: u32) {
+    gloo_timers::future::TimeoutFuture::new(ms).await;
+}
+
 #[cfg_attr(feature = "cli", allow(dead_code))]
 #[maybe_async::maybe_async(?Send)]
 pub(crate) trait Transport {
@@ -599,48 +669,117 @@ impl FlashDevice {
         chip: &crate::chip::FlashChip,
         state: crate::profile::ChipState,
     ) -> Result<()> {
-        let profile = crate::profile::ChipProfile::build(chip, state)?;
-        let sfdp = crate::sfdp::generate_sfdp(chip)?;
-        self.validate_chip_config(chip.total_size, &sfdp)?;
+        let requests = ChipRequests::build(chip, state, self.ram_size_bytes)?;
         self.require_capability("chip profiles (requires protocol 9)", |c| {
             supports_chip_profile(c.version)
         })
         .await?;
         let was_running = self.prepare_stopped().await?;
-        use crate::chip::FlashChipExt;
-        let mut jedec = chip.jedec_id_bytes();
-        // Opcode 15 returns manufacturer + the legacy one-byte device ID.
-        if profile.as_bytes()[11] & 64 != 0 {
-            jedec[1] = chip.jedec_device as u8;
-            jedec[2] = 0;
-        }
-        self.configure_raw(jedec, chip.total_size, chip.supports_4byte(), &sfdp)
-            .await?;
-        let mut request = Vec::with_capacity(129);
-        request.push(CMD_CHIPPROFILE);
-        request.extend_from_slice(profile.as_bytes());
-        self.transport.write_all(&request).await?;
-        self.expect_ack("chip profile").await?;
+        self.send_chip_requests(&requests).await?;
         if was_running {
             self.start_emulation().await?;
         }
         Ok(())
     }
 
+    async fn send_chip_requests(&mut self, requests: &ChipRequests) -> Result<()> {
+        self.require_capability("chip profiles (requires protocol 9)", |c| {
+            supports_chip_profile(c.version)
+        })
+        .await?;
+        self.transport.write_all(&requests.config).await?;
+        self.expect_ack("chip config").await?;
+        self.transport.write_all(&requests.profile).await?;
+        self.expect_ack("chip profile").await
+    }
+
     fn validate_chip_config(&self, total_size: u32, sfdp_table: &[u8]) -> Result<u32> {
-        let erase_bursts = capacity_erase_bursts(total_size)
-            .context("chip size must be a power of two between 8 bytes and 128 MiB")?;
-        if u64::from(total_size) > self.ram_size_bytes {
-            bail!(
-                "chip size {} MiB exceeds {} MiB backing store",
-                total_size / (1024 * 1024),
-                self.ram_size_bytes / (1024 * 1024)
-            );
+        validate_chip_config(total_size, sfdp_table, self.ram_size_bytes)
+    }
+
+    /// Store `plan` on the TF card: apply its configuration now, then have
+    /// the firmware copy the image from DDR3 to the card. The image must
+    /// already be in DDR3. Emulation is left running only if the plan
+    /// starts it at power-on.
+    pub(crate) async fn boot_save(
+        &mut self,
+        plan: &crate::boot::BootPlan,
+        progress: impl FnMut(u8),
+    ) -> Result<()> {
+        let manifest = plan.manifest()?;
+        self.require_firmware_jobs().await?;
+        self.prepare_stopped().await?;
+        self.send_chip_requests(&plan.chip).await?;
+        self.set_hold(plan.hold).await?;
+        self.run_fw_job(fw::Job::Save, &manifest, progress).await?;
+        if plan.start {
+            self.start_emulation().await?;
         }
-        if sfdp_table.len() > 128 {
-            bail!("SFDP table exceeds 128 bytes");
+        Ok(())
+    }
+
+    async fn require_firmware_jobs(&mut self) -> Result<()> {
+        self.require_capability("TF card boot defaults (requires protocol 10)", |c| {
+            supports_firmware_jobs(c.version)
+        })
+        .await
+    }
+
+    /// Queue a firmware job and wait for it, reporting progress in percent.
+    pub(crate) async fn run_fw_job(
+        &mut self,
+        job: fw::Job,
+        payload: &[u8],
+        mut progress: impl FnMut(u8),
+    ) -> Result<()> {
+        // A job writes the card a sector at a time; a stalled card or
+        // firmware must not hang the host forever.
+        const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+        self.require_firmware_jobs().await?;
+        let header =
+            FwCallHeader::new(job, payload.len()).context("firmware job payload too large")?;
+        let mut request = Vec::with_capacity(size_of::<FwCallHeader>() + payload.len());
+        request.extend_from_slice(header.as_bytes());
+        request.extend_from_slice(payload);
+        self.transport.write_all(&request).await?;
+        match self.read_ack("firmware call").await? {
+            fw::FWCALL_QUEUED => {}
+            fw::FWCALL_BUSY => bail!("the board is still running another firmware job"),
+            fw::FWCALL_REJECTED => bail!("this board has no firmware to {}", job.name()),
+            response => bail!("firmware call: unexpected response 0x{response:02x}"),
         }
-        Ok(erase_bursts)
+        let mut last = (fw::State::Queued, Instant::now());
+        loop {
+            let status = self.fw_status().await?;
+            match status.state {
+                fw::State::Done => {
+                    progress(100);
+                    return Ok(());
+                }
+                fw::State::Failed(error) => bail!("{} failed: {}", job.name(), error.message()),
+                fw::State::Idle | fw::State::Absent => {
+                    bail!("the firmware dropped the {} job", job.name())
+                }
+                fw::State::Busy { progress: percent } => progress(percent),
+                fw::State::Queued => {}
+            }
+            if status.state != last.0 {
+                last = (status.state, Instant::now());
+            } else if last.1.elapsed() > STALL_TIMEOUT {
+                bail!("{} made no progress for {STALL_TIMEOUT:?}", job.name());
+            }
+            pause_ms(20).await;
+        }
+    }
+
+    pub(crate) async fn fw_status(&mut self) -> Result<fw::Status> {
+        self.require_firmware_jobs().await?;
+        self.transport.write_all(&[CMD_FWSTAT]).await?;
+        let mut reply = [0u8; 4];
+        reply[0] = self.read_ack("firmware status").await?;
+        self.read_exact(&mut reply[1..]).await?;
+        fw::Status::decode(reply)
+            .with_context(|| format!("firmware status: malformed reply {reply:02x?}"))
     }
 
     /// Explicit legacy/generic configuration, without chip-specific guarantees.

@@ -1,6 +1,8 @@
+mod boot;
 mod diagnostics;
 mod monitor;
 
+use boot::cmd_boot;
 use diagnostics::{cmd_ft_list, cmd_probe};
 use monitor::cmd_monitor;
 
@@ -513,6 +515,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 ..Default::default()
             },
         ),
+        Commands::Boot { action } => cmd_boot(cli, action),
         Commands::Hold { state } => cmd_hold(cli, *state),
         Commands::Monitor => cmd_monitor(cli),
         Commands::Toctou { action } => cmd_toctou(cli, action),

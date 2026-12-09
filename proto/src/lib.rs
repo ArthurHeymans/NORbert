@@ -11,6 +11,7 @@
 
 #![no_std]
 
+pub mod boot;
 pub mod fw;
 
 use zerocopy::{Immutable, IntoBytes};

@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
@@ -111,6 +111,12 @@ pub(crate) enum Commands {
         uid: Option<[u8; 8]>,
     },
 
+    /// Boot defaults on the Tang Primer 20K's TF card, applied at power-on
+    Boot {
+        #[command(subcommand)]
+        action: BootAction,
+    },
+
     /// Control target flash #HOLD pin for SPI bus sharing
     ///
     /// Asserts #HOLD on the existing SPI flash so NORbert can respond
@@ -166,6 +172,91 @@ pub(crate) enum Commands {
 pub(crate) enum HoldState {
     On,
     Off,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BootAction {
+    /// Save the image in DDR3 and this configuration to the card, and
+    /// apply the configuration now
+    Save {
+        #[command(flatten)]
+        defaults: BootArgs,
+
+        /// Load this file into DDR3 first; its length is the image size
+        #[arg(long, conflicts_with = "size")]
+        image: Option<PathBuf>,
+
+        /// Image size in bytes (default: the rest of the chip)
+        #[arg(long, value_parser = parse_address)]
+        size: Option<u32>,
+    },
+
+    /// Apply the card's defaults now, as at power-on
+    Apply,
+
+    /// Show the state of the last firmware job
+    Status,
+
+    /// Write BOOT.NRB and the image into a directory, such as a mounted card
+    Pack {
+        #[command(flatten)]
+        defaults: BootArgs,
+
+        /// Image file to copy onto the card
+        #[arg(long)]
+        image: PathBuf,
+
+        /// Destination directory (the card's root)
+        #[arg(long, value_name = "DIR")]
+        out_dir: PathBuf,
+    },
+
+    /// Describe a BOOT.NRB file
+    Inspect { file: PathBuf },
+}
+
+#[derive(Args)]
+pub(crate) struct BootArgs {
+    /// Path to a chip database directory (containing .ron files)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) chip_db: Option<PathBuf>,
+
+    /// Chip name to emulate (substring match, e.g. "W25Q128.V")
+    #[arg(short, long)]
+    pub(crate) chip: String,
+
+    /// Eight UID bytes in SPI response order, as 16 hex digits
+    #[arg(long, value_parser = crate::profile::parse_uid)]
+    pub(crate) uid: Option<[u8; 8]>,
+
+    /// Flash address of the image
+    #[arg(long, default_value = "0", value_parser = parse_address)]
+    pub(crate) offset: u32,
+
+    /// 8.3 name of the image file on the card
+    #[arg(long, default_value = crate::protocol::boot::DEFAULT_IMAGE_FILE)]
+    pub(crate) name: String,
+
+    /// Byte the rest of the chip is filled with
+    #[arg(long, default_value = "0xff", value_parser = parse_byte, conflicts_with = "no_fill")]
+    pub(crate) fill: u8,
+
+    /// Leave the rest of the chip as it is
+    #[arg(long)]
+    pub(crate) no_fill: bool,
+
+    /// Assert the target flash #HOLD
+    #[arg(long)]
+    pub(crate) hold: bool,
+
+    /// Start emulation once the image is loaded
+    #[arg(long)]
+    pub(crate) start: bool,
+}
+
+fn parse_byte(s: &str) -> std::result::Result<u8, String> {
+    let value = parse_address(s)?;
+    u8::try_from(value).map_err(|_| format!("{s} does not fit in a byte"))
 }
 
 #[derive(Subcommand)]
