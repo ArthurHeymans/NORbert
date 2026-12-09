@@ -53,6 +53,32 @@ make webui-flash-20k
    - Live SoC telemetry is exposed at `GET /api/sys`.
    - `/ws` tunnels raw Protocol 9 binary frames to `glue` Port 0, enforces `Origin == Host` against cross-site WebSocket hijacking, and allows a single active owner at a time (concurrent UDP requests return BUSY while a WebSocket session is open).
 
+## TF Card Boot Defaults
+
+The Dock's TF card can hold the chip configuration and flash image the board loads at power-on, so it comes back emulating the same chip after a power cut. The card needs an MBR partition with a FAT16 or FAT32 volume, and holds two files in its root:
+
+- `BOOT.NRB`: a manifest of at most 512 bytes. It names the image and where it goes in DDR3, the byte that fills the rest of the chip, whether to start emulation, and the chip configuration requests as `spi-flash-tool` sends them.
+- The raw image (`IMAGE.BIN` unless named otherwise).
+
+At power-on the firmware waits for DDR3, stops emulation, replays the recorded requests, fills the chip, loads the image and starts emulation if asked. Without a card or a manifest it leaves emulation stopped.
+
+```sh
+# Save over any transport: load bios.bin, configure the chip, write both to the card
+spi-flash-tool --usb boot save --chip W25Q128.V --image bios.bin --start
+
+# Or save what is already in DDR3 (default size: the rest of the chip)
+spi-flash-tool --eth 192.168.0.112 boot save --chip W25Q128.V --start
+
+# Prepare a card on a PC instead, then swap images by replacing IMAGE.BIN
+spi-flash-tool boot pack --chip W25Q128.V --image bios.bin --start --out-dir /media/tfcard
+
+spi-flash-tool --usb boot apply     # re-apply the card now
+spi-flash-tool --usb boot status    # last job: progress or error
+spi-flash-tool boot inspect /media/tfcard/BOOT.NRB
+```
+
+A save removes `BOOT.NRB` before writing the image and writes it again last, so a power cut during a save leaves a card that boots nothing rather than half an image. The Web UI's Device tab has the same save and apply actions.
+
 ## Security
 
 Ethernet control (`UDP :5346` and `/ws`) is unauthenticated and can stop emulation and modify DDR3 flash contents. Connect the Tang Primer 20K Ethernet port only to an isolated lab network.
