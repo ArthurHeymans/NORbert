@@ -4,8 +4,8 @@ use crate::device::{
     FT2232H_PID, FTDI_VID, NORBERT20K_EP_IN, NORBERT20K_EP_OUT, NORBERT20K_PID, NORBERT20K_VID,
 };
 use crate::protocol::{
-    CMD_LOGPOLL, CMD_PREFETCH, CMD_READ, CMD_VERSION, CMD_WRITE, PARSER_IDLE_RESET_MS, RamHeader,
-    is_supported_protocol_version,
+    CMD_FWCALL, CMD_FWSTAT, CMD_LOGPOLL, CMD_PREFETCH, CMD_READ, CMD_VERSION, CMD_WRITE,
+    PARSER_IDLE_RESET_MS, RamHeader, is_supported_protocol_version,
 };
 #[cfg(feature = "ftdi")]
 use anyhow::anyhow;
@@ -561,6 +561,9 @@ impl UdpTransport {
             CMD_WRITE => Ok((1, 0)),
             CMD_LOGPOLL => Ok((0, P9_UDP_FLAG_TERM_A0 | P9_UDP_FLAG_ONCE)),
             CMD_PREFETCH => Ok((1, P9_UDP_FLAG_ONCE)),
+            // A retried FWCALL must not queue the job twice.
+            CMD_FWCALL => Ok((1, P9_UDP_FLAG_ONCE)),
+            CMD_FWSTAT => Ok((4, 0)),
             _ => Ok((1, 0)),
         }
     }
@@ -971,6 +974,14 @@ mod udp_tests {
         assert_eq!(
             UdpTransport::classify_command(&[CMD_VERSION]).unwrap(),
             (1, 0)
+        );
+        assert_eq!(
+            UdpTransport::classify_command(&[CMD_FWSTAT]).unwrap(),
+            (4, 0)
+        );
+        assert_eq!(
+            UdpTransport::classify_command(&[CMD_FWCALL, 1, 0, 0]).unwrap(),
+            (1, P9_UDP_FLAG_ONCE)
         );
         assert!(UdpTransport::classify_command(&[]).is_err());
         assert!(UdpTransport::classify_command(&[CMD_READ, 0, 0]).is_err());

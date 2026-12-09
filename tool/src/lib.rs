@@ -4,6 +4,9 @@ compile_error!(
 );
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+mod boot;
+
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub mod chip;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
@@ -36,4 +39,4 @@ mod web;
 pub use protocol::{PrefetchFaults, supports_chip_profile};
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
-pub use web::WebFlashDevice;
+pub use web::{BootDefaults, WebFlashDevice};

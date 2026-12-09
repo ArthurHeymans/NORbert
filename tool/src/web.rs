@@ -1079,6 +1079,17 @@ impl WebFlashDevice {
     }
 }
 
+/// Where the TF card's image goes and what happens after it is loaded.
+#[derive(Clone, Copy, Debug)]
+pub struct BootDefaults {
+    pub offset: u32,
+    /// Defaults to the rest of the chip.
+    pub size: Option<u32>,
+    pub fill: bool,
+    pub hold: bool,
+    pub start: bool,
+}
+
 // Rust-only methods for the egui front end: their types are not exported
 // to JavaScript, so they stay out of the #[wasm_bindgen] block.
 impl WebFlashDevice {
@@ -1103,6 +1114,50 @@ impl WebFlashDevice {
                     ..Default::default()
                 },
             )
+            .await
+            .map_err(js_error)
+    }
+
+    /// Save the image already in DDR3 and this chip's configuration to the
+    /// TF card as boot defaults, applying the configuration now.
+    pub async fn boot_save(
+        &mut self,
+        chip: &crate::chip::FlashChip,
+        uid: Option<String>,
+        defaults: BootDefaults,
+        progress: impl FnMut(u8),
+    ) -> Result<(), JsValue> {
+        let uid = uid
+            .as_deref()
+            .map(crate::profile::parse_uid)
+            .transpose()
+            .map_err(js_error)?;
+        let plan = crate::boot::BootPlan::new(
+            chip,
+            crate::profile::ChipState {
+                uid,
+                ..Default::default()
+            },
+            crate::boot::ImagePlacement {
+                name: crate::protocol::boot::DEFAULT_IMAGE_FILE,
+                offset: defaults.offset,
+                size: defaults.size,
+            },
+            defaults.fill.then_some(0xFF),
+            defaults.hold,
+            defaults.start,
+        )
+        .map_err(js_error)?;
+        self.inner
+            .boot_save(&plan, progress)
+            .await
+            .map_err(js_error)
+    }
+
+    /// Apply the TF card's boot defaults now, as at power-on.
+    pub async fn boot_apply(&mut self, progress: impl FnMut(u8)) -> Result<(), JsValue> {
+        self.inner
+            .run_fw_job(crate::protocol::fw::Job::Apply, &[], progress)
             .await
             .map_err(js_error)
     }

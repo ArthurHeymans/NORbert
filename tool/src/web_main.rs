@@ -6,7 +6,7 @@ use js_sys::{Array, Function, Uint8Array};
 use spi_flash_tool::chip::{FlashChip, FlashChipExt};
 use spi_flash_tool::gowin::{self, FlashOptions, ProgramProgress};
 use spi_flash_tool::spi_log::{ActivityLog, HEADER};
-use spi_flash_tool::{PrefetchFaults, WebFlashDevice, supports_chip_profile};
+use spi_flash_tool::{BootDefaults, PrefetchFaults, WebFlashDevice, supports_chip_profile};
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -113,6 +113,11 @@ struct NorbertWebApp {
     toctou_mask: String,
     toctou_replace: String,
     ws_url: String,
+    boot_offset: String,
+    boot_size: String,
+    boot_fill: bool,
+    boot_hold: bool,
+    boot_start: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +178,11 @@ impl NorbertWebApp {
             toctou_mask: "0xFFF000".to_owned(),
             toctou_replace: "0x101000".to_owned(),
             ws_url: default_ws_url(),
+            boot_offset: "0x000000".to_owned(),
+            boot_size: String::new(),
+            boot_fill: true,
+            boot_hold: false,
+            boot_start: true,
         }
     }
 
@@ -637,6 +647,64 @@ impl NorbertWebApp {
                 Err(error) => {
                     set_error(&mut shared, format!("Download failed: {}", js_error(error)))
                 }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn boot_job(&self, save: Option<(Rc<FlashChip>, BootDefaults)>, ctx: &egui::Context) {
+        let uid = (!self.initial_uid.trim().is_empty()).then(|| self.initial_uid.trim().to_owned());
+        let state = self.state.clone();
+        let repaint = ctx.clone();
+        let what = if save.is_some() {
+            "Saving to the TF card"
+        } else {
+            "Applying the TF card"
+        };
+        {
+            let mut shared = state.borrow_mut();
+            shared.busy = true;
+            shared.status = format!("{what}...");
+            shared.status_error = false;
+        }
+        spawn_local(async move {
+            let mut device = state.borrow_mut().device.take();
+            let progress = {
+                let state = state.clone();
+                let repaint = repaint.clone();
+                move |percent: u8| {
+                    state.borrow_mut().status = format!("{what}... {percent}%");
+                    repaint.request_repaint();
+                }
+            };
+            let result = match (device.as_mut(), &save) {
+                (Some(device), Some((chip, defaults))) => {
+                    device.boot_save(chip, uid, *defaults, progress).await
+                }
+                (Some(device), None) => device.boot_apply(progress).await,
+                (None, _) => Err(wasm_bindgen::JsValue::from_str("No device connected")),
+            };
+            let running = match device.as_mut() {
+                Some(device) if device.is_connected() => device.status().await.ok(),
+                _ => None,
+            };
+            let mut shared = state.borrow_mut();
+            restore_device(&mut shared, device);
+            shared.busy = false;
+            if shared.device.is_some() {
+                shared.running = running;
+            }
+            match result {
+                Ok(()) => {
+                    shared.status = if save.is_some() {
+                        "Saved boot defaults to the TF card"
+                    } else {
+                        "Applied boot defaults from the TF card"
+                    }
+                    .to_owned();
+                    shared.status_error = false;
+                }
+                Err(error) => set_error(&mut shared, format!("{what} failed: {}", js_error(error))),
             }
             repaint.request_repaint();
         });
@@ -1235,6 +1303,60 @@ impl NorbertWebApp {
                     self.refresh(ctx);
                 }
             });
+            ui.add_space(16.0);
+            ui.separator();
+            ui.heading("TF Card Boot Defaults");
+            ui.label(
+                "Tang Primer 20K: save the configured chip and the image in DDR3 to the TF card. \
+                 The board applies them at every power-on.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Image offset:");
+                ui.add(egui::TextEdit::singleline(&mut self.boot_offset).desired_width(100.0));
+                ui.label("Size (blank: rest of chip):");
+                ui.add(egui::TextEdit::singleline(&mut self.boot_size).desired_width(100.0));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.boot_fill, "Fill the rest with 0xFF");
+                ui.checkbox(&mut self.boot_hold, "Assert #HOLD");
+                ui.checkbox(&mut self.boot_start, "Start emulation");
+            });
+            let boot_offset = parse_number(&self.boot_offset);
+            let boot_size = if self.boot_size.trim().is_empty() {
+                Some(None)
+            } else {
+                parse_number(&self.boot_size).map(Some)
+            };
+            ui.horizontal(|ui| {
+                let save = configured_chip.clone().zip(boot_offset).zip(boot_size);
+                if ui
+                    .add_enabled(
+                        !busy && save.is_some(),
+                        egui::Button::new("Save to TF card"),
+                    )
+                    .on_disabled_hover_text(
+                        "Configure a chip and enter a valid offset and size first",
+                    )
+                    .clicked()
+                    && let Some(((chip, offset), size)) = save
+                {
+                    let defaults = BootDefaults {
+                        offset,
+                        size,
+                        fill: self.boot_fill,
+                        hold: self.boot_hold,
+                        start: self.boot_start,
+                    };
+                    self.boot_job(Some((chip, defaults)), ctx);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Apply from TF card"))
+                    .clicked()
+                {
+                    self.boot_job(None, ctx);
+                }
+            });
+
             ui.horizontal(|ui| {
                 ui.label("Target flash #HOLD:");
                 let hold_enabled = self.state.borrow().hold_enabled;
