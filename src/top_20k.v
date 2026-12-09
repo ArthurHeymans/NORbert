@@ -1,22 +1,24 @@
 /*
- * NORbert 20K — SPI NOR Flash Emulator for Sipeed Tang Primer 20K (GW2A-18C)
+ * NORbert 20K — SPI NOR Flash & 4-bit Native SD Card Emulator for Sipeed Tang Primer 20K (GW2A-18C)
  *
  * Architecture:
- *   - 128 MB DDR3-800 backing store (64 MB addressable via NORbert Protocol 9)
+ *   - 128 MB DDR3-800 backing store (128 MB addressable via NORbert Protocol 10)
  *     using split ACTIVATE/READ_OPEN + 128-bit BL8 read cache for 40 MHz 0x03.
  *   - USB 2.0 High-Speed (480 Mbps) Vendor Bulk (EP1 IN/OUT, 512B) via onboard
  *     Microchip USB3317 ULPI PHY, bridged to 100 MHz system domain via async FIFOs.
- *   - Onboard Dock USB-UART (1 Mbaud @ 99.56 MHz) also wired as secondary transport.
- *   - Full NORbert Protocol 9 SPI NOR core: 1-1-1, 1-1-2, 1-2-2, 1-1-4, 1-4-4,
+ *   - Onboard Dock USB-UART (2 Mbaud @ 99.56 MHz) also wired as secondary transport.
+ *   - Full NORbert Protocol 10 SPI NOR core: 1-1-1, 1-1-2, 1-2-2, 1-1-4, 1-4-4,
  *     XIP continuous read, 3B/4B addressing, runtime chip profiles + SFDP,
  *     page program/erase, SPI bus logger, TOCTOU traps, #HOLD control.
+ *   - Full 4-bit native SD (SDHC/SDXC) memory card emulator on Dock PMOD J14 (3.3V Bank 3).
  *   - SPI target interface on Dock PMOD J12 (3.3V, Bank 0/1/2).
  */
 `default_nettype none
 
 module top #(
     parameter integer BYPASS_POWER_DETECT = 1,
-    parameter integer USB_SIM_FAST        = 0
+    parameter integer USB_SIM_FAST        = 0,
+    parameter integer ENABLE_SD           = 1
 ) (
     input  wire        sys_clk,       // 27 MHz crystal (H11)
     input  wire        sys_resetn,    // Active-low reset button (T2)
@@ -45,6 +47,11 @@ module top #(
     inout  wire        spi_io3_pin,   // IO3 / HOLD#
     input  wire        spi_power_pin, // Optional target power detect
     output wire        spi_debug_pin, // Debug output
+
+    // 4-bit Native SD card emulation interface (Dock PMOD J14, 3.3V Bank 3)
+    input  wire        sd_clk_pin,    // SD CLK
+    inout  wire        sd_cmd_pin,    // SD CMD (push-pull)
+    inout  wire [3:0]  sd_dat_pin,    // SD DAT[3:0]
 
     // DDR3-800 interface (H5TQ1G63EFR, 128 MB, x16; CS# hardwired to GND on SOM)
     inout  wire [15:0] DDR3_DQ,
@@ -165,8 +172,9 @@ module top #(
     wire spi_debug_out;
     wire hold_out;
 
+    wire emulation_mode;
     wire spi_power_present = BYPASS_POWER_DETECT ? 1'b1 : spi_power_in;
-    wire spi_active_out    = !spi_cs_pin && spi_power_present;
+    wire spi_active_out    = !spi_cs_pin && spi_power_present && !emulation_mode;
 
     assign spi_mosi_pin = (spi_io0_oe && spi_active_out) ? spi_io0_out : 1'bz;
     wire   spi_io0_in   = spi_mosi_pin;
@@ -204,15 +212,108 @@ module top #(
     end
 
     wire spi_running;
-    wire spi_reset_effective = spi_reset || !spi_running;
+    wire spi_reset_effective = spi_reset || !spi_running || emulation_mode;
+    wire sd_enable           = !reset && spi_running && emulation_mode && (ENABLE_SD != 0);
 
-    // -------------------------------------------------------------------------
-    // 4. NORbert SPI Transceiver
-    // -------------------------------------------------------------------------
+    // Shared DRAM bridge wires (declared ahead of both SD and SPI cores)
     wire [63:0] ram_read_buffer, ram_read_buffer_b, ram_write_buffer;
     wire        ram_read_valid_a, ram_read_valid_b;
     wire [3:0]  ram_read_beats_a, ram_read_beats_b;
     wire        ram_read_busy;
+    wire [1:0]  ram_access_cmd;
+    wire [25:0] ram_access_addr;
+    wire        ram_inhibit_refresh, ram_cmd_busy, ram_access_accept;
+
+    // -------------------------------------------------------------------------
+    // 3b. 4-bit Native SD Card Target I/O & Emulator Core
+    // -------------------------------------------------------------------------
+    wire sd_clk_in;
+    BUFG sd_clk_bufg (
+        .I(sd_clk_pin),
+        .O(sd_clk_in)
+    );
+
+    wire        sd_cmd_out, sd_cmd_oe;
+    wire [3:0]  sd_dat_out, sd_dat_oe;
+    wire        sd_active;
+    wire        sd_log_cmd_toggle, sd_log_is_acmd, sd_log_crc_err;
+    wire [5:0]  sd_log_cmd_idx;
+    wire [31:0] sd_log_cmd_arg;
+
+    wire [23:0] cfg_sd_sectors;
+    wire        cfg_sd_readonly, cfg_sd_hs_enable, cfg_sd_fall_launch;
+    wire        sd_dma_busy, sd_ram_inhibit, sd_ram_accept;
+    wire [1:0]  sd_ram_cmd;
+    wire [25:0] sd_ram_addr;
+    wire [63:0] sd_ram_data;
+
+    // Native SD drives CMD push-pull in all states; sd_card gates OE with sd_enable_r.
+    assign sd_cmd_pin    = (sd_enable && sd_cmd_oe) ? sd_cmd_out : 1'bz;
+    wire   sd_cmd_in     = sd_cmd_pin;
+
+    assign sd_dat_pin[0] = (sd_enable && sd_dat_oe[0]) ? sd_dat_out[0] : 1'bz;
+    assign sd_dat_pin[1] = (sd_enable && sd_dat_oe[1]) ? sd_dat_out[1] : 1'bz;
+    assign sd_dat_pin[2] = (sd_enable && sd_dat_oe[2]) ? sd_dat_out[2] : 1'bz;
+    assign sd_dat_pin[3] = (sd_enable && sd_dat_oe[3]) ? sd_dat_out[3] : 1'bz;
+    wire [3:0] sd_dat_in = sd_dat_pin;
+
+    generate
+        if (ENABLE_SD != 0) begin : gen_sd_card
+            sd_card #(
+                .DEFAULT_SECTORS(24'd262144)  // 128 MiB DDR3
+            ) sd_card_i (
+                .clk(clk),
+                .reset(reset),
+                .sd_enable(sd_enable),
+                .cfg_sectors(cfg_sd_sectors),
+                .cfg_readonly(cfg_sd_readonly),
+                .cfg_hs_enable(cfg_sd_hs_enable),
+                .cfg_fall_launch(cfg_sd_fall_launch),
+                .ram_access_cmd(sd_ram_cmd),
+                .ram_access_addr(sd_ram_addr),
+                .ram_write_data(sd_ram_data),
+                .ram_inhibit_refresh(sd_ram_inhibit),
+                .ram_cmd_busy(ram_cmd_busy),
+                .ram_access_accept(sd_ram_accept),
+                .ram_read_busy(ram_read_busy),
+                .ram_read_buffer(ram_read_buffer),
+                .sd_dma_busy(sd_dma_busy),
+                .sd_clk(sd_clk_in),
+                .sd_cmd_in(sd_cmd_in),
+                .sd_cmd_out(sd_cmd_out),
+                .sd_cmd_oe(sd_cmd_oe),
+                .sd_dat_in(sd_dat_in),
+                .sd_dat_out(sd_dat_out),
+                .sd_dat_oe(sd_dat_oe),
+                .sd_active(sd_active),
+                .log_cmd_toggle(sd_log_cmd_toggle),
+                .log_is_acmd(sd_log_is_acmd),
+                .log_crc_err(sd_log_crc_err),
+                .log_cmd_idx(sd_log_cmd_idx),
+                .log_cmd_arg(sd_log_cmd_arg)
+            );
+        end else begin : gen_no_sd
+            assign sd_cmd_out        = 1'b1;
+            assign sd_cmd_oe         = 1'b0;
+            assign sd_dat_out        = 4'hF;
+            assign sd_dat_oe         = 4'h0;
+            assign sd_active         = 1'b0;
+            assign sd_log_cmd_toggle = 1'b0;
+            assign sd_log_is_acmd    = 1'b0;
+            assign sd_log_crc_err    = 1'b0;
+            assign sd_log_cmd_idx    = 6'd0;
+            assign sd_log_cmd_arg    = 32'd0;
+            assign sd_dma_busy       = 1'b0;
+            assign sd_ram_cmd        = 2'b00;
+            assign sd_ram_addr       = 26'd0;
+            assign sd_ram_data       = 64'd0;
+            assign sd_ram_inhibit    = 1'b0;
+        end
+    endgenerate
+
+    // -------------------------------------------------------------------------
+    // 4. NORbert SPI Transceiver
+    // -------------------------------------------------------------------------
 
     wire        spi_active, prefetch_underrun, prefetch_thin;
     wire        spi_ram_inhibit_refresh, spi_ram_activate, spi_ram_read;
@@ -331,10 +432,6 @@ module top #(
     // -------------------------------------------------------------------------
     // 6. DDR3 <-> NORbert Bridge
     // -------------------------------------------------------------------------
-    wire [1:0]  ram_access_cmd;
-    wire [25:0] ram_access_addr;
-    wire        ram_inhibit_refresh, ram_cmd_busy, ram_access_accept;
-
     reg spi_activity_toggle = 1'b0;
     always @(posedge spi_clk_in)
         spi_activity_toggle <= ~spi_activity_toggle;
@@ -532,12 +629,12 @@ module top #(
         .trap_notify_strobe(trap_notify_strobe),
         .trap_notify_index(trap_notify_index),
         .trap_notify_addr(trap_notify_addr),
-        .sd_enable(1'b0),
-        .sd_log_cmd_toggle(1'b0),
-        .sd_log_is_acmd(1'b0),
-        .sd_log_crc_err(1'b0),
-        .sd_log_cmd_idx(6'd0),
-        .sd_log_cmd_arg(32'd0),
+        .sd_enable(sd_enable),
+        .sd_log_cmd_toggle(sd_log_cmd_toggle),
+        .sd_log_is_acmd(sd_log_is_acmd),
+        .sd_log_crc_err(sd_log_crc_err),
+        .sd_log_cmd_idx(sd_log_cmd_idx),
+        .sd_log_cmd_arg(sd_log_cmd_arg),
         .out_data_available(log_fifo_data_available),
         .out_read_data(log_fifo_read_data),
         .out_read_strobe(log_fifo_read_strobe)
@@ -548,7 +645,11 @@ module top #(
     // -------------------------------------------------------------------------
     wire [7:0] glue_led;
 
-    glue #(.MAX_BURST_BITS(24)) glue_i (
+    glue #(
+        .MAX_BURST_BITS(24),
+        .SD_SUPPORTED(ENABLE_SD != 0),
+        .SD_MAX_SECTORS(24'd262144)
+    ) glue_i (
         .clk(clk),
         .reset(reset),
         .spi_clk(spi_clk_in),
@@ -621,35 +722,37 @@ module top #(
         .trap_notify_strobe(trap_notify_strobe),
         .trap_notify_index(trap_notify_index),
         .trap_notify_addr(trap_notify_addr),
-        .emulation_mode(),
-        .cfg_sd_sectors(),
-        .cfg_sd_readonly(),
-        .cfg_sd_hs_enable(),
-        .cfg_sd_fall_launch(),
-        .sd_dma_busy(1'b0),
-        .sd_ram_cmd(2'b00),
-        .sd_ram_addr(26'd0),
-        .sd_ram_data(64'd0),
-        .sd_ram_inhibit(1'b0),
-        .sd_ram_accept(),
+        .emulation_mode(emulation_mode),
+        .cfg_sd_sectors(cfg_sd_sectors),
+        .cfg_sd_readonly(cfg_sd_readonly),
+        .cfg_sd_hs_enable(cfg_sd_hs_enable),
+        .cfg_sd_fall_launch(cfg_sd_fall_launch),
+        .sd_dma_busy(sd_dma_busy),
+        .sd_ram_cmd(sd_ram_cmd),
+        .sd_ram_addr(sd_ram_addr),
+        .sd_ram_data(sd_ram_data),
+        .sd_ram_inhibit(sd_ram_inhibit),
+        .sd_ram_accept(sd_ram_accept),
         .led(glue_led)
     );
 
     // -------------------------------------------------------------------------
     // 11. Status LEDs (active-low on Tang Primer 20K Dock)
     //     [0] DDR3 calibrated   [1] USB HS mode    [2] USB configured
-    //     [3] SPI running       [4] SPI active     [5] glue activity
+    //     [3] Emulation running [4] Target active  [5] SD mode / glue activity
     // -------------------------------------------------------------------------
-    reg [1:0] usb_hs_s = 2'b00;
-    reg [1:0] usb_cfg_s = 2'b00;
+    reg [1:0] usb_hs_s    = 2'b00;
+    reg [1:0] usb_cfg_s   = 2'b00;
+    reg [1:0] sd_active_s = 2'b00;
     always @(posedge clk) begin
-        usb_hs_s  <= {usb_hs_s[0],  usb_hs_mode};
-        usb_cfg_s <= {usb_cfg_s[0], usb_configured};
+        usb_hs_s    <= {usb_hs_s[0],    usb_hs_mode};
+        usb_cfg_s   <= {usb_cfg_s[0],   usb_configured};
+        sd_active_s <= {sd_active_s[0], sd_active};
     end
 
     assign led = ~{
-        glue_led[0],
-        spi_active_sys[1],
+        emulation_mode ? 1'b1 : glue_led[0],
+        spi_active_sys[1] || sd_active_s[1],
         spi_running,
         usb_cfg_s[1],
         usb_hs_s[1],

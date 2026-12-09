@@ -46,6 +46,66 @@ count from the end of each row away from the GND/3V3 pins:
 
 *Note: D3 and `#HOLD#` share the physical IO3 pin. Asserting `#HOLD` drives it low to silence a real flash on a shared bus.* The power-detect input has a pull-down and is bypassed by default (`BYPASS_POWER_DETECT` in `src/top.v`); clear that parameter to hold emulation in reset and keep the outputs disabled while the target is unpowered.
 
+## 4-Bit Native SD Card Emulation (Tang Primer 20K)
+
+The Tang Primer 20K build (`make build-20k`) includes a 3.3 V, 4-bit native SD memory card emulator alongside SPI NOR in a single bitstream. It uses SDHC-style block addressing over the board's 128 MiB of DDR3, below the standard SDHC capacity range. Hosts that enforce that range may reject it.
+
+The SD bus is on the Dock's PMOD J14 (the one shared with the microphone
+array connector). Its two signal rows carry these FPGA pins:
+
+| Row | | | | |
+|-----|------|------|------|------|
+| A | `P6` **CMD**  | `T7` **DAT1** | `P8` **DAT3** | `T9` (Dock WS2812 LED, leave free) |
+| B | `T6` **DAT0** | `R8` **CLK**  | `T8` **DAT2** | `P9` (free) |
+
+Connect the six signals and at least one ground. Do not connect the target's
+3.3 V supply to the Dock. Keep the leads short and run a ground next to `CLK`:
+on long flying leads the four `DAT` lines switching together disturb `CLK` and
+the released `CMD` line.
+
+SD and NOR share the same DDR3. Loading an SD image at address zero replaces
+NOR data in that range. Save any NOR data you need before loading the SD image.
+
+Switch modes and configure geometry while emulation is stopped (protocol v10):
+
+```sh
+spi-flash-tool --usb stop
+spi-flash-tool --usb mode sd
+spi-flash-tool --usb sd-config           # full 128 MiB, read-write, 25 MHz Default Speed
+spi-flash-tool --usb load sdcard.img     # loads up to 128 MiB over --usb (UART is capped at 64 MiB)
+spi-flash-tool --usb start
+spi-flash-tool --usb monitor             # logs SD CMD/ACMD traffic in real time
+```
+
+`sd-config` options:
+
+| Option | Effect |
+|---|---|
+| `--sectors N` | Card size in 512-byte sectors, a multiple of 1024 (default: all 128 MiB) |
+| `--readonly` | Reject writes in the card protocol; the reader may still expose a writable device |
+| `--hs` | Also offer experimental 50 MHz High Speed to the host |
+| `--falling-launch` | Drive `CMD`/`DAT` on the falling clock edge in Default Speed |
+
+**Output timing.** The SD specification has a Default Speed card drive its
+outputs on the falling clock edge. An emulator sits at the end of a cable,
+and the round trip through that cable comes out of the host's sampling
+budget. On a USB-SD-Mux reached over 20 cm jumper wires the reader samples
+about 15 ns after the falling edge while the data arrives 13 to 14 ns after
+it, and reads fail on unlucky data. NORbert therefore drives on the rising
+edge by default, like a High Speed card does. That suits every host that
+samples on the rising edge. Use `--falling-launch` for a host that samples at
+the falling edge.
+
+**High Speed** is experimental and off by default. On the USB-SD-Mux jumper-wire
+setup, the host negotiated High Speed but could time out or reset during reads
+even when USB readback of the same DDR3 image matched byte for byte. Use 25 MHz
+Default Speed for this setup. To fall back, detach the SD host and stop
+emulation. Run `sd-config` with the same options as before, omitting only
+`--hs`. Then start emulation and reinsert the card.
+
+`monitor` marks a command the card dropped for a bad CRC as `CRC ERROR
+(ignored)`. On a quiet bus that points at the wiring.
+
 ## Releases
 
 Tagged releases publish a Gowin `.fs` bitstream for the Tang Primer 25K. Download
