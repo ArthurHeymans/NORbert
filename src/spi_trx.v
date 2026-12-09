@@ -112,10 +112,21 @@ module spi_trx(
     reg spi_io1_oe_ff = 0;
     reg spi_io2_oe_ff = 0;
     reg spi_io3_oe_ff = 0;
-    assign spi_io0_oe = spi_io0_oe_ff && !reset_cs && !reset_power;
-    assign spi_io1_oe = spi_io1_oe_ff && !reset_cs && !reset_power;
-    assign spi_io2_oe = spi_io2_oe_ff && !reset_cs && !reset_power;
-    assign spi_io3_oe = spi_io3_oe_ff && !reset_cs && !reset_power;
+    // The *_oe_ff flops switch on the rising edge that ends the master's last
+    // address, mode or dummy clock, and the master may hold those lanes until
+    // the following falling edge. Pads turn around on that falling edge, with
+    // the first output bit; the rising-edge flop still clears them at once.
+    // Deselect clears the arm, so a new transaction never starts armed.
+    reg [3:0] oe_armed = 0;
+    always @(negedge spi_clk or posedge spi_csel)
+        if (spi_csel)
+            oe_armed <= 0;
+        else
+            oe_armed <= {spi_io3_oe_ff, spi_io2_oe_ff, spi_io1_oe_ff, spi_io0_oe_ff};
+    assign spi_io0_oe = spi_io0_oe_ff && oe_armed[0] && !reset_cs && !reset_power;
+    assign spi_io1_oe = spi_io1_oe_ff && oe_armed[1] && !reset_cs && !reset_power;
+    assign spi_io2_oe = spi_io2_oe_ff && oe_armed[2] && !reset_cs && !reset_power;
+    assign spi_io3_oe = spi_io3_oe_ff && oe_armed[3] && !reset_cs && !reset_power;
     
     // Reset detection using async set flip-flops
     reg reset_cs = 1;

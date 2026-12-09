@@ -38,7 +38,9 @@ own per-mode margins; configured framing checks are not a blanket guarantee
 for every latency setting. Faster modes in the fast-read bench are
 exploratory, not hardware promises.
 Mode-0 inputs are sampled on rising SCK and read outputs change on falling
-SCK. CS directly frames transactions and releases output enables; it is not
+SCK. Output enables also turn on at that falling edge, with the first output
+bit, so a master may hold its address, mode or dummy lanes until then. CS
+directly frames transactions and releases output enables; it is not
 debounced. Supply CS/SCK setup, hold, duty-cycle and reset-recovery margins
 for the actual master. START/STOP and reconfiguration require a quiescent
 master; configuration must not change during a transaction. STOP nevertheless
