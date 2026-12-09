@@ -1,0 +1,8 @@
+[package]
+name = "norbert-proto"
+version = "0.1.0"
+edition = "2024"
+description = "NORbert host protocol and boot defaults format, shared by the host tool and the Tang Primer 20K firmware"
+
+[dependencies]
+zerocopy = { version = "=0.8.55", default-features = false, features = ["derive"] }

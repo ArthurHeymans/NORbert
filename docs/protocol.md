@@ -1,6 +1,6 @@
 # Host Protocol (Protocol 9)
 
-`src/host_protocol.vh` defines the opcodes for the FPGA; `cargo test` verifies that `tool/src/protocol.rs` stays in sync.
+`src/host_protocol.vh` defines the opcodes for the FPGA; the `norbert-proto` crate (`proto/`) defines them for the host tool and the Tang Primer 20K firmware, and `cargo test` in `tool/` verifies the two stay in sync.
 
 All opcodes reply with a single `0x01` ACK unless noted otherwise. The parser accepts commands from whichever port (Port 0 or Port 1) delivers a byte while idle and routes replies back to that port. A parser left mid-command returns to idle after ~546 µs without a byte in a header, or ~35–42 ms inside a `RAMWRITE` payload.
 

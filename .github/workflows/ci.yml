@@ -44,6 +44,9 @@ jobs:
       - name: Test native tool
         run: cargo test --manifest-path tool/Cargo.toml
 
+      - name: Test the shared protocol crate
+        run: cargo test --manifest-path proto/Cargo.toml
+
       - name: Lint native tool
         run: cargo clippy --manifest-path tool/Cargo.toml --all-targets -- --deny warnings
 
