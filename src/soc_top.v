@@ -18,6 +18,7 @@
  *       0x18 SYS_DDR_STAT    (R: [0]=init_done, [1]=wl_done, [2]=rc_done)
  *   0x2000_0200 .. 0x2000_02FF : RMII NIC Control / Status / MDIO
  *   0x2000_0300 .. 0x2000_03FF : Zero-Copy Protocol 9 Hardware Streamer
+ *   0x2000_0800 .. 0x2000_0FFF : Firmware mailbox (CMD_FWCALL / CMD_FWSTAT)
  *   0x2000_1000 .. 0x2000_17FF : RMII NIC TX Packet Buffer (2048 B, W)
  *   0x2000_2000 .. 0x2000_27FF : RMII NIC RX Packet Buffer (2048 B, R)
  */
@@ -59,9 +60,19 @@ module soc_top #(
     output wire        p9_txd_ready,
     input  wire        p9_txd_strobe,
     input  wire [7:0]  p9_txd_data,
+    input  wire        p9_port_idle,
 
     // DDR3 status diagnostics (optional read-only inputs)
     input  wire [2:0]  ddr_status,
+
+    // Firmware mailbox, host_protocol side
+    input  wire        fw_open,
+    input  wire [7:0]  fw_op,
+    input  wire        fw_wr,
+    input  wire [7:0]  fw_wdata,
+    input  wire        fw_commit,
+    output wire        fw_accept,
+    output wire [31:0] fw_status,
 
     // Status output
     output reg  [3:0]  soc_led
@@ -106,6 +117,7 @@ module soc_top #(
     wire sel_sys    = (dbus_addr[31:8]  == 24'h2000_01);            // 0x2000_0100 .. 0x2000_01FF
     wire sel_nic    = (dbus_addr[31:8]  == 24'h2000_02);            // 0x2000_0200 .. 0x2000_02FF
     wire sel_p9     = (dbus_addr[31:8]  == 24'h2000_03);            // 0x2000_0300 .. 0x2000_03FF
+    wire sel_mbox   = (dbus_addr[31:11] == 21'h04_0001);            // 0x2000_0800 .. 0x2000_0FFF
     wire sel_txbuf  = (dbus_addr[31:11] == 21'h0400_02);            // 0x2000_1000 .. 0x2000_17FF
     wire sel_rxbuf  = (dbus_addr[31:11] == 21'h0400_04);            // 0x2000_2000 .. 0x2000_27FF
 
@@ -279,7 +291,27 @@ module soc_top #(
         .p9_rxd_ready(p9_rxd_ready),
         .p9_txd_ready(p9_txd_ready),
         .p9_txd_strobe(p9_txd_strobe),
-        .p9_txd_data(p9_txd_data)
+        .p9_txd_data(p9_txd_data),
+        .p9_port_idle(p9_port_idle)
+    );
+
+    wire [31:0] mbox_reg_rdata;
+
+    fw_mailbox mbox_i (
+        .clk(clk),
+        .reset(reset),
+        .reg_valid(dbus_valid && sel_mbox && !dbus_ready && !bus_wait_cycle),
+        .reg_wstrb(dbus_wstrb),
+        .reg_addr(dbus_addr[10:0]),
+        .reg_wdata(dbus_wdata),
+        .reg_rdata(mbox_reg_rdata),
+        .host_open(fw_open),
+        .host_op(fw_op),
+        .host_wr(fw_wr),
+        .host_wdata(fw_wdata),
+        .host_commit(fw_commit),
+        .host_accept(fw_accept),
+        .host_status(fw_status)
     );
 
     // -------------------------------------------------------------------------
@@ -352,6 +384,15 @@ module soc_top #(
                     bus_wait_cycle <= 1'b0;
                     dbus_ready     <= 1'b1;
                     dbus_rdata     <= p9_reg_rdata;
+                end
+            end else if (sel_mbox) begin
+                // 1-cycle registered read/write to mailbox registers
+                if (!bus_wait_cycle) begin
+                    bus_wait_cycle <= 1'b1;
+                end else begin
+                    bus_wait_cycle <= 1'b0;
+                    dbus_ready     <= 1'b1;
+                    dbus_rdata     <= mbox_reg_rdata;
                 end
             end else if (sel_uart) begin
                 dbus_ready <= 1'b1;

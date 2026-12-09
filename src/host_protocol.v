@@ -138,6 +138,20 @@ module host_protocol #(
     output reg [1:0] trap_notify_index,
     output reg [23:0] trap_notify_addr,
 
+    // Firmware mailbox (fw_mailbox). Boards without firmware tie
+    // fw_accept low and fw_status to FW_STATE_ABSENT.
+    output reg fw_open,
+    output reg [7:0] fw_op,
+    output reg fw_wr,
+    output reg [7:0] fw_wdata,
+    output reg fw_commit,
+    input wire fw_accept,
+    input wire [31:0] fw_status,
+
+    // Nothing from Port 0 is queued, being parsed or waiting to be answered,
+    // so a Port 0 client may start a new command without splitting another.
+    output wire port0_idle,
+
     output reg [7:0] led
 );
 
@@ -164,7 +178,8 @@ module host_protocol #(
     reg [22:0] serial_idle_count;
     wire serial_payload_timeout = (cmd == CMD_RAMWRITE && in_count > 8'd5) ||
                                   (cmd == CMD_CHIPCONFIG && in_count == 8'd9) ||
-                                  (cmd == CMD_CHIPPROFILE && !profile_check_active);
+                                  (cmd == CMD_CHIPPROFILE && !profile_check_active) ||
+                                  (cmd == CMD_FWCALL && in_count == 8'd4);
     wire serial_idle_expired_next = serial_payload_timeout ?
                                     serial_idle_count[22] : serial_idle_count[16];
     reg serial_idle_expired_q;
@@ -250,7 +265,20 @@ module host_protocol #(
     reg start_ack_pending;
     reg start_ack_port;
 
-    wire cmd_idle = !reply_pending && !stop_ack_pending &&
+    // CMD_FWCALL payload bookkeeping and the CMD_FWSTAT reply shifter.
+    reg [15:0] fw_call_left;
+    reg [7:0]  fw_call_reply;
+    wire       fw_call_ok = fw_call_reply == FWCALL_QUEUED;
+    // Decided from the header: the length and whether the mailbox is free.
+    wire [15:0] fw_call_len = {fw_call_left[15:8], rxd_data_buf};
+    wire [7:0]  fw_call_decision = fw_status[7:0] == FW_STATE_ABSENT ? FWCALL_REJECTED :
+                                   fw_call_len > 16'd512             ? FWCALL_REJECTED :
+                                   fw_accept                         ? FWCALL_QUEUED :
+                                                                       FWCALL_BUSY;
+    reg [1:0]  fw_stat_left;
+    reg [23:0] fw_stat_rest;
+
+    wire cmd_idle = !reply_pending && !stop_ack_pending && (fw_stat_left == 2'd0) &&
                     !profile_check_active &&
                     (cmd == CMD_NOP) && (in_count == 0) &&
                     (read_state == 3'd0) && !read_tx_active && (write_state == 3'd0) &&
@@ -268,7 +296,8 @@ module host_protocol #(
         begin
             case (op)
             CMD_VERSION, CMD_START, CMD_STOP, CMD_STATUS, CMD_PREFETCH,
-            CMD_LOGPOLL, CMD_HOLDCTL, CMD_LOGCTL, CMD_TOCTOU:
+            CMD_LOGPOLL, CMD_HOLDCTL, CMD_LOGCTL, CMD_TOCTOU,
+            CMD_FWCALL, CMD_FWSTAT:
                 ungated_opcode = 1'b1;
             default:
                 ungated_opcode = 1'b0;
@@ -301,7 +330,8 @@ module host_protocol #(
     // registered strobes, so rx_hold spaces pops two cycles apart (well
     // within the FT245's ~22-cycle byte delivery).
     reg rx_hold;
-    wire cmd_ungated = cmd == CMD_HOLDCTL || cmd == CMD_LOGCTL || cmd == CMD_TOCTOU;
+    wire cmd_ungated = cmd == CMD_HOLDCTL || cmd == CMD_LOGCTL || cmd == CMD_TOCTOU ||
+                       cmd == CMD_FWCALL;
     wire fast_write_rx_ok = (cmd == CMD_RAMWRITE) &&
                             (in_count == 8'd6) && !write_buf_full && (write_rx_len != 16'd0);
     wire rx_waiting_for_byte = (in_count != 0) &&
@@ -353,6 +383,16 @@ module host_protocol #(
                              read_state == 0 && !read_tx_active && write_state == 0 &&
                              !write_buf_full && host_access_cmd == 0 &&
                              !sdram_cmd_busy && !sdram_read_busy;
+    assign port0_idle = !uart_rx_available && !rxd_strobe_buf &&
+                        !(reply_pending && !reply_port) &&
+                        !(fw_stat_left != 2'd0 && !reply_port) &&
+                        !(txd_strobe_buf && !txd_port_buf) && !txd_strobe &&
+                        !(stop_ack_pending && !stop_ack_port) &&
+                        !(start_ack_pending && !start_ack_port) &&
+                        (active_port ||
+                         (cmd == CMD_NOP && in_count == 0 && !profile_check_active &&
+                          read_state == 3'd0 && write_state == 3'd0 && !write_buf_full &&
+                          log_poll_state == 3'd0));
     assign sdram_access_cmd = host_access_cmd;
     assign sdram_access_addr = host_access_addr;
     assign sdram_write_buffer = host_write_data;
@@ -607,6 +647,15 @@ module host_protocol #(
             stop_ack_port <= 0;
             start_ack_pending <= 0;
             start_ack_port <= 0;
+            fw_call_left <= 0;
+            fw_call_reply <= 0;
+            fw_stat_left <= 0;
+            fw_stat_rest <= 0;
+            fw_open <= 0;
+            fw_op <= 0;
+            fw_wr <= 0;
+            fw_wdata <= 0;
+            fw_commit <= 0;
 
             for (i = 0; i < 4; i = i + 1) begin
                 trap_start[i] <= 0;
@@ -626,6 +675,7 @@ module host_protocol #(
             log_fifo_read_strobe <= 0;
             sfdp_wren <= 0;
             profile_start <= 0; profile_byte_valid <= 0;
+            fw_open <= 0; fw_wr <= 0; fw_commit <= 0;
 
             // UART TX pipeline cooldown
             if (txd_strobe_buf && !txd_port_buf)
@@ -660,6 +710,8 @@ module host_protocol #(
                     stop_ack_pending <= 1'b0;
                 if (start_ack_port)
                     start_ack_pending <= 1'b0;
+                if (reply_port)
+                    fw_stat_left <= 2'd0;
                 if (active_port) begin
                     cmd            <= CMD_NOP;
                     in_count       <= 8'd0;
@@ -926,6 +978,15 @@ module host_protocol #(
                     reply_data <= PREFETCH_VALID | {6'd0, prefetch_faults_now};
                     prefetch_faults <= 2'b00;
                 end
+                CMD_FWSTAT: begin
+                    // Four bytes, least significant first: state, job,
+                    // error, progress. The first byte always has bit 7 set.
+                    reply_pending <= 1'b1;
+                    reply_port <= active_port;
+                    reply_data <= fw_status[7:0];
+                    fw_stat_rest <= fw_status[31:8];
+                    fw_stat_left <= 2'd3;
+                end
                 CMD_LOGPOLL: begin
                     // LOGPOLL: no argument bytes.  Enter drain state
                     // machine which emits up to LOG_POLL_MAX bytes from
@@ -956,6 +1017,14 @@ module host_protocol #(
             //   State 3: emit second byte of an escaped raw log byte.
             //   State 4: emit 0xA0 terminator and return to idle.
             // -----------------------------------------------------------
+            if (fw_stat_left != 2'd0 && !reply_pending) begin
+                reply_pending <= 1'b1;
+                reply_port    <= active_port;
+                reply_data    <= fw_stat_rest[7:0];
+                fw_stat_rest  <= {8'd0, fw_stat_rest[23:8]};
+                fw_stat_left  <= fw_stat_left - 2'd1;
+            end
+
             if (log_poll_state == 3'd1) begin
                 if (log_fifo_data_available && log_poll_remain != 0) begin
                     log_fifo_read_strobe <= 1'b1;
@@ -1033,6 +1102,12 @@ module host_protocol #(
                         end
                         else if (rxd_data_buf == CMD_TOCTOU) begin
                             cmd <= CMD_TOCTOU;
+                            in_count <= 1;
+                        end
+                        else if (rxd_data_buf == CMD_FWCALL) begin
+                            // Only queues work for the firmware, which
+                            // reaches SDRAM through Port 0 like any host.
+                            cmd <= CMD_FWCALL;
                             in_count <= 1;
                         end
                         else if (!spi_run_requested) begin
@@ -1189,6 +1264,52 @@ module host_protocol #(
                                     reply_data <= 8'h01;
                                 end
                                 cfg_sfdp_reject <= 0;
+                                in_count <= 0;
+                                cmd <= CMD_NOP;
+                            end
+                        end
+                    end
+                    else if (cmd == CMD_FWCALL) begin
+                        // -----------------------------------------------
+                        // FWCALL protocol:
+                        //   Byte 1: job opcode
+                        //   Bytes 2-3: payload length (big endian)
+                        //   Then the payload, always consumed in full.
+                        // Response: FWCALL_QUEUED, FWCALL_BUSY while a job
+                        // is pending or running, FWCALL_REJECTED without
+                        // firmware or for a payload over 512 bytes.
+                        // -----------------------------------------------
+                        if (in_count == 8'd1) begin
+                            fw_op <= rxd_data_buf;
+                            in_count <= 8'd2;
+                        end
+                        else if (in_count == 8'd2) begin
+                            fw_call_left[15:8] <= rxd_data_buf;
+                            in_count <= 8'd3;
+                        end
+                        else if (in_count == 8'd3) begin
+                            fw_call_left[7:0] <= rxd_data_buf;
+                            fw_call_reply <= fw_call_decision;
+                            fw_open <= fw_call_decision == FWCALL_QUEUED;
+                            if (fw_call_len == 16'd0) begin
+                                fw_commit <= fw_call_decision == FWCALL_QUEUED;
+                                reply_pending <= 1'b1;
+                                reply_port <= active_port;
+                                reply_data <= fw_call_decision;
+                                in_count <= 0;
+                                cmd <= CMD_NOP;
+                            end
+                            else in_count <= 8'd4;
+                        end
+                        else begin
+                            fw_wr <= fw_call_ok;
+                            fw_wdata <= rxd_data_buf;
+                            fw_call_left <= fw_call_left - 16'd1;
+                            if (fw_call_left == 16'd1) begin
+                                fw_commit <= fw_call_ok;
+                                reply_pending <= 1'b1;
+                                reply_port <= active_port;
+                                reply_data <= fw_call_reply;
                                 in_count <= 0;
                                 cmd <= CMD_NOP;
                             end
@@ -1461,6 +1582,8 @@ module host_protocol #(
                     stop_ack_pending <= 1'b0;
                 if (!start_ack_port)
                     start_ack_pending <= 1'b0;
+                if (!reply_port)
+                    fw_stat_left <= 2'd0;
                 if (!active_port) begin
                     rxd_strobe_buf <= 1'b0;
                     cmd            <= CMD_NOP;

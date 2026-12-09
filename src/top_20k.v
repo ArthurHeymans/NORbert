@@ -533,6 +533,10 @@ module top #(
     wire [3:0] soc_led;
     wire       p9_rxd_abort, p9_rxd_strobe, p9_rxd_ready, p9_txd_ready, p9_txd_strobe;
     wire [7:0] p9_rxd_data, p9_txd_data;
+    wire       fw_open, fw_wr, fw_commit, fw_accept;
+    wire [7:0] fw_op, fw_wdata;
+    wire [31:0] fw_status;
+    wire       p9_port_idle;
 
     soc_top #(
         .FLASH_BASE(24'h20_0000),
@@ -562,7 +566,15 @@ module top #(
         .p9_txd_ready(p9_txd_ready),
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data),
+        .p9_port_idle(p9_port_idle),
         .ddr_status({ddr_rc_done, ddr_wl_done, ddr_init_done}),
+        .fw_open(fw_open),
+        .fw_op(fw_op),
+        .fw_wr(fw_wr),
+        .fw_wdata(fw_wdata),
+        .fw_commit(fw_commit),
+        .fw_accept(fw_accept),
+        .fw_status(fw_status),
         .soc_led(soc_led)
     );
 
@@ -673,6 +685,14 @@ module top #(
         .trap_notify_strobe(trap_notify_strobe),
         .trap_notify_index(trap_notify_index),
         .trap_notify_addr(trap_notify_addr),
+        .fw_open(fw_open),
+        .fw_op(fw_op),
+        .fw_wr(fw_wr),
+        .fw_wdata(fw_wdata),
+        .fw_commit(fw_commit),
+        .fw_accept(fw_accept),
+        .fw_status(fw_status),
+        .port0_idle(p9_port_idle),
         .led(glue_led)
     );
 

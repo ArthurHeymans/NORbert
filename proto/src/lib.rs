@@ -11,9 +11,11 @@
 
 #![no_std]
 
+pub mod fw;
+
 use zerocopy::{Immutable, IntoBytes};
 
-pub const PROTOCOL_VERSION: u8 = 9;
+pub const PROTOCOL_VERSION: u8 = 10;
 
 /// Upper bound on how long the FPGA parser can stay inside an abandoned
 /// command before its idle timeout returns it to idle: about 35 ms inside
@@ -79,8 +81,16 @@ pub const CMD_LOGPOLL: u8 = 0x3A;
 pub const CMD_PREFETCH: u8 = 0x3B;
 pub const CMD_CHIPPROFILE: u8 = 0x3C;
 
+pub const CMD_FWCALL: u8 = 0x3F;
+pub const CMD_FWSTAT: u8 = 0x40;
+
 pub const fn supports_chip_profile(version: u8) -> bool {
     version >= 9
+}
+
+/// Version 10 added firmware jobs (`CMD_FWCALL`/`CMD_FWSTAT`).
+pub const fn supports_firmware_jobs(version: u8) -> bool {
+    version >= 10
 }
 
 pub const PREFETCH_UNDERRUN: u8 = 0x01;
@@ -299,6 +309,25 @@ impl ToctouSetRequest {
     }
 }
 
+/// `CMD_FWCALL` header; the payload follows.
+#[derive(Clone, Copy, Debug, Eq, Immutable, IntoBytes, PartialEq)]
+#[repr(C)]
+pub struct FwCallHeader {
+    command: u8,
+    job: u8,
+    length: BeU16,
+}
+
+impl FwCallHeader {
+    pub fn new(job: fw::Job, payload_len: usize) -> Option<Self> {
+        (payload_len <= fw::MAX_PAYLOAD).then(|| Self {
+            command: CMD_FWCALL,
+            job: job as u8,
+            length: BeU16::new(payload_len as u16),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +406,15 @@ mod tests {
         assert!(!supports_chip_profile(7));
         assert!(!supports_chip_profile(8));
         assert!(supports_chip_profile(9));
+        assert!(!supports_firmware_jobs(9));
+        assert!(supports_firmware_jobs(10));
+    }
+
+    #[test]
+    fn fwcall_header_matches_the_wire_format() {
+        let header = FwCallHeader::new(fw::Job::Save, 0x1ff).unwrap();
+        assert_eq!(header.as_bytes(), &[CMD_FWCALL, 0x02, 0x01, 0xff]);
+        assert!(FwCallHeader::new(fw::Job::Apply, fw::MAX_PAYLOAD + 1).is_none());
     }
 
     #[test]

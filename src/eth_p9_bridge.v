@@ -21,7 +21,8 @@
  *                                   [8]=0: push [7:0] byte to glue Port 0
  *                    R [7:0]=reply byte (pops FIFO), [8]=reply_valid, [9]=rxd_ready
  *   0x10 CPU_STAT  : R (non-destructive) [0]=reply_valid, [1]=rxd_ready, [2]=reply_full,
- *                      [3]=cpu_rx_enable, [13:8]=reply_count
+ *                      [3]=cpu_rx_enable, [4]=port_idle (glue has no Port 0
+ *                      command in flight), [13:8]=reply_count
  */
 `default_nettype none
 
@@ -56,7 +57,8 @@ module eth_p9_bridge #(
     input  wire        p9_rxd_ready,
     output wire        p9_txd_ready,
     input  wire        p9_txd_strobe,
-    input  wire [7:0]  p9_txd_data
+    input  wire [7:0]  p9_txd_data,
+    input  wire        p9_port_idle
 );
     // Configuration registers
     reg [10:0] cfg_rx_offset;
@@ -181,7 +183,7 @@ module eth_p9_bridge #(
                 3'd1: reg_rdata <= {5'd0, cfg_rx_len, 5'd0, cfg_rx_offset};
                 3'd2: reg_rdata <= {5'd0, cfg_tx_expect, 5'd0, cfg_tx_offset};
                 3'd3: reg_rdata <= {22'd0, p9_rxd_ready, !cpu_rx_empty, cpu_rx_head};
-                3'd4: reg_rdata <= {18'd0, cpu_rx_count, 4'd0, cpu_rx_enable, cpu_rx_full, p9_rxd_ready, !cpu_rx_empty};
+                3'd4: reg_rdata <= {18'd0, cpu_rx_count, 3'd0, p9_port_idle, cpu_rx_enable, cpu_rx_full, p9_rxd_ready, !cpu_rx_empty};
                 default: reg_rdata <= 32'd0;
             endcase
 
