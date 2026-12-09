@@ -36,7 +36,9 @@ jobs:
           tool: trunk
 
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install --yes libudev-dev pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libudev-dev pkg-config
 
       - name: Check formatting
         run: cargo fmt --manifest-path tool/Cargo.toml --all -- --check
@@ -45,10 +47,15 @@ jobs:
         run: cargo test --manifest-path tool/Cargo.toml
 
       - name: Lint native tool
-        run: cargo clippy --manifest-path tool/Cargo.toml --all-targets -- --deny warnings
+        run: >-
+          cargo clippy --manifest-path tool/Cargo.toml --all-targets
+          -- --deny warnings
 
       - name: Lint WebAssembly tool
-        run: cargo clippy --manifest-path tool/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features wasm -- --deny warnings
+        run: >-
+          cargo clippy --manifest-path tool/Cargo.toml
+          --target wasm32-unknown-unknown --no-default-features --features wasm
+          -- --deny warnings
 
       - name: Build Web UI
         run: trunk build --release
@@ -64,6 +71,9 @@ jobs:
       # The GW5A mapping and RAM simulation models come from the pinned
       # forks in flake.lock, not the stock OSS CAD Suite.
       - uses: cachix/install-nix-action@v31
+
+      - name: Prove RTL contracts and check reachability
+        run: nix develop .#formal --command make test-formal
 
       - name: Check PLL phases and clock-coverage regressions
         run: nix develop .#oss --command make test-clocks

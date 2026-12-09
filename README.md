@@ -136,6 +136,14 @@ make test                   # SPI, host protocol, SDRAM, TOCTOU, FIFO, logger, U
 make test-gate              # the same benches on the Yosys GW5A netlist
 ```
 
+Run the SymbiYosys checks with `nix develop .#formal --command make test-formal`.
+The DDR3 bridge proof checks that neither SPI buffer publishes data from a
+cancelled read; cover traces exercise late lower and full responses and a
+successful read afterwards. The host protocol proof checks that a posted DRAM
+request is held until acceptance and that USB reset drops old replies. These
+checks verify digital interfaces, not DDR timing or CDC sign-off. Logs and
+traces are written under `impl/formal/`.
+
 `test-gate` catches RTL that Yosys maps differently from Gowin synthesis,
 such as a tristate it does not recognise. It runs every bench except the
 UART and FT245 ones, which peek at state that synthesis renames.

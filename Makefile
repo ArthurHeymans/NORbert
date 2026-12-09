@@ -58,7 +58,12 @@ all: build
 # Full build: synthesis + PnR via Gowin CLI
 build: $(BITSTREAM)
 
-.PHONY: check-clocks test-clocks
+.PHONY: check-clocks test-clocks test-formal
+test-formal:
+	mkdir -p impl/formal
+	sby -f --prefix impl/formal/ddr3_stale_read tests/formal/ddr3_stale_read.sby
+	sby -f --prefix impl/formal/host_write_abort tests/formal/host_write_abort.sby
+
 check-clocks:
 	python3 tests/check_clocks.py --oss-sdc $(OSS_SDC)
 
@@ -276,6 +281,7 @@ help:
 	@echo "  make lint    - Check Verilog with Yosys and Verilator"
 	@echo "  make test    - Simulate SPI, SDRAM, TOCTOU, FIFO, logger, UART and FT245"
 	@echo "  make test-gate - Run the testbenches on the Yosys GW5A netlist"
+	@echo "  make test-formal - Prove RTL contracts and find cover traces with SymbiYosys"
 	@echo "  make tool    - Build spi-flash-tool (ftdi-nusb backend, default)"
 	@echo "  make webui  - Build the WebUSB/Web Serial browser UI"
 	@echo "  make webui-serve - Build and serve the UI at http://localhost:8081"

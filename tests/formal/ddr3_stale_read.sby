@@ -1,0 +1,21 @@
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: aigsmt z3
+cover: mode cover
+cover: depth 40
+
+[engines]
+prove: abc pdr
+cover: smtbmc z3
+
+[script]
+read_verilog -formal -sv ddr3_norbert_bridge.v ddr3_stale_read.sv
+prep -top ddr3_stale_read -flatten
+
+[files]
+src/ddr3_norbert_bridge.v
+tests/formal/ddr3_stale_read.sv

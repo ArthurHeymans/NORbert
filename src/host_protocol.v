@@ -235,6 +235,8 @@ module host_protocol #(
     // Active port selection: 0 = UART, 1 = FT245
     // Latched when a command byte arrives while idle.
     reg active_port;
+    wire abort_active_command = ft_bus_reset && active_port;
+    wire rx_dispatch = rxd_strobe_buf && !abort_active_command;
 
     // Retained single-byte replies: {port, byte} stay latched until the
     // destination transport accepts them, decoupled from command side effects.
@@ -308,7 +310,7 @@ module host_protocol #(
                                (log_poll_state == 3'd0);
     wire rx_expecting_data = rx_waiting_for_byte && !serial_idle_expired_q;
     wire rx_parser_ready = !rx_hold && (cmd_idle || rx_expecting_data);
-    wire ft_rx_take = rx_parser_ready && ft_rx_data_available &&
+    wire ft_rx_take = !ft_bus_reset && rx_parser_ready && ft_rx_data_available &&
                       (cmd_idle || active_port) &&
                       (serial_gate || (cmd_idle ? ungated_opcode(ft_rx_data) : cmd_ungated));
     wire uart_rx_take = rx_parser_ready && uart_rx_available && !ft_rx_take &&
@@ -321,7 +323,7 @@ module host_protocol #(
     // The !txd_strobe_buf term serializes the shared output staging register.
     reg [1:0] uart_tx_wait;
     wire uart_can_send = txd_ready && (uart_tx_wait == 2'd0) && !txd_strobe_buf;
-    wire ft_can_send   = ft_txd_ready && !txd_strobe_buf;
+    wire ft_can_send   = !ft_bus_reset && ft_txd_ready && !txd_strobe_buf;
     wire reply_can_send = reply_port     ? ft_can_send : uart_can_send;
     wire stop_can_send  = stop_ack_port  ? ft_can_send : uart_can_send;
     wire start_can_send = start_ack_port ? ft_can_send : uart_can_send;
@@ -623,6 +625,15 @@ module host_protocol #(
             sfdp_wren <= 0;
             profile_start <= 0; profile_byte_valid <= 0;
 
+            // Discard old USB replies before enqueuing any new UART reply.
+            if (ft_bus_reset) begin
+                read_tx_active <= 0;
+                read_tx_pos <= 0;
+                if (reply_port)     reply_pending <= 0;
+                if (stop_ack_port)  stop_ack_pending <= 0;
+                if (start_ack_port) start_ack_pending <= 0;
+            end
+
             // UART TX pipeline cooldown
             if (txd_strobe_buf && !txd_port_buf)
                 uart_tx_wait <= 2'd2;
@@ -631,7 +642,7 @@ module host_protocol #(
 
             // Route TX using the byte's latched destination port so a
             // subsequent command on the other port cannot hijack it.
-            if (txd_strobe_buf && txd_port_buf) begin
+            if (txd_strobe_buf && txd_port_buf && !ft_bus_reset) begin
                 ft_txd_strobe <= 1'b1;
                 ft_txd_data   <= txd_data_buf;
                 txd_strobe    <= 1'b0;
@@ -642,27 +653,6 @@ module host_protocol #(
             end else begin
                 txd_strobe    <= 1'b0;
                 ft_txd_strobe <= 1'b0;
-            end
-
-            // Abort any active USB/port-1 session command on bus reset or
-            // SET_CONFIGURATION (after retiring any accepted memory operation),
-            // without disturbing UART or SPI state.
-            if (ft_bus_reset) begin
-                read_tx_active <= 1'b0;
-                read_tx_pos    <= 3'd0;
-                if (active_port) begin
-                    cmd            <= CMD_NOP;
-                    in_count       <= 8'd0;
-                    read_state     <= 3'd0;
-                    read_pos       <= 3'd0;
-                    write_state    <= 3'd0;
-                    write_pos      <= 3'd0;
-                    write_buf_full <= 1'b0;
-                    write_rx_len   <= 16'd0;
-                    log_poll_state <= 3'd0;
-                    if (reply_port)
-                        reply_pending <= 1'b0;
-                end
             end
 
             // Overlapped 1-byte/cycle RAMREAD TX shifter for port 1:
@@ -733,9 +723,11 @@ module host_protocol #(
                     cfg_profile_valid <= !profile_bad && profile_header_good;
                     profile_incomplete <= profile_bad || !profile_header_good;
                     if (!profile_bad && profile_header_good) cfg_profile_epoch <= cfg_profile_epoch + 1'b1;
-                    reply_pending <= 1'b1;
-                    reply_port <= active_port;
-                    reply_data <= (profile_bad || !profile_header_good) ? 8'h02 : 8'h01;
+                    if (cmd == CMD_CHIPPROFILE && !abort_active_command) begin
+                        reply_pending <= 1'b1;
+                        reply_port <= active_port;
+                        reply_data <= (profile_bad || !profile_header_good) ? 8'h02 : 8'h01;
+                    end
                     profile_check_active <= 0; cmd <= CMD_NOP; in_count <= 0;
                 end
             end
@@ -744,8 +736,6 @@ module host_protocol #(
             if (sfdp_wren)
                 sfdp_mem[sfdp_waddr] <= sfdp_wdata;
 
-            host_access_addr <= addr_to_access;
-            
             // Protect only the ACTIVATE -> READ/WRITE pair. Once the
             // auto-precharged burst completes, transport backpressure and
             // BSRAM merging must not block refresh. cmd_busy prevents the
@@ -753,9 +743,11 @@ module host_protocol #(
             sdram_inhibit_refresh <= (read_state == 3'd1 || read_state == 3'd2) ||
                                     (write_state == 3'd1 || write_state == 3'd2);
     
-            // Hold the request/address until the controller grants it.
-            // busy describes progress, not acceptance; a refresh or another
-            // owner can defer dispatch after the caller posts a request.
+            // Hold the posted request and its payload independent of parser
+            // state. A USB reset can reopen the parser before DRAM accepts
+            // the old request; busy alone is not an acceptance signal.
+            if (host_access_cmd == 0)
+                host_access_addr <= addr_to_access;
             if (sdram_access_accept)
                 host_access_cmd <= 0;
                 
@@ -869,7 +861,7 @@ module host_protocol #(
             // parser must be idle (cmd_idle) so we do not collide with
             // an in-progress multi-byte command.
             // -----------------------------------------------------------
-            if (rxd_strobe_buf && cmd_idle) begin
+            if (rx_dispatch && cmd_idle) begin
                 case (rxd_data_buf)
                 CMD_VERSION: begin
                     reply_pending <= 1'b1;
@@ -948,7 +940,10 @@ module host_protocol #(
             //   State 3: emit second byte of an escaped raw log byte.
             //   State 4: emit 0xA0 terminator and return to idle.
             // -----------------------------------------------------------
-            if (log_poll_state == 3'd1) begin
+            if (abort_active_command) begin
+                log_poll_state <= 0;
+            end
+            else if (log_poll_state == 3'd1) begin
                 if (log_fifo_data_available && log_poll_remain != 0) begin
                     log_fifo_read_strobe <= 1'b1;
                     log_poll_remain      <= log_poll_remain - 8'd1;
@@ -1003,7 +998,7 @@ module host_protocol #(
             // stopped, so the host cannot disturb live emulation.
             // -----------------------------------------------------------
             begin
-                if (rxd_strobe_buf) begin
+                if (rx_dispatch) begin
                     serial_idle_count <= 0;
                     serial_idle_expired_q <= 0;
 
@@ -1362,7 +1357,7 @@ module host_protocol #(
                     end
 
                 end
-                else if (serial_gate) begin
+                else if (serial_gate && !abort_active_command) begin
 
                     if (read_state != 3'd0) begin
                         if ((read_state == 2) && !sdram_busy) begin
@@ -1441,6 +1436,19 @@ module host_protocol #(
                         write_state <= 3'd2;
                     end
                 end
+            end
+
+            // Drop the USB parser, never its posted DRAM request. Any
+            // submitted burst still drains while the new session starts.
+            if (abort_active_command) begin
+                cmd            <= CMD_NOP;
+                in_count       <= 0;
+                read_state     <= 0;
+                read_pos       <= 0;
+                write_state    <= 0;
+                write_pos      <= 0;
+                write_buf_full <= 0;
+                write_rx_len   <= 0;
             end
         end
     end
