@@ -277,6 +277,11 @@
           buildInputs = developmentInputs;
         };
 
+        # RTL proofs don't need the board mapping forks or vendor tools.
+        devShells.formal = pkgs.mkShellNoCC {
+          packages = with pkgs; [ gnumake sby z3 ];
+        };
+
         devShells.default = pkgs.mkShell {
           buildInputs = [
             gwSh
