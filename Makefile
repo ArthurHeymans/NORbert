@@ -235,6 +235,9 @@ test-20k:
 	iverilog -g2012 -I src -o "$$build/ddr3_bridge_tb" \
 		src/ddr3_norbert_bridge.v tests/ddr3_bridge_tb.sv; \
 	vvp "$$build/ddr3_bridge_tb"; \
+	iverilog -g2012 -DSIM -I src -o "$$build/ddr3_calib_tb" \
+		src/ddr3_controller.v tests/ddr3_calib_tb.sv; \
+	vvp "$$build/ddr3_calib_tb"; \
 	iverilog -g2012 -I src -o "$$build/ulpi_usb2_tb" \
 		src/ulpi_usb2_bulk.v src/async_fifo.v tests/ulpi_usb2_tb.sv; \
 	vvp "$$build/ulpi_usb2_tb"
