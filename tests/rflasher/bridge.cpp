@@ -1,14 +1,21 @@
 #include "Vwrapper.h"
 #include "verilated.h"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cstdint>
 #include <iostream>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 // Byte-level stdin protocol; stdout contains exactly one hex response per line.
+// Optionally also a remote bitbang pin server (see README.md) on TCP.
 // No command recognition or protection logic lives here: those belong to RTL.
 class Bridge {
     Vwrapper dut;
@@ -16,6 +23,23 @@ class Bridge {
     std::vector<uint8_t> host_output;
     bool prev_read = false, prev_post = false, prev_pair = false, fill_b = false;
     unsigned busy_ticks = 0;
+    // IO0-IO3 lanes the host drives and their levels.
+    uint8_t host_oe = 1, host_val = 0;
+    uint32_t contention = 0, faults = 0;
+    // SCK rising edges since CS# fell, for fault reports.
+    unsigned clocks = 0;
+
+    // Each line carries the host's level, else the flash's, else its pull-up.
+    void lines() {
+        const uint8_t flash = dut.io_oe & ~host_oe;
+        dut.io_in = ((host_val & host_oe) | (dut.io_out & flash) | ~(host_oe | dut.io_oe)) & 15;
+    }
+    void check() {
+        const uint8_t both = host_oe & dut.io_oe & 15;
+        if (both && !contention++)
+            std::cerr << "bridge: host and flash both drive IO mask " << int(both)
+                      << " after " << clocks << " clocks, SCK " << int(dut.sck) << '\n';
+    }
 
     uint64_t load(size_t addr) const {
         uint64_t value = 0;
@@ -50,7 +74,8 @@ class Bridge {
     }
 public:
     Bridge() {
-        dut.cs = dut.wp_n = dut.hold_n = 1;
+        dut.cs = 1;
+        lines();
         dut.reset = 1;
         ticks(16);
         dut.reset = 0;
@@ -59,6 +84,7 @@ public:
     }
     void ticks(unsigned count) {
         for (unsigned i = 0; i < count; ++i) {
+            lines();
             dut.clk = 0;
             dut.access_accept = 0;
             dut.cmd_busy = busy_ticks != 0;
@@ -97,14 +123,18 @@ public:
     }
     std::vector<uint8_t> spi(const std::vector<uint8_t>& data, bool finish = true) {
         if (!dut.running) throw std::runtime_error("SPI transfer while STOPPED");
+        // Byte requests own the bus as plain SPI; a pin client re-declares
+        // its lanes only on a change, so do not interleave the two.
+        host_oe = 1;
         dut.sck = 0; dut.cs = 0; dut.eval(); ticks(16);
         std::vector<uint8_t> output;
         for (uint8_t b : data) {
             uint8_t r = 0;
             for (int bit = 7; bit >= 0; --bit) {
-                dut.mosi = (b >> bit) & 1; ticks(12);
-                dut.sck = 1; dut.eval(); prefetch(); ticks(12);
-                r = uint8_t((r << 1) | (dut.miso_oe ? dut.miso : 1));
+                host_val = (b >> bit) & 1; ticks(12);
+                dut.sck = 1; lines(); dut.eval(); prefetch(); ticks(12);
+                lines();
+                r = uint8_t((r << 1) | ((dut.io_in >> 1) & 1));
                 dut.sck = 0; dut.eval(); prefetch();
             }
             output.push_back(r);
@@ -114,7 +144,38 @@ public:
     }
     void release() {
         dut.cs = 1; dut.eval(); ticks(32);
-        if (dut.miso_oe) throw std::runtime_error("MISO still driven after CS high");
+        if (dut.io_oe) throw std::runtime_error("flash still drives IO after CS high");
+    }
+    // Remote bitbang pin byte: bit 0 SCK, bit 1 CS#, bits 2-5 IO0-IO3.
+    void pins(uint8_t value) {
+        const bool cs = value & 2, cs_edge = cs != bool(dut.cs);
+        if (!cs && !dut.running) throw std::runtime_error("SPI transfer while STOPPED");
+        host_val = (value >> 2) & 15;
+        if (cs_edge) clocks = 0;
+        else if ((value & 1) && !dut.sck) ++clocks;
+        dut.cs = cs; dut.sck = value & 1;
+        lines(); dut.eval(); prefetch();
+        ticks(cs_edge ? 32 : 12);
+        check();
+        if (cs_edge && cs && dut.io_oe && !faults++)
+            std::cerr << "bridge: flash still drives IO after CS high\n";
+    }
+    void drive(uint8_t lanes) {
+        host_oe = lanes & 15;
+        lines(); dut.eval();
+        check();
+    }
+    uint8_t sample() {
+        lines();
+        return dut.io_in & 15;
+    }
+    // Contention and post-CS drive events since the last call.
+    std::vector<uint8_t> errors() {
+        std::vector<uint8_t> out;
+        for (uint32_t v : {contention, faults})
+            for (int s = 24; s >= 0; s -= 8) out.push_back(uint8_t(v >> s));
+        contention = faults = 0;
+        return out;
     }
     void delay(uint64_t us) {
         // Simulation time is not analog flash time. Always provide at least 512
@@ -148,25 +209,103 @@ static void printhex(const std::vector<uint8_t>& bytes) {
     for (uint8_t b : bytes) std::cout << digits[b >> 4] << digits[b & 15];
     std::cout << '\n' << std::flush;
 }
+// One remote bitbang client at a time; flash state persists across clients.
+class PinServer {
+    Bridge& bridge;
+    int listener = -1, client = -1;
+    unsigned delay_bytes = 0;
+    uint32_t delay_us = 0;
+public:
+    explicit PinServer(Bridge& b) : bridge(b) {}
+    uint16_t listen() {
+        if (listener >= 0) throw std::runtime_error("pin server already listening");
+        listener = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof addr;
+        if (listener < 0 || bind(listener, (sockaddr*)&addr, len) || ::listen(listener, 1) ||
+            getsockname(listener, (sockaddr*)&addr, &len))
+            throw std::runtime_error("pin server socket");
+        return ntohs(addr.sin_port);
+    }
+    // Fills the poll set; returns the client's index or -1.
+    int arm(std::vector<pollfd>& fds) const {
+        if (client >= 0) { fds.push_back({client, POLLIN, 0}); return int(fds.size()) - 1; }
+        if (listener >= 0) fds.push_back({listener, POLLIN, 0});
+        return -1;
+    }
+    void accept_client() {
+        client = accept(listener, nullptr, nullptr);
+        const int one = 1;
+        if (client < 0 || setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one))
+            throw std::runtime_error("pin server accept");
+    }
+    void serve() {
+        uint8_t buf[4096];
+        const ssize_t n = read(client, buf, sizeof buf);
+        if (n <= 0) {
+            // A vanished client must not leave the flash selected.
+            close(client); client = -1; delay_bytes = 0;
+            bridge.pins(2); bridge.drive(1);
+            return;
+        }
+        std::vector<uint8_t> reply;
+        for (ssize_t i = 0; i < n; ++i) {
+            const uint8_t b = buf[i];
+            if (delay_bytes) {
+                delay_us |= uint32_t(b) << (8 * (4 - delay_bytes));
+                if (!--delay_bytes) bridge.delay(delay_us);
+            } else if (b < 0x40) bridge.pins(b);
+            else if (b < 0x50) bridge.drive(b & 15);
+            else if (b == 0x50) reply.push_back(bridge.sample());
+            else if (b == 0x51) { delay_bytes = 4; delay_us = 0; }
+            else throw std::runtime_error("unknown pin command");
+        }
+        if (!reply.empty() && write(client, reply.data(), reply.size()) != ssize_t(reply.size()))
+            throw std::runtime_error("pin server write");
+    }
+};
+// One stdin request; prints exactly one hex response line.
+static void control(Bridge& bridge, PinServer& server, const std::string& line) {
+    std::istringstream in(line);
+    char command; std::string hex; uint64_t value, length;
+    in >> command;
+    switch (command) {
+    case 'H': in >> hex; printhex(bridge.host(unhex(hex))); break;
+    case 'S': in >> hex; printhex(bridge.spi(unhex(hex))); break;
+    case 'B': in >> hex; printhex(bridge.spi(unhex(hex), false)); break;
+    case 'C': bridge.release(); printhex({}); break;
+    case 'D': if (!(in >> value)) throw std::runtime_error("missing delay"); bridge.delay(value); printhex({}); break;
+    case 'M': if (!(in >> value >> hex)) throw std::runtime_error("missing seed"); bridge.seed(value, unhex(hex)); printhex({}); break;
+    case 'R': if (!(in >> value >> length)) throw std::runtime_error("missing range"); printhex(bridge.inspect(value, length)); break;
+    case 'L': { const uint16_t port = server.listen(); printhex({uint8_t(port >> 8), uint8_t(port)}); break; }
+    case 'E': printhex(bridge.errors()); break;
+    default: throw std::runtime_error("unknown bridge command");
+    }
+}
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     try {
         Bridge bridge;
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            std::istringstream in(line);
-            char command; std::string hex; uint64_t value, length;
-            in >> command;
-            switch (command) {
-            case 'H': in >> hex; printhex(bridge.host(unhex(hex))); break;
-            case 'S': in >> hex; printhex(bridge.spi(unhex(hex))); break;
-            case 'B': in >> hex; printhex(bridge.spi(unhex(hex), false)); break;
-            case 'C': bridge.release(); printhex({}); break;
-            case 'D': if (!(in >> value)) throw std::runtime_error("missing delay"); bridge.delay(value); printhex({}); break;
-            case 'M': if (!(in >> value >> hex)) throw std::runtime_error("missing seed"); bridge.seed(value, unhex(hex)); printhex({}); break;
-            case 'R': if (!(in >> value >> length)) throw std::runtime_error("missing range"); printhex(bridge.inspect(value, length)); break;
-            default: throw std::runtime_error("unknown bridge command");
+        PinServer server(bridge);
+        std::string pending;
+        for (;;) {
+            std::vector<pollfd> fds{{0, POLLIN, 0}};
+            const int client = server.arm(fds);
+            if (poll(fds.data(), fds.size(), -1) < 0) throw std::runtime_error("poll");
+            // Pin traffic first: a control line written after a client finished
+            // must see everything that client sent.
+            if (fds.size() > 1 && fds[1].revents) {
+                if (client >= 0) server.serve(); else server.accept_client();
+                continue;
             }
+            char chunk[4096];
+            const ssize_t n = read(0, chunk, sizeof chunk);
+            if (n <= 0) break;
+            pending.append(chunk, size_t(n));
+            for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1))
+                control(bridge, server, pending.substr(0, end));
         }
     } catch (const std::exception& e) { std::cerr << "bridge: " << e.what() << '\n'; return 1; }
 }
