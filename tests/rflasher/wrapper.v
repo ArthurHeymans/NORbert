@@ -6,8 +6,10 @@ module wrapper(
     input wire [7:0] host_data,
     output wire host_tx_strobe,
     output wire [7:0] host_tx_data,
-    input wire sck, cs, mosi, wp_n, hold_n,
-    output wire miso, miso_oe,
+    input wire sck, cs,
+    // Resolved IO0-IO3 line levels, and what the emulated flash drives.
+    input wire [3:0] io_in,
+    output wire [3:0] io_out, io_oe,
     output wire running,
     output wire [1:0] access_cmd,
     output wire [25:0] access_addr,
@@ -55,8 +57,10 @@ module wrapper(
         .prefetch_underrun(underrun), .prefetch_thin(thin));
     spi_trx spi_i(
         .clk(clk), .spi_clk(sck), .spi_reset(spi_reset), .spi_csel(cs),
-        .spi_io0_in(mosi), .spi_io1_in(1'b0), .spi_io2_in(wp_n), .spi_io3_in(hold_n),
-        .spi_io1_out(miso), .spi_io1_oe(miso_oe),
+        .spi_io0_in(io_in[0]), .spi_io0_out(io_out[0]), .spi_io0_oe(io_oe[0]),
+        .spi_io1_in(io_in[1]), .spi_io1_out(io_out[1]), .spi_io1_oe(io_oe[1]),
+        .spi_io2_in(io_in[2]), .spi_io2_out(io_out[2]), .spi_io2_oe(io_oe[2]),
+        .spi_io3_in(io_in[3]), .spi_io3_out(io_out[3]), .spi_io3_oe(io_oe[3]),
         .ram_read(ram_read), .ram_post_toggle(ram_post_toggle), .ram_addr(ram_addr),
         .ram_pair(ram_pair), .ram_addr2(ram_addr2),
         .ram_read_buffer(ram_a), .ram_read_buffer_b(ram_b),

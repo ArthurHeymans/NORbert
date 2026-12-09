@@ -8,6 +8,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
-rflasher-core = { git = "https://github.com/ArthurHeymans/rflasher", rev = "f775460721359293c36aa36dcfa15dc8a11d3763", features = ["std"] }
-rflasher-chips = { git = "https://github.com/ArthurHeymans/rflasher", rev = "f775460721359293c36aa36dcfa15dc8a11d3763", features = ["static-chips"] }
+rflasher-core = { git = "https://github.com/ArthurHeymans/rflasher", rev = "cf6e48f661e71bc748394b85e1891fe853a160d3", features = ["std"] }
+rflasher-chips = { git = "https://github.com/ArthurHeymans/rflasher", rev = "cf6e48f661e71bc748394b85e1891fe853a160d3", features = ["static-chips"] }
+rflasher-programmers = { git = "https://github.com/ArthurHeymans/rflasher", rev = "cf6e48f661e71bc748394b85e1891fe853a160d3", default-features = false, features = ["remote-bitbang"] }
 futures-lite = "2"

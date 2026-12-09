@@ -75,6 +75,18 @@ impl RtlMaster {
     pub fn memory(&mut self, address: u32, length: usize) -> Vec<u8> {
         self.request(&format!("R {address} {length}"))
     }
+    /// Start the remote bitbang pin server; returns its `host:port`.
+    pub fn listen(&mut self) -> String {
+        let port = self.request("L");
+        format!("127.0.0.1:{}", u16::from_be_bytes([port[0], port[1]]))
+    }
+    /// Bus faults since the last call: lanes driven by both sides, and
+    /// flash outputs still enabled after CS# rose.
+    pub fn bus_faults(&mut self) -> (u32, u32) {
+        let e = self.request("E");
+        let word = |i: usize| u32::from_be_bytes(e[i..i + 4].try_into().unwrap());
+        (word(0), word(4))
+    }
 }
 impl Default for RtlMaster {
     fn default() -> Self {

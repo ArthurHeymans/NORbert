@@ -89,6 +89,7 @@ dependencies = [
  "futures-lite",
  "rflasher-chips",
  "rflasher-core",
+ "rflasher-programmers",
 ]
 
 [[package]]
@@ -134,7 +135,7 @@ dependencies = [
 [[package]]
 name = "rflasher-chip-defs"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/rflasher?rev=f775460721359293c36aa36dcfa15dc8a11d3763#f775460721359293c36aa36dcfa15dc8a11d3763"
+source = "git+https://github.com/ArthurHeymans/rflasher?rev=cf6e48f661e71bc748394b85e1891fe853a160d3#cf6e48f661e71bc748394b85e1891fe853a160d3"
 dependencies = [
  "rflasher-chip-types",
  "ron",
@@ -144,7 +145,7 @@ dependencies = [
 [[package]]
 name = "rflasher-chip-types"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/rflasher?rev=f775460721359293c36aa36dcfa15dc8a11d3763#f775460721359293c36aa36dcfa15dc8a11d3763"
+source = "git+https://github.com/ArthurHeymans/rflasher?rev=cf6e48f661e71bc748394b85e1891fe853a160d3#cf6e48f661e71bc748394b85e1891fe853a160d3"
 dependencies = [
  "bitflags",
  "serde",
@@ -153,7 +154,7 @@ dependencies = [
 [[package]]
 name = "rflasher-chips"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/rflasher?rev=f775460721359293c36aa36dcfa15dc8a11d3763#f775460721359293c36aa36dcfa15dc8a11d3763"
+source = "git+https://github.com/ArthurHeymans/rflasher?rev=cf6e48f661e71bc748394b85e1891fe853a160d3#cf6e48f661e71bc748394b85e1891fe853a160d3"
 dependencies = [
  "rflasher-chip-defs",
  "rflasher-chip-types",
@@ -165,7 +166,7 @@ dependencies = [
 [[package]]
 name = "rflasher-chips-codegen"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/rflasher?rev=f775460721359293c36aa36dcfa15dc8a11d3763#f775460721359293c36aa36dcfa15dc8a11d3763"
+source = "git+https://github.com/ArthurHeymans/rflasher?rev=cf6e48f661e71bc748394b85e1891fe853a160d3#cf6e48f661e71bc748394b85e1891fe853a160d3"
 dependencies = [
  "prettyplease",
  "proc-macro2",
@@ -179,7 +180,7 @@ dependencies = [
 [[package]]
 name = "rflasher-core"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/rflasher?rev=f775460721359293c36aa36dcfa15dc8a11d3763#f775460721359293c36aa36dcfa15dc8a11d3763"
+source = "git+https://github.com/ArthurHeymans/rflasher?rev=cf6e48f661e71bc748394b85e1891fe853a160d3#cf6e48f661e71bc748394b85e1891fe853a160d3"
 dependencies = [
  "bitflags",
  "log",
@@ -187,6 +188,16 @@ dependencies = [
  "serde",
  "toml",
  "zerocopy",
+]
+
+[[package]]
+name = "rflasher-programmers"
+version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/rflasher?rev=cf6e48f661e71bc748394b85e1891fe853a160d3#cf6e48f661e71bc748394b85e1891fe853a160d3"
+dependencies = [
+ "log",
+ "rflasher-core",
+ "thiserror",
 ]
 
 [[package]]
