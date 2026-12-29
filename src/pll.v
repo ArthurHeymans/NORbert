@@ -26,7 +26,6 @@
 //   ODIV1 = 10 -> CLKOUT1 = 1200 / 10 = 120MHz (SDRAM clock, PE_COARSE=9)
 //   ODIV2 = 10 -> CLKOUT2 = 1200 / 10 = 120MHz (aux clock, PE_COARSE=6)
 //   UART: 120MHz / 60 = 2.0 Mbaud
-//   CRITICAL: DIVISOR must be divisible by 4 (uart_rx uses DIVISOR/4)
 //
 // SDRAM read capture timing:
 //   UG306 section 5.1: phase = (COARSE + FINE/8) / ODIV * 360 degrees.

@@ -1,5 +1,5 @@
 // UART Module
-// 3 Mbaud serial port for host communication
+// Serial port for host communication
 //
 // Copyright (C) 2009 Micah Dowty
 //           (C) 2018 Trammell Hudson
@@ -61,58 +61,42 @@ module uart_tx(
 endmodule
 
 
-module uart_rx(
+// Samples each bit at its centre, counted in clocks from the falling edge of
+// the start bit, so any divisor works.
+module uart_rx #(
+    parameter integer DIVISOR = 100
+) (
     input wire clk,
     input wire reset,
     input wire serial,
     output wire [7:0] data,
     output reg data_strobe
 );
-    parameter DIVISOR = 25; // Should be 1/4 the uart_tx divisor
-    wire baud_x4;
-    divide_by_n #(.N(DIVISOR)) baud_x4_div(clk, reset, baud_x4);
-
-    // Clock crossing into clk domain
-    reg [1:0] serial_buf;
-    wire serial_sync = serial_buf[1];
-    always @(posedge clk)
-        serial_buf <= {serial_buf[0], serial};
-
-    // State machine: Four clocks per bit, 10 total bits
-    reg [8:0] shiftreg;
-    reg [5:0] state;
-    wire [3:0] bit_count = state[5:2];
-    wire [1:0] bit_phase = state[1:0];
-
-    wire sampling_phase = (bit_phase == 1);
-    wire start_bit = (bit_count == 0 && sampling_phase);
-    wire stop_bit = (bit_count == 9 && sampling_phase);
-
-    wire waiting_for_start = (state == 0 && serial_sync == 1);
-
-    wire error = ((start_bit && serial_sync == 1) ||
-                  (stop_bit && serial_sync == 0));
-
+    localparam integer HALF_BIT = DIVISOR / 2 - 1;
+    localparam integer FULL_BIT = DIVISOR - 1;
+    reg [$clog2(DIVISOR)-1:0] count;    // Clocks to the next sample
+    reg [3:0] remaining;                // Samples left, stop bit included
+    reg [2:0] line;                     // Synchronizer, then the previous level
+    reg [8:0] shiftreg;                 // Ends as {stop, data}; the start bit drops out
     assign data = shiftreg[7:0];
 
-    always @(posedge clk or posedge reset) begin
+    always @(posedge clk) begin
+        line <= {line[1:0], serial};
+        data_strobe <= 0;
         if (reset) begin
-            state <= 0;
-            data_strobe <= 0;
-        end
-        else if (baud_x4) begin
-            if (waiting_for_start || error || stop_bit)
-                state <= 0;
-            else
-                state <= state + 1;
-
-            if (bit_phase == 1)
-                shiftreg <= {serial_sync, shiftreg[8:1]};
-
-            data_strobe <= stop_bit && !error;
-        end
+            remaining <= 0;
+            count <= 0;
+        end else if (remaining == 0) begin
+            count <= HALF_BIT[$clog2(DIVISOR)-1:0];
+            if (line[2] && !line[1]) remaining <= 10;
+        end else if (count != 0)
+            count <= count - 1'b1;
         else begin
-            data_strobe <= 0;
+            count <= FULL_BIT[$clog2(DIVISOR)-1:0];
+            shiftreg <= {line[1], shiftreg[8:1]};
+            // A start bit that did not last was a glitch.
+            remaining <= remaining == 10 && line[1] ? 4'd0 : remaining - 1'b1;
+            data_strobe <= remaining == 1 && line[1];
         end
     end
 endmodule
@@ -132,11 +116,11 @@ module uart(
     input wire txd_strobe,
     output wire txd_ready
 );
-    parameter DIVISOR = 40; // Must be divisible by 4 for rx clock
+    parameter DIVISOR = 40;
     parameter FIFO = 0;
     parameter FREESPACE = 1;
 
-    uart_rx #(.DIVISOR(DIVISOR/4)) rx(
+    uart_rx #(.DIVISOR(DIVISOR)) rx(
         .clk(clk),
         .reset(reset),
         // Physical
