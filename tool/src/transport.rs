@@ -3,10 +3,12 @@ use crate::device::{ConnectionKind, FlashDevice, Transport, UART_BAUD_RATE};
 use crate::device::{
     FT2232H_PID, FTDI_VID, NORBERT20K_EP_IN, NORBERT20K_EP_OUT, NORBERT20K_PID, NORBERT20K_VID,
 };
-use crate::protocol::{CMD_VERSION, PARSER_IDLE_RESET_MS, is_supported_protocol_version};
+use crate::protocol::FRAME_TIMEOUT_MS;
 #[cfg(feature = "ftdi")]
 use anyhow::anyhow;
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "ftdi")]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use serialport::SerialPort;
 use std::io::{Read, Write};
 use std::thread;
@@ -14,25 +16,26 @@ use std::time::Duration;
 
 impl FlashDevice {
     pub(crate) fn open_serial(port_name: &str) -> Result<Self> {
-        Self::new(
+        Ok(Self::new(
             SerialTransport::open(port_name)?,
             ConnectionKind::Uart,
-            None,
-        )
+        ))
     }
 
     #[cfg(feature = "ftdi")]
     pub(crate) fn open_ft245(serial: Option<&str>) -> Result<Self> {
-        Self::new(Ft245Transport::open(serial)?, ConnectionKind::Ft245, None)
+        Ok(Self::new(
+            Ft245Transport::open(serial)?,
+            ConnectionKind::Ft245,
+        ))
     }
 
     #[cfg(feature = "ftdi")]
     pub(crate) fn open_usb_bulk(serial: Option<&str>) -> Result<Self> {
-        Self::new(
+        Ok(Self::new(
             UsbBulkTransport::open(serial)?,
             ConnectionKind::UsbBulk,
-            None,
-        )
+        ))
     }
 }
 
@@ -51,86 +54,15 @@ impl SerialTransport {
             .open()
             .with_context(|| format!("Failed to open serial port {}", port_name))?;
 
-        // Sync with FPGA.  Two distinct glitch sources conspire here:
-        //
-        //   1. A fresh JTAG load of the FPGA briefly tri-states then
-        //      redrives the UART TX pin; the USB-serial bridge decodes
-        //      that transition as a byte -- typically 0xFF (line was
-        //      momentarily high with no start bit).
-        //   2. Opening /dev/ttyUSB* toggles DTR/RTS which can glitch
-        //      the line a second time.
-        //
-        // Either stray can land in the host's tty buffer any time from
-        // a few ms to several tens of ms after port open.  We defend in
-        // two layers: a generous settle + drain, then an *active*
-        // resync that sends CMD_VERSION and discards any non-version
-        // bytes that appear before the real reply. The settle also lets
-        // the FPGA parser time out of a command an earlier session left
-        // unfinished.
-        thread::sleep(Duration::from_millis(u64::from(PARSER_IDLE_RESET_MS)));
-
-        let mut discard = [0u8; 256];
+        // Loading the FPGA and opening the port both glitch the line, which
+        // the bridge delivers as stray bytes some milliseconds later. Let the
+        // FPGA drop a frame an earlier session left unfinished, and discard
+        // what has arrived; identification skips the rest.
+        thread::sleep(Duration::from_millis(u64::from(FRAME_TIMEOUT_MS)));
         port.set_timeout(Duration::from_millis(5))?;
-        while port.read(&mut discard).unwrap_or(0) > 0 {}
-
-        // Active resync: send CMD_VERSION, read everything that
-        // arrives within the reply window, and accept the last byte
-        // seen.  A stray 0xFF that arrived just before or during the
-        // reply will appear *before* the version byte; the last byte
-        // is then the FPGA's reply.  Retry a few times to cover a
-        // stray that arrives *after* the reply (it would be seen as
-        // the last byte on the first attempt, forcing a retry).
-        const SYNC_ATTEMPTS: u32 = 5;
-        let mut last_unsupported = None;
-        for attempt in 0..SYNC_ATTEMPTS {
-            port.write_all(&[CMD_VERSION])?;
-            port.flush().ok();
-
-            // 10 ms window covers FPGA command processing (a few µs)
-            // plus any late-arriving stray bytes.
-            thread::sleep(Duration::from_millis(10));
-
-            let mut last: Option<u8> = None;
-            port.set_timeout(Duration::from_millis(5))?;
-            loop {
-                let mut buf = [0u8; 1];
-                match port.read_exact(&mut buf) {
-                    Ok(()) => last = Some(buf[0]),
-                    Err(_) => break,
-                }
-            }
-
-            // Accept only versions whose command semantics this tool knows.
-            // Any other byte is noise or an incompatible device response.
-            match last {
-                Some(v) if is_supported_protocol_version(v) => {
-                    // Double-check the line is now quiet.
-                    port.set_timeout(Duration::from_millis(5))?;
-                    while port.read(&mut discard).unwrap_or(0) > 0 {}
-                    port.set_timeout(Duration::from_secs(2))?;
-                    if attempt > 0 {
-                        eprintln!(
-                            "Serial resync: version 0x{:02x} after {} retries",
-                            v,
-                            attempt + 1
-                        );
-                    }
-                    return Ok(Self { port });
-                }
-                Some(v) if v != 0x00 && v != 0xff => last_unsupported = Some(v),
-                _ => {} // keep trying
-            }
-        }
-        match last_unsupported {
-            Some(version) => bail!(
-                "Failed to sync with FPGA on {port_name}: unsupported protocol version {version}"
-            ),
-            None => bail!(
-                "Failed to sync with FPGA on {} after {} attempts (only saw 0x00/0xFF junk)",
-                port_name,
-                SYNC_ATTEMPTS
-            ),
-        }
+        while port.read(&mut [0; 256]).unwrap_or(0) > 0 {}
+        port.set_timeout(Duration::from_secs(2))?;
+        Ok(Self { port })
     }
 }
 
@@ -215,7 +147,7 @@ impl Ft245Transport {
         // session may have stopped mid-command.  Wait for the FPGA's
         // parser idle timeout to return it to idle, then drain any
         // residual response bytes.
-        thread::sleep(Duration::from_millis(u64::from(PARSER_IDLE_RESET_MS)));
+        thread::sleep(Duration::from_millis(u64::from(FRAME_TIMEOUT_MS)));
         dev.flush_all().ok();
 
         let mut trash = [0u8; 4096];
@@ -299,7 +231,7 @@ impl UsbBulkTransport {
             .context("Failed to open Bulk IN endpoint 0x81")?;
 
         // Wait for FPGA parser idle timeout and drain any stale IN bytes
-        thread::sleep(Duration::from_millis(u64::from(PARSER_IDLE_RESET_MS)));
+        thread::sleep(Duration::from_millis(u64::from(FRAME_TIMEOUT_MS)));
         loop {
             let buf = nusb::transfer::Buffer::new(4096);
             let comp = ep_in.transfer_blocking(buf, Duration::from_millis(10));

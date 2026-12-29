@@ -1,0 +1,28 @@
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: aigsmt z3
+cover: mode cover
+cover: depth 60
+timeout 300
+
+[engines]
+prove: abc pdr
+# Keep the cover model word-level; gate mapping is unnecessary here.
+cover: smtbmc --nopresat --stbv z3
+
+[script]
+read_verilog -formal -sv host_bus.v dram_arb.v host_session.sv
+prep -top host_session -flatten
+# Preserve unspecified values as nondeterministic inputs for ABC.
+prove: setundef -anyseq
+opt -full
+
+[files]
+src/host_bus.v
+src/host_protocol.vh
+src/dram_arb.v
+tests/formal/host_session.sv

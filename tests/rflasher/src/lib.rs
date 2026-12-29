@@ -6,6 +6,15 @@ use rflasher_core::{Error, Result};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+// Registers used here; `src/host_protocol.vh` documents them all.
+pub const REG_BASE: u32 = 0x1000_0000;
+pub const REG_ID: u32 = 0x00;
+pub const REG_STATUS: u32 = 0x01;
+pub const REG_RUN: u32 = 0x02;
+pub const REG_FAULTS: u32 = 0x05;
+pub const REG_NOR_CHIP: u32 = 0x09;
+pub const REG_ERASE: u32 = 0x20;
+
 pub struct RtlMaster {
     child: Child,
     input: ChildStdin,
@@ -55,8 +64,41 @@ impl RtlMaster {
             .collect()
     }
 
-    pub fn host(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.request(&format!("H {}", hex(bytes)))
+    /// One host bus frame: the data words of a read, or `None` if refused.
+    fn frame(&mut self, op: u8, address: u32, count: u16, payload: &[u64]) -> Option<Vec<u64>> {
+        const TAG: u8 = 0x5a;
+        let header = u64::from(address) << 32 | u64::from(count) << 16 | u64::from(TAG) << 8;
+        let request: Vec<u8> = std::iter::once(&(header | u64::from(op)))
+            .chain(payload)
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let reply = self.request(&format!("H {}", hex(&request)));
+        let mut words: Vec<u64> = reply
+            .as_chunks()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
+            .collect();
+        let status = words.pop().expect("status word");
+        assert_eq!(status & !(1 << 16), 0x5ab2, "status word");
+        assert_eq!(words.len(), if op == 0xb0 { count.into() } else { 0 });
+        (status >> 16 == 0).then_some(words)
+    }
+    /// Write DRAM bursts, or registers from [`REG_BASE`]. False if refused.
+    pub fn bus_write(&mut self, address: u32, words: &[u64]) -> bool {
+        self.frame(0xb1, address, words.len() as u16, words)
+            .is_some()
+    }
+    pub fn register(&mut self, register: u32) -> u64 {
+        self.frame(0xb0, REG_BASE + register, 1, &[]).unwrap()[0]
+    }
+    pub fn start(&mut self) -> bool {
+        self.bus_write(REG_BASE + REG_RUN, &[1])
+    }
+    /// Stop and wait for accepted target work to drain.
+    pub fn stop(&mut self) {
+        assert!(self.bus_write(REG_BASE + REG_RUN, &[0]));
+        while self.register(REG_STATUS) & 2 != 0 {}
     }
     pub fn raw(&mut self, bytes: &[u8], read: usize) -> Vec<u8> {
         self.opcodes.push(bytes[0]);

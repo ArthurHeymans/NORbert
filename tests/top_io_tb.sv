@@ -24,6 +24,9 @@ module top_io_tb;
         @(negedge dut.clk); host_strobe = 0;
         repeat (10) @(negedge dut.clk);
     endtask
+    wire host_tx_strobe = dut.uart_txd_strobe;
+    wire [7:0] host_tx_data = dut.uart_txd;
+    `include "host_bus.svh"
 
     task spi_send(input [7:0] b);
         for (integer i = 7; i >= 0; i--) begin
@@ -46,7 +49,7 @@ module top_io_tb;
         force dut.uart_rxd = host_data;
         wait (!dut.reset);
         repeat (300) @(negedge dut.clk);
-        host_byte(8'h34);  // START
+        reg_write(REG_RUN, 1);
         wait (!dut.spi_reset_effective);
         cs = 0; #35;
         spi_send(8'h9f);

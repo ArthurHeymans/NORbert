@@ -6,7 +6,7 @@ use js_sys::{Array, Function, Uint8Array};
 use spi_flash_tool::chip::{FlashChip, FlashChipExt};
 use spi_flash_tool::gowin::{self, FlashOptions, ProgramProgress};
 use spi_flash_tool::spi_log::{ActivityLog, HEADER};
-use spi_flash_tool::{PrefetchFaults, WebFlashDevice, supports_chip_profile};
+use spi_flash_tool::{PrefetchFaults, WebFlashDevice};
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -41,9 +41,6 @@ struct SharedState {
     busy: bool,
     version: Option<u8>,
     running: Option<bool>,
-    emulation_control: bool,
-    activity_log: bool,
-    prefetch_diagnostics: bool,
     hold_enabled: Option<bool>,
     prefetch_faults: Option<PrefetchFaults>,
     status: String,
@@ -65,9 +62,6 @@ impl Default for SharedState {
             busy: false,
             version: None,
             running: None,
-            emulation_control: false,
-            activity_log: false,
-            prefetch_diagnostics: false,
             hold_enabled: None,
             prefetch_faults: None,
             status: "Choose a transport to connect to NORbert".to_owned(),
@@ -182,40 +176,18 @@ impl NorbertWebApp {
                 Ok(mut device) => {
                     let details = async {
                         let version = device.get_version().await?;
-                        let emulation_control = device.supports_emulation_control().await?;
-                        let activity_log = device.supports_activity_log().await?;
-                        let prefetch_diagnostics = device.supports_prefetch_diagnostics().await?;
-                        let running = if emulation_control {
-                            Some(device.status().await?)
-                        } else {
-                            None
-                        };
-                        Ok::<_, wasm_bindgen::JsValue>((
-                            version,
-                            emulation_control,
-                            activity_log,
-                            prefetch_diagnostics,
-                            running,
-                        ))
+                        let running = device.status().await?;
+                        Ok::<_, wasm_bindgen::JsValue>((version, running))
                     }
                     .await;
 
                     match details {
-                        Ok((
-                            version,
-                            emulation_control,
-                            activity_log,
-                            prefetch_diagnostics,
-                            running,
-                        )) => {
+                        Ok((version, running)) => {
                             let mut shared = state.borrow_mut();
                             shared.device = Some(device);
                             shared.connection = ConnectionState::Connected;
                             shared.version = Some(version);
-                            shared.emulation_control = emulation_control;
-                            shared.activity_log = activity_log;
-                            shared.prefetch_diagnostics = prefetch_diagnostics;
-                            shared.running = running;
+                            shared.running = Some(running);
                             shared.prefetch_faults = None;
                             shared.status = "Connected successfully".to_owned();
                             shared.status_error = false;
@@ -551,11 +523,7 @@ impl NorbertWebApp {
     fn write_memory(&self, address: u32, file: File, verify: bool, ctx: &egui::Context) {
         let state = self.state.clone();
         let repaint = ctx.clone();
-        let emulation_control = {
-            let mut shared = state.borrow_mut();
-            shared.busy = true;
-            shared.emulation_control
-        };
+        state.borrow_mut().busy = true;
         spawn_local(async move {
             let progress = Closure::<dyn FnMut(f64, f64) -> bool>::new(|_, _| true);
             let progress_fn: Function = progress.as_ref().unchecked_ref::<Function>().clone();
@@ -568,18 +536,14 @@ impl NorbertWebApp {
                 }
                 None => Err(wasm_bindgen::JsValue::from_str("No device connected")),
             };
-            let running = if emulation_control {
-                match device.as_mut() {
-                    Some(device) if device.is_connected() => device.status().await.ok(),
-                    _ => None,
-                }
-            } else {
-                None
+            let running = match device.as_mut() {
+                Some(device) if device.is_connected() => device.status().await.ok(),
+                _ => None,
             };
             let mut shared = state.borrow_mut();
             restore_device(&mut shared, device);
             shared.busy = false;
-            if shared.device.is_some() && emulation_control {
+            if shared.device.is_some() {
                 shared.running = running;
             }
             match result {
@@ -781,7 +745,7 @@ impl NorbertWebApp {
                 let mut idle = false;
                 match device.log_poll().await {
                     Ok(data) if !data.is_empty() => {
-                        decode_log_packets(&mut state.borrow_mut(), &data)
+                        decode_log_records(&mut state.borrow_mut(), &data)
                     }
                     Ok(_) => {
                         idle = true;
@@ -810,7 +774,7 @@ impl NorbertWebApp {
             if let Some(Ok(remaining)) = &stop_result
                 && !remaining.is_empty()
             {
-                decode_log_packets(&mut shared, remaining);
+                decode_log_records(&mut shared, remaining);
             }
             restore_device(&mut shared, Some(device));
             shared.busy = false;
@@ -967,8 +931,6 @@ impl NorbertWebApp {
         let busy = state.busy;
         let version = state.version;
         let running = state.running;
-        let emulation_control = state.emulation_control;
-        let prefetch_diagnostics = state.prefetch_diagnostics;
         let prefetch_faults = state.prefetch_faults;
         let configured_chip = state.configured_chip.clone();
         drop(state);
@@ -1044,9 +1006,6 @@ impl NorbertWebApp {
                     ui.end_row();
                     ui.label("SDRAM prefetch:");
                     match prefetch_faults {
-                        _ if !prefetch_diagnostics => {
-                            ui.label("Unavailable (requires protocol 6)");
-                        }
                         None => {
                             ui.label("Not checked");
                         }
@@ -1070,7 +1029,7 @@ impl NorbertWebApp {
 
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy && prefetch_diagnostics, egui::Button::new("Check prefetch"))
+                    .add_enabled(!busy, egui::Button::new("Check prefetch"))
                     .clicked()
                 {
                     self.check_prefetch(ctx);
@@ -1083,11 +1042,7 @@ impl NorbertWebApp {
             ui.add_space(16.0);
             ui.separator();
             ui.heading("Flash Chip");
-            ui.label("Conventional SDR SPI NOR compatibility (requires protocol 9). Geometry limits are validated.");
-            let chip_profiles = version.is_some_and(supports_chip_profile);
-            if !chip_profiles {
-                ui.label("Chip selection unavailable on this bitstream; protocol 9 is required.");
-            }
+            ui.label("Conventional SDR SPI NOR compatibility. Geometry limits are validated.");
             ui.label("Always unprotected; status/lock writes do not restrict array operations.");
             ui.horizontal(|ui| {
                 ui.label("UID (optional):");
@@ -1111,7 +1066,7 @@ impl NorbertWebApp {
                 },
             );
             let response = ui.add_enabled(
-                !busy && chip_profiles,
+                !busy,
                 egui::Button::new(format!("{selected_text} ▼")).min_size(egui::vec2(500.0, 0.0)),
             );
             if response.clicked() {
@@ -1174,25 +1129,19 @@ impl NorbertWebApp {
             ui.heading("Control");
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(
-                        emulation_control && running != Some(true) && !busy,
-                        egui::Button::new("Start"),
-                    )
+                    .add_enabled(running != Some(true) && !busy, egui::Button::new("Start"))
                     .clicked()
                 {
                     self.set_running(true, ctx);
                 }
                 if ui
-                    .add_enabled(
-                        emulation_control && running == Some(true) && !busy,
-                        egui::Button::new("Stop"),
-                    )
+                    .add_enabled(running == Some(true) && !busy, egui::Button::new("Stop"))
                     .clicked()
                 {
                     self.set_running(false, ctx);
                 }
                 if ui
-                    .add_enabled(emulation_control && !busy, egui::Button::new("Refresh"))
+                    .add_enabled(!busy, egui::Button::new("Refresh"))
                     .clicked()
                 {
                     self.refresh(ctx);
@@ -1395,7 +1344,6 @@ impl NorbertWebApp {
         ui.separator();
         let state = self.state.borrow();
         let connected = matches!(state.connection, ConnectionState::Connected);
-        let supported = state.activity_log;
         let monitoring = state.monitoring;
         let busy = state.busy;
         drop(state);
@@ -1405,7 +1353,7 @@ impl NorbertWebApp {
         }
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(supported && !busy, egui::Button::new("Start Capture"))
+                .add_enabled(!busy, egui::Button::new("Start Capture"))
                 .clicked()
             {
                 self.start_monitor(ctx);
@@ -1535,8 +1483,8 @@ fn set_wiring_visible(visible: bool) {
     };
 }
 
-fn decode_log_packets(state: &mut SharedState, data: &[u8]) {
-    let text = state.activity.feed(data);
+fn decode_log_records(state: &mut SharedState, records: &[u64]) {
+    let text = state.activity.feed(records);
     state.log_output.push_str(&text);
     const MAX_LOG: usize = 2 * 1024 * 1024;
     if state.log_output.len() > MAX_LOG {
@@ -1552,9 +1500,6 @@ fn clear_connection_state(state: &mut SharedState) {
     state.device = None;
     state.version = None;
     state.running = None;
-    state.emulation_control = false;
-    state.activity_log = false;
-    state.prefetch_diagnostics = false;
     state.hold_enabled = None;
     state.prefetch_faults = None;
     state.configured_chip = None;

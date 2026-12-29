@@ -1,10 +1,8 @@
 use crate::device::{
     ConnectionKind, FT2232H_PID, FTDI_VID, FlashDevice, NORBERT20K_EP_IN, NORBERT20K_EP_OUT,
-    NORBERT20K_PID, NORBERT20K_VID, Transport, UART_BAUD_RATE, validate_sdram_range,
+    NORBERT20K_PID, NORBERT20K_VID, Transport, UART_BAUD_RATE,
 };
-use crate::protocol::{
-    CMD_VERSION, PARSER_IDLE_RESET_MS, PrefetchFaults, is_supported_protocol_version,
-};
+use crate::protocol::{FRAME_TIMEOUT_MS, PrefetchFaults, TrapControl};
 use anyhow::{Result, anyhow, bail};
 use ftdi_nusb::{FtdiDevice, Interface};
 use futures_util::{future::Either, pin_mut};
@@ -92,7 +90,7 @@ struct WebSerialTransport {
 }
 
 impl WebSerialTransport {
-    async fn request() -> Result<(Self, u8)> {
+    async fn request() -> Result<Self> {
         let window = web_sys::window().ok_or_else(|| anyhow!("window is unavailable"))?;
         let selected = JsFuture::from(window.navigator().serial().request_port())
             .await
@@ -127,12 +125,12 @@ impl WebSerialTransport {
                 WritableStreamDefaultWriter::new(&transport.port.writable())
                     .map_err(|error| anyhow!(js_value_text(&error)))?,
             );
-            transport.resync().await
+            transport.settle().await
         }
         .await;
 
         match setup {
-            Ok(version) => Ok((transport, version)),
+            Ok(()) => Ok(transport),
             Err(error) => {
                 let cleanup = transport.shutdown().await;
                 Err(with_cleanup_error(error, cleanup))
@@ -140,44 +138,18 @@ impl WebSerialTransport {
         }
     }
 
-    async fn resync(&mut self) -> Result<u8> {
-        // Send exactly one VERSION request. Reading until its supported reply
-        // arrives avoids the old retry race where a late reply from attempt N
-        // was mistaken for attempt N+1 and left another reply queued.
-        // Waiting first lets the FPGA parser leave an unfinished command.
-        TimeoutFuture::new(PARSER_IDLE_RESET_MS).await;
-        self.write_bytes(&[CMD_VERSION]).await?;
-
-        let mut examined = 0usize;
-        let version = loop {
-            let bytes = self
-                .read_chunk(256, IO_TIMEOUT_MS, true)
-                .await?
-                .ok_or_else(|| anyhow!("Web Serial synchronization timed out"))?;
-            examined += bytes.len();
-            if let Some(version) = bytes
-                .iter()
-                .rev()
-                .copied()
-                .find(|version| is_supported_protocol_version(*version))
-            {
-                break version;
-            }
-            if examined > 1024 {
-                bail!("too much startup noise while synchronizing Web Serial");
-            }
-        };
-
-        // Drain late startup glitches until the line has been quiet for a
-        // short period. A timed-out read promise is retained and reused by the
-        // next protocol read, because Web Serial read promises are not
-        // cancellable without closing the stream.
-        loop {
-            match self.read_chunk(256, SERIAL_QUIET_MS, false).await? {
-                Some(_) => continue,
-                None => return Ok(version),
-            }
-        }
+    /// Let the FPGA drop an unfinished frame, and discard startup glitches
+    /// until the line has been quiet for a short period. A timed-out read
+    /// promise is retained for the next read, because Web Serial reads cannot
+    /// be cancelled without closing the stream.
+    async fn settle(&mut self) -> Result<()> {
+        TimeoutFuture::new(FRAME_TIMEOUT_MS).await;
+        while self
+            .read_chunk(256, SERIAL_QUIET_MS, false)
+            .await?
+            .is_some()
+        {}
+        Ok(())
     }
 
     fn next_read_promise(&mut self) -> Result<Promise> {
@@ -431,7 +403,7 @@ impl WebUsbTransport {
             let ep_in = interface
                 .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(NORBERT20K_EP_IN)
                 .map_err(|error| anyhow!("opening Bulk IN EP 0x81 failed: {error}"))?;
-            TimeoutFuture::new(PARSER_IDLE_RESET_MS).await;
+            TimeoutFuture::new(FRAME_TIMEOUT_MS).await;
             return Ok(Self {
                 backend: Some(WebUsbBackend::Bulk {
                     _interface: interface,
@@ -494,7 +466,7 @@ impl WebUsbTransport {
 
         // Let the FPGA parser time out of glitch bytes or an unfinished
         // command from an earlier session before the first request.
-        TimeoutFuture::new(PARSER_IDLE_RESET_MS).await;
+        TimeoutFuture::new(FRAME_TIMEOUT_MS).await;
         timeout(device.flush_all(), IO_TIMEOUT_MS, "FT2232H flush")
             .await?
             .map_err(|error| anyhow!(error))?;
@@ -631,17 +603,18 @@ impl WebFlashDevice {
     pub async fn request_usb() -> Result<WebFlashDevice, JsValue> {
         let transport = WebUsbTransport::request().await.map_err(js_error)?;
         let kind = transport.connection_kind();
-        let inner = FlashDevice::new(transport, kind, None).map_err(js_error)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: FlashDevice::new(transport, kind),
+        })
     }
 
     /// Show the Web Serial picker, open at 2 Mbaud, and synchronize with NORbert.
     #[wasm_bindgen(js_name = requestSerial)]
     pub async fn request_serial() -> Result<WebFlashDevice, JsValue> {
-        let (transport, version) = WebSerialTransport::request().await.map_err(js_error)?;
-        let inner =
-            FlashDevice::new(transport, ConnectionKind::Uart, Some(version)).map_err(js_error)?;
-        Ok(Self { inner })
+        let transport = WebSerialTransport::request().await.map_err(js_error)?;
+        Ok(Self {
+            inner: FlashDevice::new(transport, ConnectionKind::Uart),
+        })
     }
 
     pub fn is_connected(&self) -> bool {
@@ -652,32 +625,10 @@ impl WebFlashDevice {
         self.inner.disconnect().await.map_err(js_error)
     }
 
+    /// Identify the bitstream and return its protocol version.
     pub async fn get_version(&mut self) -> Result<u8, JsValue> {
-        self.inner.get_version().await.map_err(js_error)
-    }
-
-    pub async fn supports_emulation_control(&mut self) -> Result<bool, JsValue> {
-        self.inner
-            .capabilities()
-            .await
-            .map(|capabilities| capabilities.emulation_control)
-            .map_err(js_error)
-    }
-
-    pub async fn supports_activity_log(&mut self) -> Result<bool, JsValue> {
-        self.inner
-            .capabilities()
-            .await
-            .map(|capabilities| capabilities.activity_log)
-            .map_err(js_error)
-    }
-
-    pub async fn supports_prefetch_diagnostics(&mut self) -> Result<bool, JsValue> {
-        self.inner
-            .capabilities()
-            .await
-            .map(|capabilities| capabilities.prefetch_diagnostics)
-            .map_err(js_error)
+        let identity = self.inner.identify().await.map_err(js_error)?;
+        Ok(identity.version)
     }
 
     pub async fn start(&mut self) -> Result<(), JsValue> {
@@ -751,7 +702,9 @@ impl WebFlashDevice {
         on_progress: Function,
     ) -> Result<(), JsValue> {
         let length = file_length(&file).map_err(js_error)?;
-        validate_sdram_range(address, length, self.inner.ram_size_bytes(), "write")
+        self.inner
+            .check_dram_range(address, length, "write")
+            .await
             .map_err(js_error)?;
         let was_running = self.inner.prepare_stopped().await.map_err(js_error)?;
         let operation = async {
@@ -779,7 +732,9 @@ impl WebFlashDevice {
         on_progress: Function,
     ) -> Result<(), JsValue> {
         let length = file_length(&file).map_err(js_error)?;
-        validate_sdram_range(address, length, self.inner.ram_size_bytes(), "read")
+        self.inner
+            .check_dram_range(address, length, "read")
+            .await
             .map_err(js_error)?;
         let was_running = self.inner.prepare_stopped().await.map_err(js_error)?;
         let operation = self
@@ -804,7 +759,7 @@ impl WebFlashDevice {
         self.configure_selected_chip(chip, protected, uid).await
     }
 
-    /// Explicit generic compatibility path; does not require protocol 9.
+    /// Explicit generic compatibility path.
     pub async fn configure(
         &mut self,
         jedec_id: Vec<u8>,
@@ -833,11 +788,11 @@ impl WebFlashDevice {
         self.inner.log_stop().await.map_err(js_error)
     }
 
-    pub async fn log_poll(&mut self) -> Result<Vec<u8>, JsValue> {
+    pub async fn log_poll(&mut self) -> Result<Vec<u64>, JsValue> {
         self.inner.log_poll().await.map_err(js_error)
     }
 
-    pub async fn log_stop_and_drain(&mut self) -> Result<Vec<u8>, JsValue> {
+    pub async fn log_stop_and_drain(&mut self) -> Result<Vec<u64>, JsValue> {
         self.inner.log_stop_and_drain().await.map_err(js_error)
     }
 
@@ -855,15 +810,24 @@ impl WebFlashDevice {
     }
 
     pub async fn toctou_arm(&mut self, index: u8) -> Result<(), JsValue> {
-        self.inner.toctou_arm(index).await.map_err(js_error)
+        self.inner
+            .toctou_control(index, TrapControl::Arm)
+            .await
+            .map_err(js_error)
     }
 
     pub async fn toctou_disarm(&mut self, index: u8) -> Result<(), JsValue> {
-        self.inner.toctou_disarm(index).await.map_err(js_error)
+        self.inner
+            .toctou_control(index, TrapControl::Disarm)
+            .await
+            .map_err(js_error)
     }
 
     pub async fn toctou_reset(&mut self, index: u8) -> Result<(), JsValue> {
-        self.inner.toctou_reset(index).await.map_err(js_error)
+        self.inner
+            .toctou_control(index, TrapControl::Reset)
+            .await
+            .map_err(js_error)
     }
 
     pub async fn toctou_reset_all(&mut self) -> Result<(), JsValue> {

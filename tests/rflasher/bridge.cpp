@@ -112,12 +112,10 @@ public:
             dut.host_data = b; dut.host_strobe = 1; ticks(1);
             dut.host_strobe = 0; ticks(15);
         }
-        ticks(128);
-        if (!data.empty() && (data[0] == 0x35 || data[0] == 0x34)) {
-            // Control ACKs can wait for accepted array work or page scrub.
-            unsigned waited = 0;
-            while (host_output.empty() && waited++ < 2000000) ticks(1);
-            if (host_output.empty()) throw std::runtime_error("control ACK timeout");
+        // The reply is complete once the port has been quiet for a while.
+        for (size_t seen = ~size_t(0); seen != host_output.size();) {
+            seen = host_output.size();
+            ticks(256);
         }
         return host_output;
     }

@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use futures_lite::future::block_on;
-use norbert_rflasher_integration::{RtlMaster, hex};
+use norbert_rflasher_integration::{REG_BASE, REG_FAULTS, REG_NOR_CHIP, REG_RUN, RtlMaster, hex};
 use rflasher_chips::{ChipDatabase, Features, Unlock};
 use rflasher_core::flash::{
     FlashDevice, ProbeOptions, ProbeSource, SpiFlashDevice, probe_with_options,
@@ -56,8 +56,8 @@ async fn mutate_and_verify(device: &mut SpiFlashDevice<RtlMaster>, address: u32)
     device.read(address + 11, &mut readback).await.unwrap();
     assert_eq!(readback.as_slice(), expected);
     assert_eq!(
-        device.master().host(&[0x3b]),
-        [0x80],
+        device.master().register(REG_FAULTS),
+        0,
         "complete prefetch beats"
     );
 }
@@ -507,17 +507,14 @@ fn stop_cancels_pending_mutations_and_page_bytes_before_reconfiguration() {
             _ => vec![opcode],
         };
         master.request(&format!("B {}", hex(&pending)));
-        assert_eq!(master.host(&[0x35]), [1]);
-        let mut config = vec![0x3c];
-        config.extend(profile(&chip("W25Q128.V")));
-        assert_eq!(master.host(&config), [1]);
-        let mut load = vec![0x32, 0, 0, 0, 0, 1];
-        load.extend([0xa5; 8]);
-        assert_eq!(master.host(&load), [1]);
+        master.stop();
+        let chip = chip("W25Q128.V");
+        load_config(master, &chip, &profile(&chip), &[]);
+        assert!(master.bus_write(0, &[u64::from_ne_bytes([0xa5; 8])]));
         master.request("C");
         master.request("D 100");
         assert_eq!(master.memory(0, 8), [0xa5; 8], "replayed {opcode:02x}");
-        assert_eq!(master.host(&[0x34]), [1]);
+        assert!(master.start());
         master.raw(&[0x06], 0);
         master.raw(&[0x02, 0, 1, 1, 0x3c], 0);
         wait_ready(master);
@@ -530,20 +527,21 @@ fn stop_cancels_pending_mutations_and_page_bytes_before_reconfiguration() {
 }
 
 #[test]
-fn stop_ack_drains_an_accepted_program_before_uart_ram_loading() {
+fn stop_drains_an_accepted_program_before_dram_opens() {
     let mut device = configured("W25Q128.V");
     let master = device.master();
     master.raw(&[0x06], 0);
     master.raw(&[0x02, 0, 0, 0, 0x5a], 0);
-    assert_eq!(master.host(&[0x35]), [1]);
+    // Not stopped yet as far as the host is concerned: DRAM stays refused.
+    assert!(master.bus_write(REG_BASE + REG_RUN, &[0]));
+    assert!(!master.bus_write(0, &[0]));
+    master.stop();
     assert_eq!(
         master.memory(0, 1),
         [0x5a],
-        "STOP ACK preceded program completion"
+        "drained before the program completed"
     );
-    let mut load = vec![0x32, 0, 0, 0, 0, 1];
-    load.extend([0xa5; 8]);
-    assert_eq!(master.host(&load), [1]);
+    assert!(master.bus_write(0, &[u64::from_ne_bytes([0xa5; 8])]));
     master.request("D 100");
     assert_eq!(master.memory(0, 8), [0xa5; 8]);
 }
@@ -554,26 +552,10 @@ fn real_sfdp_probe_reads_uploaded_bfpt_without_high_address_aliases() {
         let mut device = configured("W25Q128.V");
         let chip = device.context().chip.clone();
         let master = device.master();
-        assert_eq!(master.host(&[0x35]), [1]);
+        master.stop();
         let sfdp = include_bytes!("../../../tool/tests/fixtures/w25q128-v.sfdp");
-        let bursts = chip.total_size / 8 - 1;
-        let mut config = vec![
-            0x33,
-            chip.jedec_manufacturer,
-            (chip.jedec_device >> 8) as u8,
-            chip.jedec_device as u8,
-            0,
-            (bursts >> 16) as u8,
-            (bursts >> 8) as u8,
-            bursts as u8,
-            sfdp.len() as u8,
-        ];
-        config.extend(sfdp);
-        assert_eq!(master.host(&config), [1]);
-        let mut config = vec![0x3c];
-        config.extend(profile(&chip));
-        assert_eq!(master.host(&config), [1]);
-        assert_eq!(master.host(&[0x34]), [1]);
+        load_config(master, &chip, &profile(&chip), sfdp);
+        assert!(master.start());
         let info = rflasher_core::sfdp::probe(master).await.unwrap();
         assert_eq!(info.basic_params.density_bytes, u64::from(chip.total_size));
         assert_eq!(info.page_size(), 256);
@@ -595,44 +577,6 @@ fn real_sfdp_probe_reads_uploaded_bfpt_without_high_address_aliases() {
             }
         }
     });
-}
-
-#[test]
-fn malformed_complete_profiles_fail_closed_including_last_byte() {
-    let mut device = configured("W25Q128.V");
-    let master = device.master();
-    assert_eq!(master.host(&[0x35]), [1]);
-    let valid = profile(&chip("W25Q128.V"));
-    for (index, value) in [
-        (0, 1),
-        (1, 0xff),
-        (2, valid[2] | 1),
-        (2, valid[2] | 2),
-        (7, valid[7] | 1),
-        (7, valid[7] | 2),
-        (12, 0x83),
-        (13, 0x41),
-        (15, 1),
-        (25, 1),
-        (26, 1),
-        (27, 1),
-        (28, 9),
-        (34, 6),
-        (39, 0x80),
-        (32, 3),
-        (127, 1),
-    ] {
-        let mut p = valid;
-        p[index] = value;
-        let mut config = vec![0x3c];
-        config.extend(p);
-        assert_eq!(master.host(&config), [2], "invalid byte {index}");
-        assert_eq!(master.host(&[0x34]), [2], "START after byte {index}");
-    }
-    let mut config = vec![0x3c];
-    config.extend(valid);
-    assert_eq!(master.host(&config), [1]);
-    assert_eq!(master.host(&[0x34]), [1]);
 }
 
 #[test]
@@ -746,19 +690,17 @@ fn extended_address_and_ear7_helpers_select_real_array_banks() {
 }
 
 #[test]
-fn partial_profile_times_out_and_start_refuses_until_reconfigured() {
+fn half_written_configuration_blocks_start_until_committed() {
     let mut device = configured("W25Q128.V");
-    assert_eq!(device.master().host(&[0x35]), [1]);
-    assert!(device.master().host(&[0x3c, 2, 0]).is_empty());
-    // CHIPPROFILE uses the 2^22-cycle (~35ms) payload timeout; bridge.delay caps at 200k ticks/call.
-    for _ in 0..22 {
-        device.master().request("D 2000");
-    }
-    assert_eq!(device.master().host(&[0x34]), [2]);
-    let p = profile(&device.context().chip);
-    let mut bytes = vec![0x3c];
-    bytes.extend(p);
-    assert_eq!(device.master().host(&bytes), [1]);
-    assert_eq!(device.master().host(&[0x34]), [1]);
-    assert_eq!(device.master().raw(&[0x05], 1), [0]);
+    let chip = device.context().chip.clone();
+    let master = device.master();
+    master.stop();
+    assert!(master.bus_write(REG_BASE + REG_NOR_CHIP, &[0]));
+    assert!(!master.start());
+    load_config(master, &chip, &profile(&chip), &[]);
+    assert!(master.start());
+    assert_eq!(master.raw(&[0x05], 1), [0]);
+    // The running configuration is out of the host's reach.
+    assert!(!master.bus_write(REG_BASE + REG_NOR_CHIP, &[0]));
+    assert_eq!(master.raw(&[0x9f], 1), [chip.jedec_manufacturer]);
 }

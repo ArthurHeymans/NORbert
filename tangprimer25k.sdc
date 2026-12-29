@@ -25,13 +25,11 @@ set_min_delay -from [get_clocks {sys_clk}] -to [get_clocks {spi_clk}] 0.000
 // into the SPI clock are released here; system-side paths stay timed.
 // Configuration is written only while emulation is stopped and held while
 // it runs, so it is static whenever the SPI side samples it.
-set_false_path -from [get_regs {glue_i/host_i/cfg_*}] -to [get_clocks {spi_clk}]
-set_false_path -from [get_regs {glue_i/host_i/profile_store/*}] -to [get_clocks {spi_clk}]
-set_false_path -from [get_regs {glue_i/host_i/sfdp_*}] -to [get_clocks {spi_clk}]
+set_false_path -from [get_regs {glue_i/regs_i/cfg_*}] -to [get_clocks {spi_clk}]
 // Run control: START and STOP require a quiescent master, so the SPI reset
 // and its terms only change while no SCK edge can use them.
 set_false_path -from [get_regs {spi_reset*}] -to [get_clocks {spi_clk}]
-set_false_path -from [get_regs {glue_i/host_i/spi_run_requested*}] -to [get_clocks {spi_clk}]
+set_false_path -from [get_regs {glue_i/regs_i/run*}] -to [get_clocks {spi_clk}]
 set_false_path -from [get_regs {glue_i/program_i/init_done*}] -to [get_clocks {spi_clk}]
 // The address payload is consumed only on its synchronized event, two
 // system clocks after the event's first stage captured it.

@@ -14,20 +14,11 @@ module chip_profile_tb;
     reg [1023:0] profile=0, compiled_snapshot=0;
     reg [23:0] capacity=24'h07ffff, compiled_capacity=0;
     reg [7:0] sfdp_byte=8'hff;
-    reg store_reset=1, store_start=0, store_byte_valid=0;
-    reg [7:0] store_byte=0;
-    wire [459:0] compiled_profile;
-    wire store_done, store_bad, erase_wren;
-    wire [4:0] erase_waddr;
-    wire [51:0] erase_wdata;
-    initial begin #20; store_reset=0; end
-    chip_profile_store store(
-        .clk(clk),.reset(store_reset),.start(store_start),
-        .byte_valid(store_byte_valid),.byte_data(store_byte),
-        .capacity({1'b0,capacity,3'b000}+28'd8),.profile(compiled_profile),
-        .done(store_done),.bad(store_bad),.erase_wren(erase_wren),
-        .erase_waddr(erase_waddr),.erase_wdata(erase_wdata)
-    );
+    reg erase_wren=0;
+    reg [4:0] erase_waddr=0;
+    reg [51:0] erase_wdata=0;
+    wire [331:0] compiled_profile={profile[(34+72)*8 +:3],profile[(34+48)*8 +:3],profile[(34+24)*8 +:3],profile[34*8 +:3],
+        profile[(32+72)*8 +:16],profile[(32+48)*8 +:16],profile[(32+24)*8 +:16],profile[32*8 +:16],profile[255:0]};
     integer mutations=0, bytes_written=0;
     reg [23:0] last_addr, last_len;
     reg [7:0] last_byte;
@@ -42,7 +33,7 @@ module chip_profile_tb;
         .cfg_erase_wren(erase_wren),.cfg_erase_waddr(erase_waddr),.cfg_erase_wdata(erase_wdata),
         .sfdp_rdata(sfdp_byte),.ram_read_buffer(64'hffffffffffffffff),
         .ram_read_buffer_b(64'hffffffffffffffff),.ram_read_beats_a(4'hf),.ram_read_beats_b(4'hf),
-        .ram_read_valid_a(1'b1),.ram_read_valid_b(1'b1),.ram_read_busy(1'b0)
+        .ram_read_valid_a(1'b1),.ram_read_valid_b(1'b1)
     );
     always @(posedge clk) begin
         if (!command) seen<=0;
@@ -55,13 +46,18 @@ module chip_profile_tb;
     task select_spi;
         if (profile != compiled_snapshot || capacity != compiled_capacity) begin
             if (!cs) $fatal(1,"configuration during transaction");
-            @(negedge clk); store_start=1;
-            @(negedge clk); store_start=0;
-            for (integer i=0;i<128;i++) begin
-                store_byte_valid=1; store_byte=profile[i*8 +:8]; @(negedge clk);
+            for (integer d=0;d<4;d++) begin
+                integer covered; covered=0;
+                for (integer r=0;r<8;r++) begin
+                    @(negedge clk); erase_wren=1; erase_waddr=5'(d*8+r); erase_wdata=0;
+                    if (r<profile[(34+d*24)*8 +:8]) begin
+                        covered+=int'(profile[(37+d*24+r*4)*8 +:24])<<profile[(36+d*24+r*4)*8 +:5];
+                        erase_wdata={28'(covered),24'((32'd1<<profile[(36+d*24+r*4)*8 +:5])-1>>3)};
+                    end
+                end
+                if (covered!=0 && covered!=(int'(capacity)+1)*8) $fatal(1,"invalid test geometry");
             end
-            store_byte_valid=0; wait(store_done); @(negedge clk);
-            if (store_bad) $fatal(1,"invalid test geometry");
+            @(negedge clk); erase_wren=0; @(negedge clk);
             compiled_snapshot=profile; compiled_capacity=capacity;
         end
         cs=0; #100;

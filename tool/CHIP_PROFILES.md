@@ -1,13 +1,12 @@
-# Controller-compatible chip configuration (protocol 9)
+# Controller-compatible chip configuration
 
 CLI `configure` and browser `configure_chip` share one validating builder.
-They send CHIPCONFIG followed by the 128-byte format-2 CHIPPROFILE while stopped.
+They write the erase and SFDP tables, then the chip registers, while stopped.
 Success restores the prior running state. All chip/state validation precedes
-any VERSION/STATUS query (CLI also validates before opening a connection).
-Failures after reconfiguration begins leave emulation stopped. Protocol 8
-cannot receive format-2 profiles; there is no automatic generic fallback.
+any device access (the CLI also validates before opening a connection).
+Failures after reconfiguration begins leave emulation stopped.
 The low-level `configure(jedec_id, size, supports_4byte, sfdp)` API remains an
-explicit generic compatibility path for earlier FPGA protocols.
+explicit generic path without a profile.
 
 ## Compatibility, not chip fidelity
 
@@ -47,11 +46,11 @@ rejected simply because another vendor uses the same opcode for configuration.
 
 ## Explicit hardware and framing limits
 
-- Capacity: power of two, 256 bytes through 64 MiB inclusive.
+- Capacity: power of two, 256 bytes through 128 MiB inclusive.
 - Page size: power of two, 1 through 256 bytes inclusive. Larger pages are
   rejected, never truncated. Byte28 carries the actual page-wrap exponent.
 - Up to four addressed erasers, each with 1..5 sequential regions. Region sizes
-  must be powers of two, 256 bytes through 64 MiB; counts are 1..0xffffff.
+  must be powers of two, 256 bytes through 128 MiB; counts are 1..0xffffff.
   Boundaries must align and each eraser must cover capacity exactly.
 - Addressless C7/60/62 must be one whole-capacity region and have no native
   address variant. Native addressed erase opcodes and nonuniform boot-sector

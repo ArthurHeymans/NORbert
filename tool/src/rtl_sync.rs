@@ -48,53 +48,48 @@ fn spi_opcodes() -> BTreeMap<String, u8> {
 
 #[test]
 fn host_protocol_matches_rtl() {
-    let expected: BTreeMap<&str, u8> = [
-        ("VERSION", PROTOCOL_VERSION),
-        ("CMD_NOP", 0x00), // Ignored by the FPGA; never sent by the host
-        ("CMD_VERSION", CMD_VERSION),
-        ("CMD_RAMREAD", CMD_READ),
-        ("CMD_RAMWRITE", CMD_WRITE),
-        ("CMD_CHIPCONFIG", CMD_CHIPCONFIG),
-        ("CMD_START", CMD_START),
-        ("CMD_STOP", CMD_STOP),
-        ("CMD_STATUS", CMD_STATUS),
-        ("CMD_HOLDCTL", CMD_HOLDCTL),
-        ("CMD_LOGCTL", CMD_LOGCTL),
-        ("CMD_TOCTOU", CMD_TOCTOU),
-        ("CMD_LOGPOLL", CMD_LOGPOLL),
-        ("CMD_PREFETCH", CMD_PREFETCH),
-        ("CMD_CHIPPROFILE", CMD_CHIPPROFILE),
-        ("CMD_MODE", CMD_MODE),
-        ("CMD_SDCONFIG", CMD_SDCONFIG),
-        ("MODE_NOR", MODE_NOR),
-        ("MODE_SD", MODE_SD),
-        ("MODE_QUERY", MODE_QUERY),
-        ("MODE_REPLY_NOR", MODE_REPLY_NOR),
-        ("MODE_REPLY_SD", MODE_REPLY_SD),
-        ("MODE_REPLY_REJECT", MODE_REPLY_REJECT),
-        ("PREFETCH_UNDERRUN", PREFETCH_UNDERRUN),
-        ("PREFETCH_THIN", PREFETCH_THIN),
-        ("PREFETCH_VALID", PREFETCH_VALID),
-        ("TOCTOU_SET", TOCTOU_SET),
-        ("TOCTOU_ARM", TOCTOU_ARM),
-        ("TOCTOU_DISARM", TOCTOU_DISARM),
-        ("TOCTOU_RESET", TOCTOU_RESET),
-        ("TOCTOU_RESET_ALL", TOCTOU_RESET_ALL),
-        ("LOG_POLL_TERMINATOR", LOG_POLL_TERMINATOR),
-        ("LOG_POLL_ESCAPE", LOG_POLL_ESCAPE),
-        ("LOG_PKT_CMD", LOG_CMD),
-        ("LOG_PKT_ADDR", LOG_ADDR),
-        ("LOG_PKT_END", LOG_END),
-        ("LOG_PKT_TRAP", LOG_TRAP),
-        ("LOG_PKT_LOST", LOG_LOST),
-        ("LOG_PKT_SD_CMD", LOG_SD_CMD),
+    let expected: BTreeMap<&str, u32> = [
+        ("VERSION", PROTOCOL_VERSION.into()),
+        ("BUS_READ", BUS_READ.into()),
+        ("BUS_WRITE", BUS_WRITE.into()),
+        ("BUS_STATUS", BUS_STATUS.into()),
+        ("REG_BASE", REG_BASE),
+        ("REG_ID", REG_ID.into()),
+        ("REG_STATUS", REG_STATUS.into()),
+        ("REG_RUN", REG_RUN.into()),
+        ("REG_HOLD", REG_HOLD.into()),
+        ("REG_LOG_ENABLE", REG_LOG_ENABLE.into()),
+        ("REG_FAULTS", REG_FAULTS.into()),
+        ("REG_MODE", REG_MODE.into()),
+        ("REG_SD_CONFIG", REG_SD_CONFIG.into()),
+        ("REG_TRAP_CTL", REG_TRAP_CTL.into()),
+        // The tool writes the NOR registers as two consecutive blocks.
+        ("REG_NOR_CHIP", REG_NOR_CHIP.into()),
+        ("REG_NOR_HINTS", u32::from(REG_NOR_CHIP) + 1),
+        ("REG_NOR_OPS", u32::from(REG_NOR_CHIP) + 5),
+        ("REG_NOR_COMMIT", u32::from(REG_NOR_CHIP) + 6),
+        ("REG_TRAPS", REG_TRAPS.into()),
+        ("REG_ERASE", REG_ERASE.into()),
+        ("REG_SFDP", u32::from(REG_ERASE) + 32),
+        ("REG_LOG", REG_LOG.into()),
+        ("ID_MAGIC", ID_MAGIC),
+        ("STATUS_RUNNING", STATUS_RUNNING.trailing_zeros()),
+        ("STATUS_BUSY", STATUS_BUSY.trailing_zeros()),
+        ("STATUS_CONFIGURED", 2), // Not used by the tool
+        ("STATUS_MODE_SD", STATUS_MODE_SD.trailing_zeros()),
+        ("FAULT_UNDERRUN", 0),
+        ("FAULT_THIN", 1),
+        ("LOG_CMD", LOG_CMD.into()),
+        ("LOG_ADDR", LOG_ADDR.into()),
+        ("LOG_END", LOG_END.into()),
+        ("LOG_TRAP", LOG_TRAP.into()),
+        ("LOG_SD_CMD", LOG_SD_CMD.into()),
+        ("LOG_SD_ARG", LOG_SD_ARG.into()),
+        ("LOG_LOST", LOG_LOST.into()),
     ]
     .into_iter()
     .collect();
-    let rtl: BTreeMap<String, u8> = localparams(HOST_PROTOCOL_VH)
-        .into_iter()
-        .map(|(name, value)| (name, value as u8))
-        .collect();
+    let rtl = localparams(HOST_PROTOCOL_VH);
 
     assert_eq!(
         rtl.keys().map(String::as_str).collect::<Vec<_>>(),

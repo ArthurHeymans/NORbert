@@ -15,9 +15,10 @@ VERILOG_FILES = \
 	src/sdram.v \
 	src/glue.v \
 	src/spi_program.v \
-	src/host_protocol.v \
-	src/chip_profile_store.v \
-	src/sdram_client_mux.v \
+	src/host_bus.v \
+	src/host_regs.v \
+	src/toctou.v \
+	src/dram_arb.v \
 	src/uart.v \
 	src/ft245.v \
 	src/fifo.v \
@@ -62,7 +63,7 @@ build: $(BITSTREAM)
 test-formal:
 	mkdir -p impl/formal
 	sby -f --prefix impl/formal/ddr3_stale_read tests/formal/ddr3_stale_read.sby
-	sby -f --prefix impl/formal/host_write_abort tests/formal/host_write_abort.sby
+	sby -f --prefix impl/formal/host_session tests/formal/host_session.sby
 
 check-clocks:
 	python3 tests/check_clocks.py --oss-sdc $(OSS_SDC)
@@ -146,9 +147,9 @@ lint-verilator:
 # width bug in the RTL it is exercising.
 test: test-clocks
 	@set -eu; build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
-	for test in chip_profile spi_flash host_protocol top_io sdram_controller refresh sdram_protocol access_handshake write_completion prefetch_health spi_skew toctou quad_fast fifo logger uart ft245; do \
+	for test in chip_profile spi_flash host_bus top_io sdram_controller refresh sdram_protocol write_completion prefetch_health spi_skew toctou quad_fast fifo logger uart ft245; do \
 		echo "Testing $$test"; \
-		verilator --binary --timing -j 2 --top-module $${test}_tb -Isrc \
+		verilator --binary --timing -j 2 --top-module $${test}_tb -Isrc -Itests \
 			-Wno-CASEINCOMPLETE -Wno-PINMISSING -Wno-TIMESCALEMOD \
 			--Mdir "$$build/$$test" tests/$${test}_tb.sv tests/sdram_bank_checker.sv tests/pll_stub.v \
 			$(filter-out src/pll.v,$(VERILOG_FILES)) >"$$build/$$test.log" 2>&1 \
@@ -199,14 +200,15 @@ VERILOG_20K_FILES := \
 	src/fifo.v \
 	src/util.v \
 	src/logger.v \
-	src/chip_profile_store.v \
 	src/spi_prefetch.v \
 	src/spi_trx.v \
 	src/spi_program.v \
 	src/sd_card.v \
 	src/sd_cmd_rx.v \
-	src/sdram_client_mux.v \
-	src/host_protocol.v \
+	src/host_bus.v \
+	src/host_regs.v \
+	src/toctou.v \
+	src/dram_arb.v \
 	src/glue.v
 
 build-20k: $(BITSTREAM_20K)

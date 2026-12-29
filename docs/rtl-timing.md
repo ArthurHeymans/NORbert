@@ -45,7 +45,7 @@ debounced. Supply CS/SCK setup, hold, duty-cycle and reset-recovery margins
 for the actual master. START/STOP and reconfiguration require a quiescent
 master; configuration must not change during a transaction. STOP nevertheless
 fails closed with held CS/stopped SCK: it cancels uncommitted mutations and
-waits for accepted array work and page-buffer scrubbing before acknowledging.
+waits for accepted array work and page-buffer scrubbing before reporting the drain complete.
 That guard is not permission to START in the middle of an active master frame.
 
 The nextpnr file is only a frequency-based placement target. That flow does
@@ -63,13 +63,13 @@ reported experimental Fmax failures; it does not establish timing closure.
 |---|---|
 | SPI requests/address to `sdram` | Synchronized control with a bundled, held address/post selector. A new post identifies a new descriptor; the in-flight fill and next posted fill have independent ownership. The source must retain its payload through destination capture. The controller registers the (redirected) post address on every clock and decides ACTIVATEs from that copy and its registered open-row lookups, at the post level's third synchronizer stage, so the crossing itself is a plain register capture. |
 | SPI burst pair to `sdram` | One level per array read, raised when the address phase ends, with the second burst's address bundled and held until the next transaction's address phase. Three synchronizer stages, so the level is never seen before the TOCTOU address event it races; the controller captures the (redirected) address only after the redirect decision is final. The pair burst is fetched in dispatch order right behind the first burst and accounted as the transaction's first lookahead post. |
-| SPI bytes/command to `spi_program` | Two-stage control sampling; no logic reads the first stage. A byte is committed from the held offset/value once the second stage shows its strobe; they stay stable until the next completed SPI byte. The write command level, type/address/length and the partial-byte flag are held until completion clears WIP, so the engine may start long after later (status-only) transactions began. It starts only after the last byte of its transaction is committed and cannot preempt an outstanding host SDRAM operation. |
+| SPI bytes/command to `spi_program` | Two-stage control sampling. The first stage is only used to hold off a command while a byte may still be arriving. A byte is committed from the held offset/value once the second stage shows its strobe; they stay stable until the next completed SPI byte. The write command level, type/address/length and the partial-byte flag are held until completion clears WIP, so the engine may start long after later (status-only) transactions began. It starts only after the last byte of its transaction is committed and cannot preempt an outstanding host SDRAM operation. |
 | `spi_program.done` to SPI WIP | Completion toggle synchronized into SCK and consumed even when deselected. With stopped SCK the toggle remains held until clocks resume; no pulse must survive an arbitrary stopped-clock interval. |
 | SDRAM buffers/readiness to SPI output | Deliberately low-latency progressive data, **not a conventional fully handshaked async FIFO**. Readiness is tracked per beat and checked for each consumed sample. Both data and qualifying metadata need bounded routing and worst-phase analysis; fault detection alone does not establish CDC safety. |
 | Logger CMD/ADDR/END to system | Three-stage event sampling with held payloads. The address payload is consumed only on its event, two system clocks after its first stage, so the SDC gives it two periods. Pulses must span a system sampling opportunity and events/payloads must not be overwritten before capture. Frames serialize in capture order; overflow drops new frames and reports a saturated event count. |
-| Configuration/SFDP to SPI | Configure only while stopped, after the STOP drain acknowledgement. The 460-bit decoded control bundle and 32-bit completion epoch are held configuration, not a per-bit synchronized stream. On the first SCK clock of each transaction the SPI side captures the runtime fields it needs (JEDEC ID, capacity mask, flags, UID, page mask, erase opcodes) into SCK-domain shadow registers; command decode reads only the shadows, so the bundle crossing reduces to that one capture per transaction plus the status reseed values read at the same edge. Configuration must be stable from CS falling through that clock. Geometry is compiled into dual-clock erase RAM; its final system-clock write and complete validation precede publication. Keep controls and both RAMs unchanged through START and while running. The SPI side detects the epoch and reseeds before accepting a new command. SFDP and erase RAM read ports belong to SCK. START acknowledgement also waits for page-buffer initialization. The SDC therefore false-paths configuration registers (`cfg_*`, the profile store, SFDP control) into the SPI clock, and the run control (`spi_reset`, `spi_run_requested`, page-buffer `init_done`), which only changes with a quiescent master. |
+| Configuration/SFDP to SPI | Configure only while stopped, once REG_STATUS reports the drain complete. The 332-bit control bundle and 32-bit completion epoch are held configuration, not a per-bit synchronized stream. On the first SCK clock of each transaction the SPI side captures the runtime fields it needs (JEDEC ID, capacity mask, flags, UID, page mask, erase opcodes) into SCK-domain shadow registers; command decode reads only the shadows, so the bundle crossing reduces to that one capture per transaction plus the status reseed values read at the same edge. Configuration must be stable from CS falling through that clock. Geometry is compiled into dual-clock erase RAM; the host writes it before the commit that publishes the configuration. Keep controls and both RAMs unchanged through START and while running. The SPI side detects the epoch and reseeds before accepting a new command. SFDP and erase RAM read ports belong to SCK. The SDC therefore false-paths configuration registers (`cfg_*`) into the SPI clock, and the run control (`spi_reset`, `run`, page-buffer `init_done`), which only changes with a quiescent master. |
 | UART/FT245 flags to system | Scalar input synchronizers; FT245 data is sampled only after the RD setup interval. Output strobes and bus turnaround must meet the FT2232H timing specification plus actual board skew. |
-| Host/program requests to `sdram` | Same clock domain. Hold command/address/write snapshot until `access_accept`; wait for access completion before issuing the next command. Ownership cannot switch across an outstanding request or open-row pair. |
+| Host/program/SD requests to `sdram` | Same clock domain. `dram_arb` copies the winning request into its own registers and holds command, address and write data until `access_accept`, then the write data until `cmd_busy` drops: the controller takes it beat by beat. One request is outstanding at a time. |
 
 The SDC bounds both SPI/system directions to one system period (8.333 ns)
 and sets their minimum path delay to zero, replacing meaningless arbitrary
@@ -86,7 +86,7 @@ stage and into the sticky first-beat margin diagnostic.
 
 ## Erase-table lookup
 
-Configuration verifies that region ends are 256-byte aligned. An addressed
+The host tool only builds region ends that are 256-byte aligned. An addressed
 single-lane erase therefore has its complete region-selection address before
 the last eight address bits arrive, including EAR or native four-byte prefixes.
 The SPI side then reads the five descriptor rows synchronously, using one
@@ -192,7 +192,7 @@ setting. These rates are derived from the MCU clock configuration, not
 measured at the FPGA pins; no dual/quad or board-level timing sign-off
 is implied.
 
-### Protocol 9 release checklist
+### Release checklist
 
 - Qualify the complete stack, not the controller-compatibility layer on its
   own. Re-run `make test`, `make test-gate`, and `make test-rflasher` on the
@@ -203,13 +203,11 @@ is implied.
   SDRAM-chip boundary on a 64 MiB profile. Verify that refresh and host
   reads resume after a deselect. An internal Fmax report alone does not
   qualify 70 MHz on the board.
-- Upgrading the FPGA to protocol 9 requires a protocol-9-aware CLI or web
-  UI. The new UI retains legacy operations with protocol 7, but chip
-  selection is disabled. A `master` push updates Pages, not the `latest`
-  release bitstream. Once qualified, bump the CLI package version and tag
-  the same revision; verify that Pages and `releases/latest/download/spi_flash.fs`
-  work together. Keep the previous CLI and bitstream available as a pair
-  for rollback.
+- The CLI and web UI only talk to bitstreams of their own protocol version.
+  A `master` push updates Pages, not the `latest` release bitstream, so tag a
+  release with the matching bitstream right after merging a protocol change.
+  Verify that Pages and `releases/latest/download/spi_flash.fs` work together,
+  and keep the previous CLI and bitstream available as a pair for rollback.
 
 ### Timing recovery after the burst-pair fix
 

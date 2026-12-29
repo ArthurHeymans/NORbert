@@ -1,9 +1,9 @@
-//! Decoding and rendering of the SPI activity log drained by `CMD_LOGPOLL`.
+//! Decoding and rendering of the activity log records read from `REG_LOG`.
 //!
 //! Shared by the CLI `monitor` command and the browser UI so both show the
 //! same opcode names, packet decoding and double-read (TOCTOU) detection.
 
-use crate::protocol::{LOG_ADDR, LOG_CMD, LOG_END, LOG_LOST, LOG_SD_CMD, LOG_TRAP};
+use crate::protocol::{LOG_ADDR, LOG_CMD, LOG_END, LOG_LOST, LOG_SD_ARG, LOG_SD_CMD, LOG_TRAP};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -76,7 +76,7 @@ pub fn is_read_opcode(opcode: u8) -> bool {
     )
 }
 
-/// One decoded log packet.
+/// One logged event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogEvent {
     Command(u8),
@@ -89,7 +89,7 @@ pub enum LogEvent {
         address: u32,
     },
     Lost {
-        events: u16,
+        events: u32,
     },
     SdCommand {
         is_acmd: bool,
@@ -99,71 +99,43 @@ pub enum LogEvent {
     },
 }
 
-/// Reassembles log packets from arbitrarily split poll responses.
+/// Turns log records into events.
 #[derive(Default)]
 pub struct LogDecoder {
-    pending: Vec<u8>,
+    /// Command byte of an SD command whose argument record is next.
+    sd_command: Option<u8>,
 }
 
 impl LogDecoder {
-    pub fn feed(&mut self, data: &[u8]) -> Vec<LogEvent> {
-        self.pending.extend_from_slice(data);
-        let mut events = Vec::new();
-        let mut pos = 0;
-        while let Some(&kind) = self.pending.get(pos) {
-            let packet = &self.pending[pos..];
-            let (event, len) = match kind {
-                LOG_CMD if packet.len() >= 2 => (Some(LogEvent::Command(packet[1])), 2),
-                LOG_ADDR if packet.len() >= 5 => (
-                    Some(LogEvent::Address(u32::from_be_bytes([
-                        packet[1], packet[2], packet[3], packet[4],
-                    ]))),
-                    5,
-                ),
-                LOG_END if packet.len() >= 4 => (
-                    Some(LogEvent::End {
-                        bytes: u32::from_be_bytes([0, packet[1], packet[2], packet[3]]),
-                    }),
-                    4,
-                ),
-                // type(1) + index(1) + addr(3) + pad(1)
-                LOG_TRAP if packet.len() >= 6 => (
-                    Some(LogEvent::Trap {
-                        index: packet[1],
-                        address: u32::from_be_bytes([0, packet[2], packet[3], packet[4]]),
-                    }),
-                    6,
-                ),
-                LOG_LOST if packet.len() >= 3 => (
-                    Some(LogEvent::Lost {
-                        events: u16::from_be_bytes([packet[1], packet[2]]),
-                    }),
-                    3,
-                ),
-                // type(1) + {is_acmd, crc_error, cmd[5:0]}(1) + arg(4)
-                LOG_SD_CMD if packet.len() >= 6 => (
-                    Some(LogEvent::SdCommand {
-                        is_acmd: (packet[1] & 0x80) != 0,
-                        crc_error: (packet[1] & 0x40) != 0,
-                        cmd: packet[1] & 0x3F,
-                        arg: u32::from_be_bytes([packet[2], packet[3], packet[4], packet[5]]),
-                    }),
-                    6,
-                ),
-                // Known packet type but incomplete: wait for more data.
-                LOG_CMD | LOG_ADDR | LOG_END | LOG_TRAP | LOG_LOST | LOG_SD_CMD => break,
-                // Unknown byte: resynchronize on the next one.
-                _ => (None, 1),
-            };
-            events.extend(event);
-            pos += len;
+    pub fn event(&mut self, record: u64) -> Option<LogEvent> {
+        let payload = record as u32;
+        let [low, .., index] = payload.to_le_bytes();
+        let sd_command = self.sd_command.take();
+        match (record >> 32) as u8 {
+            LOG_CMD => Some(LogEvent::Command(low)),
+            LOG_ADDR => Some(LogEvent::Address(payload)),
+            LOG_END => Some(LogEvent::End { bytes: payload }),
+            LOG_TRAP => Some(LogEvent::Trap {
+                index,
+                address: payload & 0xff_ffff,
+            }),
+            LOG_LOST => Some(LogEvent::Lost { events: payload }),
+            LOG_SD_CMD => {
+                self.sd_command = Some(low);
+                None
+            }
+            LOG_SD_ARG => sd_command.map(|command| LogEvent::SdCommand {
+                is_acmd: command & 0x80 != 0,
+                crc_error: command & 0x40 != 0,
+                cmd: command & 0x3f,
+                arg: payload,
+            }),
+            _ => None,
         }
-        self.pending.drain(..pos);
-        events
     }
 }
 
-/// Renders log packets as text rows and tracks repeated reads.
+/// Renders log events as text rows and tracks repeated reads.
 #[derive(Default)]
 pub struct ActivityLog {
     decoder: LogDecoder,
@@ -176,12 +148,14 @@ pub struct ActivityLog {
 }
 
 impl ActivityLog {
-    /// Decode `data` and return the text it adds to the log. A command row
+    /// Decode `records` and return the text they add to the log. A command row
     /// stays open (no trailing newline) until its address or end arrives.
-    pub fn feed(&mut self, data: &[u8]) -> String {
+    pub fn feed(&mut self, records: &[u64]) -> String {
         let mut out = String::new();
-        for event in self.decoder.feed(data) {
-            self.render(event, &mut out);
+        for &record in records {
+            if let Some(event) = self.decoder.event(record) {
+                self.render(event, &mut out);
+            }
         }
         out
     }
@@ -239,7 +213,7 @@ impl ActivityLog {
                 self.line_open = false;
             }
             LogEvent::End { bytes } => {
-                // Addressless commands get no LOG_ADDR packet, so terminate
+                // Addressless commands get no LOG_ADDR record, so terminate
                 // their row when the transaction ends.
                 self.close_line(out);
                 let address = self.address.take();
@@ -304,79 +278,52 @@ fn format_address(address: u32) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn decoder_reassembles_split_packets_and_skips_noise() {
-        let mut decoder = LogDecoder::default();
-        assert_eq!(decoder.feed(&[0x00, LOG_CMD]), []);
-        assert_eq!(
-            decoder.feed(&[0x03, LOG_ADDR, 0x00, 0x00, 0x10]),
-            [LogEvent::Command(0x03)]
-        );
-        assert_eq!(
-            decoder.feed(&[
-                0x00, LOG_END, 0x00, 0x10, 0x01, LOG_TRAP, 2, 0x12, 0x34, 0x56, 0
-            ]),
-            [
-                LogEvent::Address(0x1000),
-                LogEvent::End { bytes: 0x1001 },
-                LogEvent::Trap {
-                    index: 2,
-                    address: 0x12_3456
-                },
-            ]
-        );
+    const fn record(kind: u8, payload: u32) -> u64 {
+        (kind as u64) << 32 | payload as u64
     }
 
     #[test]
-    fn decoder_skips_unknown_markers_in_a1_af_range() {
+    fn sd_commands_join_their_two_records() {
         let mut decoder = LogDecoder::default();
+        assert_eq!(decoder.event(record(LOG_SD_CMD, 0x91)), None);
         assert_eq!(
-            decoder.feed(&[0xA5, 0xA8, 0xA9, 0xAF, LOG_CMD, 0x9F]),
-            [LogEvent::Command(0x9F)]
-        );
-        assert_eq!(decoder.feed(&[0xA5, 0xAA, LOG_CMD]), []);
-        assert_eq!(
-            decoder.feed(&[0x03, 0xAC, LOG_END, 0x00, 0x00, 0x04]),
-            [LogEvent::Command(0x03), LogEvent::End { bytes: 4 }]
-        );
-    }
-
-    #[test]
-    fn decoder_handles_sd_cmd_packets() {
-        let mut decoder = LogDecoder::default();
-        assert_eq!(
-            decoder.feed(&[LOG_SD_CMD, 0x91, 0x00, 0x00, 0x12, 0x34]),
-            [LogEvent::SdCommand {
+            decoder.event(record(LOG_SD_ARG, 0x1234)),
+            Some(LogEvent::SdCommand {
                 is_acmd: true,
                 crc_error: false,
                 cmd: 17,
-                arg: 0x0000_1234
-            }]
+                arg: 0x1234
+            })
         );
+        // An argument whose command was dropped is not an event.
+        assert_eq!(decoder.event(record(LOG_SD_ARG, 1)), None);
+        assert_eq!(decoder.event(record(LOG_SD_CMD, 0)), None);
+        decoder.event(record(LOG_LOST, 1));
+        assert_eq!(decoder.event(record(LOG_SD_ARG, 1)), None);
     }
 
     #[test]
-    fn log_loss_packet_is_split_safe_and_breaks_transaction_association() {
-        let mut decoder = LogDecoder::default();
-        assert_eq!(decoder.feed(&[LOG_LOST, 0x12]), []);
-        assert_eq!(decoder.feed(&[0x34]), [LogEvent::Lost { events: 0x1234 }]);
+    fn a_gap_ends_the_transaction_it_interrupts() {
         let mut log = ActivityLog::default();
-        log.feed(&[LOG_CMD, 0x03]);
+        log.feed(&[record(LOG_CMD, 0x03)]);
         assert_eq!(
-            log.feed(&[LOG_LOST, 0, 3]),
+            log.feed(&[record(LOG_LOST, 3)]),
             "\n  !! LOG GAP: 3 events dropped\n"
         );
-        assert_eq!(log.feed(&[LOG_END, 0, 0, 8]), "");
+        assert_eq!(log.feed(&[record(LOG_END, 8)]), "");
     }
 
     #[test]
-    fn activity_log_renders_rows_and_flags_double_reads() {
+    fn rows_show_addresses_lengths_traps_and_double_reads() {
         let read = [
-            LOG_CMD, 0xBB, LOG_ADDR, 0, 0, 0x10, 0x00, LOG_END, 0, 0x10, 0x01,
+            record(LOG_CMD, 0xBB),
+            record(LOG_ADDR, 0x1000),
+            record(LOG_END, 0x1001),
         ];
+        let id = [record(LOG_CMD, 0x9F), record(LOG_END, 3)];
         let mut log = ActivityLog::default();
         assert_eq!(
-            log.feed(&[LOG_CMD, 0x9F, LOG_END, 0, 0, 3]),
+            log.feed(&id),
             "1      0x9F READ_JEDEC_ID\n       end: 3 bytes\n"
         );
         assert_eq!(
@@ -386,17 +333,11 @@ mod tests {
         assert!(log.feed(&read).contains("DOUBLE READ"));
         assert!(log.feed(&read).contains("READ #3"));
         assert_eq!(log.double_reads().collect::<Vec<_>>(), [(0x1000, 0xBB, 3)]);
-    }
-
-    #[test]
-    fn activity_log_clears_address_before_addressless_command() {
-        let mut log = ActivityLog::default();
-        assert_eq!(
-            log.feed(&[
-                LOG_CMD, 0x03, LOG_ADDR, 0, 0x12, 0x34, 0x56, LOG_END, 0, 0, 16, LOG_CMD, 0x9F,
-                LOG_END, 0, 0, 3,
-            ]),
-            "1      0x03 READ          0x123456\n       end: 16 bytes from 0x123456\n2      0x9F READ_JEDEC_ID\n       end: 3 bytes\n"
+        assert!(
+            log.feed(&[record(LOG_TRAP, 0x0212_3456)])
+                .contains("TRAP #2 FIRED at 0x123456")
         );
+        // An addressless command does not inherit the previous address.
+        assert!(log.feed(&id).ends_with("end: 3 bytes\n"));
     }
 }

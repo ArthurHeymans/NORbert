@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "ftdi")]
+use zerocopy::{FromBytes, IntoBytes};
 
 // ---------------------------------------------------------------------------
 // Probe command -- ftdi-nusb backend
@@ -25,104 +27,35 @@ pub(super) fn cmd_probe(cli: &Cli) -> Result<()> {
         }
     }
 
-    // Test bytes
-    let probes: Vec<(u8, &str, Option<u8>)> = vec![
-        (0x30, "CMD_VERSION", Some(PROTOCOL_VERSION)),
-        (0x00, "NOP / zero", None),
-        (0x55, "non-command 0x55", None),
-        (0xAA, "non-command 0xAA", None),
-        (0xFF, "non-command 0xFF", None),
+    let identify = Header::new(BUS_READ, 1, REG_BASE + u32::from(REG_ID), 1);
+    let probes: [(&str, &[u8], usize); 4] = [
+        ("noise 0x00", &[0x00], 0),
+        ("noise 0x55", &[0x55], 0),
+        ("noise 0xFF", &[0xff], 0),
+        ("identify", identify.as_bytes(), 2 * WORD),
     ];
 
-    println!("FT245 probe (ftdi-nusb): send 1 byte, wait 200ms, read back\n");
-    println!("{:<30} {:>4}   {:>8}  Response", "Test", "Sent", "Expected");
-    println!("{}", "-".repeat(70));
-
-    for (byte, label, expected) in &probes {
-        // Flush before each probe
+    println!("FT245 probe (ftdi-nusb): send, wait 200ms, read back\n");
+    for (label, request, expected) in probes {
+        // Flush and drain before each probe
         dev.flush_all().ok();
         thread::sleep(Duration::from_millis(50));
+        while matches!(dev.read_data(&mut trash), Ok(count) if count > 0) {}
 
-        // Drain
-        loop {
-            match dev.read_data(&mut trash) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-
-        // Send the byte
-        dev.write_all(&[*byte]).map_err(|e| anyhow!(e))?;
-
-        // Wait for response
+        dev.write_all(request).map_err(|e| anyhow!(e))?;
         thread::sleep(Duration::from_millis(200));
-
-        // Check what came back
-        let mut buf = [0u8; 32];
-        let got = dev.read_data(&mut buf).unwrap_or(0);
-        let exp_str = match expected {
-            Some(v) => format!("0x{:02X}", v),
-            None => "none".to_string(),
-        };
-        if got == 0 {
-            let status = if expected.is_none() {
+        let mut reply = [0; 32];
+        let count = dev.read_data(&mut reply).unwrap_or(0);
+        let answered = expected == 0
+            || Identity::read_from_prefix(&reply).is_ok_and(|(identity, _)| identity.is_norbert());
+        println!(
+            "{:<4} {label:<12} sent {request:02x?}, got {:02x?}",
+            if count == expected && answered {
                 "OK"
             } else {
-                "FAIL(none)"
-            };
-            println!(
-                "{:<30} 0x{:02X}   {:>8}  (no response) {}",
-                label, byte, exp_str, status
-            );
-        } else {
-            let hex_str: Vec<String> = buf[..got].iter().map(|b| format!("0x{:02X}", b)).collect();
-            let status = match expected {
-                Some(v) if got == 1 && buf[0] == *v => "OK",
-                Some(_) if got == 1 && buf[0] == *byte => "FAIL(echo)",
-                _ => "FAIL",
-            };
-            println!(
-                "{:<30} 0x{:02X}   {:>8}  {} bytes: [{}] {}",
-                label,
-                byte,
-                exp_str,
-                got,
-                hex_str.join(", "),
-                status,
-            );
-        }
-    }
-
-    // Multi-byte test
-    println!("\n--- Multi-byte test ---");
-    dev.flush_all().ok();
-    thread::sleep(Duration::from_millis(50));
-    loop {
-        match dev.read_data(&mut trash) {
-            Ok(0) => break,
-            Ok(_) => continue,
-            Err(_) => break,
-        }
-    }
-
-    let multi = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-    dev.write_all(&multi).map_err(|e| anyhow!(e))?;
-    thread::sleep(Duration::from_millis(200));
-    let mut buf = [0u8; 64];
-    let got = dev.read_data(&mut buf).unwrap_or(0);
-    if got == 0 {
-        println!("Sent {:?}: (no response)", multi);
-    } else {
-        let hex_str: Vec<String> = buf[..got].iter().map(|b| format!("0x{:02X}", b)).collect();
-        let is_echo = buf[..got] == multi[..got];
-        println!(
-            "Sent {} bytes: {:02X?}\nGot  {} bytes: [{}]{}",
-            multi.len(),
-            multi,
-            got,
-            hex_str.join(", "),
-            if is_echo { " << EXACT ECHO" } else { "" },
+                "FAIL"
+            },
+            &reply[..count]
         );
     }
 

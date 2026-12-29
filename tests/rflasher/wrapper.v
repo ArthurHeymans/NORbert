@@ -30,7 +30,7 @@ module wrapper(
     wire [7:0] byte_offset, byte_value;
     wire [23:0] jedec;
     wire fourbyte, profile_valid;
-    wire [459:0] profile;
+    wire [331:0] profile;
     wire erase_wren;
     wire [4:0] erase_waddr;
     wire [51:0] erase_wdata;
@@ -52,7 +52,7 @@ module wrapper(
         .cfg_jedec_id(jedec), .cfg_4byte(fourbyte), .cfg_chip_erase_bursts(erase_bursts),
         .cfg_profile(profile), .cfg_profile_valid(profile_valid), .cfg_profile_epoch(profile_epoch),
         .sfdp_raddr(sfdp_addr), .sfdp_rdata(sfdp_data), .spi_running(running),
-        .log_fifo_data_available(1'b0), .log_fifo_read_data(8'b0),
+        .log_record(36'b0), .sd_ram_req(1'b0), .sd_dma_busy(1'b0), .ft_bus_reset(1'b0),
         .log_addr_valid_sync(1'b0), .log_addr_sync(24'b0), .spi_active_sync(!cs),
         .prefetch_underrun(underrun), .prefetch_thin(thin));
     spi_trx spi_i(
@@ -65,7 +65,7 @@ module wrapper(
         .ram_pair(ram_pair), .ram_addr2(ram_addr2),
         .ram_read_buffer(ram_a), .ram_read_buffer_b(ram_b),
         .ram_read_valid_a(valid_a), .ram_read_valid_b(valid_b),
-        .ram_read_beats_a(beats_a), .ram_read_beats_b(beats_b), .ram_read_busy(1'b0),
+        .ram_read_beats_a(beats_a), .ram_read_beats_b(beats_b),
         .prefetch_underrun(underrun), .prefetch_thin(thin),
         .write_cmd(command), .write_type(kind), .write_addr(address), .write_len(length), .write_done(done),
         .write_partial(partial),

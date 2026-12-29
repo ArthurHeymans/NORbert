@@ -30,7 +30,7 @@ module quad_fast_tb;
     // Whether the emulated chip supports 4-byte addressing at all.
     reg cfg_4byte = 1'b0;
     reg [23:0] cfg_jedec_id = 24'h4125bf;
-    reg [459:0] cfg_profile = 0;
+    reg [331:0] cfg_profile = 0;
     reg cfg_profile_valid = 0;
     reg [31:0] cfg_profile_epoch = 0;
     integer dual_wait = 4, quad_wait = 6, fast_wait = 8;
@@ -64,7 +64,7 @@ module quad_fast_tb;
         .ram_read_buffer(read_buffer_a), .ram_read_buffer_b(read_buffer_b),
         .ram_read_valid_a(read_valid_a), .ram_read_valid_b(read_valid_b),
         .ram_read_beats_a(read_beats_a), .ram_read_beats_b(read_beats_b),
-        .ram_read_busy(read_busy), .ram_post_toggle(post_toggle), .prefetch_thin(thin),
+        .ram_post_toggle(post_toggle), .prefetch_thin(thin),
         .write_done(1'b0), .cfg_jedec_id(cfg_jedec_id), .cfg_4byte(cfg_4byte),
         .cfg_profile(cfg_profile), .cfg_profile_valid(cfg_profile_valid), .cfg_profile_epoch(cfg_profile_epoch),
         .cfg_erase_wren(1'b0), .cfg_erase_waddr(5'b0), .cfg_erase_wdata(52'b0),

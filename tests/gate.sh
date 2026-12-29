@@ -4,16 +4,15 @@
 # build) instead of the RTL. This catches RTL that Yosys maps differently
 # from Gowin synthesis. Zero-delay: no place-and-route or timing.
 #
-# uart_tb (two parameterisations of one module), ft245_tb (peeks FSM
-# state that synthesis re-encodes) and host_protocol_tb (peeks the TOCTOU
-# tables, which synthesis splits into separate registers) stay RTL-only.
+# uart_tb (several parameterisations of one module) and ft245_tb (peeks FSM
+# state that synthesis re-encodes) stay RTL-only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 
-RTL="src/spi_trx.v src/spi_prefetch.v src/sdram.v src/glue.v src/spi_program.v src/host_protocol.v src/chip_profile_store.v src/sdram_client_mux.v src/uart.v"
+RTL="src/spi_trx.v src/spi_prefetch.v src/sdram.v src/glue.v src/spi_program.v src/host_bus.v src/host_regs.v src/toctou.v src/dram_arb.v src/uart.v"
 RTL="$RTL src/ft245.v src/fifo.v src/logger.v src/util.v"
 
 # An override also permits checking a stock mapper with the repository's
@@ -50,7 +49,7 @@ synth() {
 sim() {
     local tb=$1; shift
     echo "Gate-level testing $tb"
-    verilator --binary --timing -j 2 --top-module "${tb}_tb" -Isrc -DGOWIN_GW5A \
+    verilator --binary --timing -j 2 --top-module "${tb}_tb" -Isrc -Itests -DGOWIN_GW5A \
         -Wno-fatal -Wno-lint -Wno-style -Wno-PINNOTFOUND -Wno-TIMESCALEMOD \
         --Mdir "$build/$tb" "tests/${tb}_tb.sv" tests/sdram_bank_checker.sv "$@" \
         tests/gw5a_cells_sim.v "$CELLS_SIM" >"$build/$tb.log" 2>&1 \
@@ -61,8 +60,7 @@ sim() {
 # Fast focused gate check while iterating on the dynamic profile decoder.
 if [ "${GATE_ONLY:-}" = chip_profile ]; then
     synth chip_profile spi_trx
-    synth chip_profile chip_profile_store
-    sim chip_profile "$build/chip_profile.spi_trx.v" "$build/chip_profile.chip_profile_store.v"
+    sim chip_profile "$build/chip_profile.spi_trx.v"
     exit 0
 fi
 
@@ -74,10 +72,9 @@ sim logger "$build/logger.logger.v"
 
 # All these benches use the same unparameterized glue/spi_trx. Reuse their
 # mapped netlists; dynamic profile coverage does not need another synthesis.
-synth spi_flash glue "cmd_idle"
+synth spi_flash glue
 synth spi_flash spi_trx
-synth chip_profile chip_profile_store
-sim chip_profile "$build/spi_flash.spi_trx.v" "$build/chip_profile.chip_profile_store.v"
+sim chip_profile "$build/spi_flash.spi_trx.v"
 sim spi_flash "$build/spi_flash.glue.v" "$build/spi_flash.spi_trx.v"
 
 synth sdram_controller sdram
@@ -89,14 +86,15 @@ sim refresh "$build/spi_flash.glue.v" "$build/refresh.sdram.v"
 synth sdram_protocol sdram "serial_read_active refreshcount spi_activate_done serial_row_open" "-set CLK_FREQ_MHZ 120"
 sim sdram_protocol "$build/sdram_protocol.sdram.v"
 
-sim access_handshake "$build/spi_flash.glue.v"
+synth host_bus glue "drained run" "-set DRAM_MIB 64 -set SD_SUPPORTED 1"
+sim host_bus "$build/host_bus.glue.v"
 sim write_completion "$build/spi_flash.spi_trx.v"
 sim prefetch_health "$build/spi_flash.spi_trx.v"
 
 synth quad_fast sdram "" "-set CLK_FREQ_MHZ 120 -set BURST_LEN 4"
 sim quad_fast "$build/quad_fast.sdram.v" "$build/spi_flash.spi_trx.v"
 
-synth toctou top "spi_addr_latched refreshcount spi_cmd_read_ack trap_triggered
+synth toctou top "spi_addr_latched refreshcount spi_cmd_read_ack triggered trap_ctl_write
                   spi_cmd_read_buf spi_activate_done
                   log_addr_sync log_addr_valid_sync reset spi_reset_effective"
 sim toctou "$build/toctou.top.v"
