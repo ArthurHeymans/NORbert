@@ -73,7 +73,7 @@ module ddr3_norbert_bridge #(
     // -------------------------------------------------------------------------
     // CDC synchronizers for SPI fast-path signals (gated by spi_active)
     // -------------------------------------------------------------------------
-    reg [1:0] spi_active_s   = 2'b00;
+    reg [2:0] spi_active_s   = 3'b000;
     reg [1:0] spi_inhibit_s  = 2'b00;
     reg [1:0] spi_act_s      = 2'b00;
     reg [1:0] spi_rd_s       = 2'b00;
@@ -82,14 +82,14 @@ module ddr3_norbert_bridge #(
 
     always @(posedge clk) begin
         if (reset) begin
-            spi_active_s   <= 2'b00;
+            spi_active_s   <= 3'b000;
             spi_inhibit_s  <= 2'b00;
             spi_act_s      <= 2'b00;
             spi_rd_s       <= 2'b00;
             spi_pair_s     <= 3'b000;
             spi_post_tog_s <= 3'b000;
         end else begin
-            spi_active_s   <= {spi_active_s[0],     spi_active};
+            spi_active_s   <= {spi_active_s[1:0],   spi_active};
             spi_inhibit_s  <= {spi_inhibit_s[0],    spi_inhibit_refresh && spi_active};
             spi_act_s      <= {spi_act_s[0],        spi_cmd_activate && spi_active};
             spi_rd_s       <= {spi_rd_s[0],         spi_cmd_read && spi_active};
@@ -251,8 +251,11 @@ module ddr3_norbert_bridge #(
                 endcase
             end
 
-            // Arm SPI request levels only after seeing them LOW while selected
-            if (spi_act_on) begin
+            // Arm SPI request levels only after seeing them LOW while selected.
+            // A transaction can end with a level still high. It is gated with
+            // CS but synchronized on its own, so at the next select it may
+            // arrive a clock after spi_act_on: the first clock proves nothing.
+            if (spi_act_on && spi_active_s[2]) begin
                 if (!spi_cmd_act) begin
                     spi_act_armed <= 1'b1;
                     spi_act_done  <= 1'b0;
@@ -261,9 +264,9 @@ module ddr3_norbert_bridge #(
                     spi_rd_armed <= 1'b1;
                     spi_rd_done  <= 1'b0;
                 end
-                if (!spi_cmd_pr) begin
+                if (spi_pair_s[2:1] == 2'b00) begin
                     spi_pr_armed <= 1'b1;
-                end else if (spi_pr_armed && !spi_pair_done) begin
+                end else if (spi_cmd_pr && spi_pr_armed && !spi_pair_done) begin
                     pair_pending  <= 1'b1;
                     spi_pair_done <= 1'b1;
                     pair_settle   <= 2'd2;
@@ -272,8 +275,10 @@ module ddr3_norbert_bridge #(
                     pair_settle <= pair_settle - 2'd1;
             end
 
-            // Invalidate upcoming fill target on lookahead post toggle
-            if (spi_act_on && spi_post_edge) begin
+            // Invalidate upcoming fill target on lookahead post toggle. An
+            // edge on the first selected clock is a late one of the previous
+            // transaction.
+            if (spi_act_on && spi_active_s[2] && spi_post_edge) begin
                 if (post_fill_sel == 1'b0) begin
                     read_valid_a <= 1'b0;
                     read_beats_a <= 4'd0;

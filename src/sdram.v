@@ -591,11 +591,14 @@ module sdram(
                 spi_pair_armed <= 0;
             end
             else begin
-                if (!spi_cmd_activate_buf[1] && spi_active_buf[1]) spi_act_armed <= 1;
-                if (!spi_cmd_read_buf[1] && spi_active_buf[1]) spi_read_armed <= 1;
+                // The levels are gated with CS but synchronized on their own:
+                // a stale-high one may arrive a clock after spi_active_buf[1],
+                // so the first selected clock proves nothing.
+                if (!spi_cmd_activate_buf[1] && spi_active_buf[2:1] == 2'b11) spi_act_armed <= 1;
+                if (!spi_cmd_read_buf[1] && spi_active_buf[2:1] == 2'b11) spi_read_armed <= 1;
                 // Both pair stages low: the third stage lags spi_active_buf
                 // by a clock, so a stale-high level must not arm through it.
-                if (spi_pair_buf[2:1] == 2'b00 && spi_active_buf[1]) spi_pair_armed <= 1;
+                if (spi_pair_buf[2:1] == 2'b00 && spi_active_buf[2:1] == 2'b11) spi_pair_armed <= 1;
             end
             // Burst pair: one per transaction, armed like the posts above.
             // A deselect drops a pair that has not opened a row yet; one

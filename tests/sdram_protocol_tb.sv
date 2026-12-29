@@ -197,6 +197,29 @@ module sdram_protocol_tb;
             $fatal(1, "SPI burst pair did not resume after serial access");
         spi_idle;
 
+        // 7. A transaction can end with its request levels high. They are
+        //    gated with CS but have synchronizers of their own, so at the
+        //    next select they can appear a clock after it. That gap is not a
+        //    low level: only a request posted after a real one counts.
+        for (integer level = 0; level < 2; level++) begin
+            quiet;
+            spi_addr = {1'b0, 13'h0999, 2'd1, 7'h21};
+            spi_addr2 = 23'(spi_addr + 1);
+            last_spi_activate = -1; last_spi_read = -1; last_pair_read = -1;
+            @(posedge clk); spi_active <= 1;
+            @(posedge clk);
+            if (level == 0) begin spi_activate <= 1; spi_read <= 1; end
+            else spi_pair <= 1;
+            tick(30);
+            if (last_spi_activate >= 0) $fatal(1, "stale SPI post dispatched at select");
+            // The first SCK edge clears them, then the real read arrives.
+            spi_activate = 0; spi_read = 0; spi_pair = 0; tick(10);
+            spi_activate = 1; spi_read = 1; tick(30);
+            if (last_spi_read < 0) $fatal(1, "SPI read after stale levels missing");
+            if (last_pair_read >= 0) $fatal(1, "stale SPI pair dispatched");
+            spi_idle;
+        end
+
         $display("PASS SDRAM PROTOCOL: withdrawn rows closed, SPI/serial interlock, burst pairs (%0d ACT, %0d PRE, %0d REF)",
                  banks.activates, banks.precharges, banks.refreshes);
         $finish;
