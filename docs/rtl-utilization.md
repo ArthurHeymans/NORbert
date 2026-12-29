@@ -9,9 +9,9 @@ the profile compiler and the byte-stream logger.
 | Board | Design | LUTs | ALUs | Flip-flops | RAM16 | BSRAM |
 |---|---|---:|---:|---:|---:|---:|
 | 25K | Protocol 10 | 6,386 | 790 | 4,368 | 88 | 4 |
-| 25K | Host bus | 4,789 | 630 | 3,523 | 50 | 4 |
+| 25K | Host bus, shared SD responses | 4,821 | 640 | 3,548 | 56 | 4 |
 | 20K | Protocol 10 | 10,652 | 1,374 | 6,649 | 78 | 10 |
-| 20K | Host bus | 9,136 | 1,210 | 5,752 | 40 | 10 |
+| 20K | Host bus, shared SD responses | 9,015 | 1,220 | 5,777 | 46 | 10 |
 
 ## RTL correctness changes (historical)
 
