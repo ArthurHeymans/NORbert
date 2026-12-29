@@ -67,7 +67,8 @@ module spi_prefetch(
     output reg ram_activate = 0,
     output reg ram_read = 0,
     output reg ram_continuation = 0, // Only subsequent bursts may be redirected
-    // Toggles on every lookahead post. The controller invalidates the
+    // Toggles on every lookahead post and at no other time, not even at a
+    // transaction start: each edge counts. The controller invalidates the
     // upcoming fill target on each edge, so a burst that never fills
     // (blocked post, lost race) is always flagged by the underrun check
     // instead of aliasing a stale buffer. The pair fetch does not toggle;
@@ -164,7 +165,6 @@ module spi_prefetch(
                 ram_activate <= 0;
                 ram_read <= 0;
                 ram_continuation <= 0;
-                ram_post_toggle <= 0;
                 consume_sel <= 0;
                 posted_this_burst <= 0;
                 pair_skip <= 0;

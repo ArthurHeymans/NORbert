@@ -7,7 +7,11 @@ module prefetch_health_tb;
     reg sck=0, cs=1, reset=1, io0=0;
     reg [3:0] beats=0;
     wire underrun, thin;
-    spi_trx dut(.clk(clk), .spi_clk(sck), .spi_reset(reset), .spi_csel(cs),
+    // Every edge is a request to the controller, so there must be no others.
+    wire post_toggle;
+    integer posts=0;
+    always @(post_toggle) posts=posts+1;
+    spi_trx dut(.ram_post_toggle(post_toggle), .clk(clk), .spi_clk(sck), .spi_reset(reset), .spi_csel(cs),
         .spi_io0_in(io0), .spi_io1_in(1'b0), .spi_io2_in(1'b0), .spi_io3_in(1'b0),
         .write_done(1'b0), .cfg_jedec_id(24'h1740ef), .cfg_4byte(1'b0),
         .cfg_profile(460'b0), .cfg_profile_valid(1'b0), .cfg_profile_epoch(32'b0),
@@ -52,6 +56,12 @@ module prefetch_health_tb;
         // Non-array commands do not inspect SDRAM readiness; a new
         // transaction resets an earlier fault without clocks during CS high.
         beats=0;cs=0;#40;byte_spi(8'h9f);byte_spi(0);finish_read(0);
+        // The second burst of a read posts once; the next transaction does
+        // not, whatever level the toggle was left at.
+        beats=4'hf;start_read(8'h03,0);posts=0;repeat(16) byte_spi(0);
+        cs=1;#80;if(posts!=1) $fatal(1,"16-byte read made %0d posts",posts);
+        cs=0;#40;byte_spi(8'h9f);cs=1;#80;
+        if(posts!=1) $fatal(1,"transaction start counted as a post");
         $display("PASS PREFETCH_HEALTH: short single/dual/quad reads, all offsets, beat validity and late fills");
         $finish;
     end
