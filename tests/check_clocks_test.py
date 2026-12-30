@@ -1,4 +1,3 @@
-import copy
 from pathlib import Path
 import unittest
 
@@ -12,11 +11,9 @@ class ClockContractTests(unittest.TestCase):
         self.pll = (ROOT / "src/pll.v").read_text()
         self.vendor = (ROOT / "tangprimer25k.sdc").read_text()
         self.oss = (ROOT / "tangprimer25k.oss.sdc").read_text()
-        # Independent targets, not frequencies taken from the report under test.
-        period = "14.286" if "14.286" in self.oss else "25.000"
-        self.report = {"fmax": {
-            "clk": {"constraint": 120.0, "achieved": 90.0},
-            "glue_i.spi_clk": {"constraint": 1000 / float(period), "achieved": 60.0},
+        self.report = {"unmatched_clocks": [], "clock_domains": {
+            "clk": {"target_period_ps": 8333, "wns_ps": -500},
+            "spi_clk": {"target_period_ps": 14286, "wns_ps": 1271},
         }}
 
     def test_checked_in_contract(self):
@@ -69,36 +66,24 @@ class ClockContractTests(unittest.TestCase):
             check_sources(self.pll, self.vendor, self.oss.replace("-name aux_clk -period 8.333", "-name aux_clk -period 10.000"))
 
     def test_report_checks_target_not_achieved_frequency(self):
-        # Experimental timing failures are not silently promoted to sign-off,
-        # but do not prevent building a functional test bitstream.
-        check_report(self.report, self.oss, "")
+        check_report(self.report, self.oss)
 
-    def test_unconstrained_12mhz_spi_rejected(self):
-        self.report["fmax"]["glue_i.spi_clk"]["constraint"] = 12.0
-        with self.assertRaisesRegex(ValueError, "target MHz"):
-            check_report(self.report, self.oss, "")
+    def test_unmatched_clock_rejected(self):
+        self.report["unmatched_clocks"] = ["spi_clk"]
+        with self.assertRaisesRegex(ValueError, "unmatched clocks"):
+            check_report(self.report, self.oss)
 
-    def test_missing_or_renamed_clocks_rejected(self):
-        for net in ("clk", "glue_i.spi_clk"):
-            with self.subTest(net=net):
-                report = copy.deepcopy(self.report)
-                report["fmax"]["another_clock"] = report["fmax"].pop(net)
-                with self.assertRaisesRegex(ValueError, "missing required clock"):
-                    check_report(report, self.oss, "")
+    def test_missing_clock_rejected(self):
+        for name in ("clk", "spi_clk"):
+            with self.subTest(name=name):
+                domains = {k: v for k, v in self.report["clock_domains"].items() if k != name}
+                with self.assertRaisesRegex(ValueError, f"nothing is timed by {name}"):
+                    check_report({**self.report, "clock_domains": domains}, self.oss)
 
-    def test_missing_report_rejected(self):
-        with self.assertRaisesRegex(ValueError, "missing required clock"):
-            check_report({}, self.oss, "")
-
-    def test_nonfinite_target_rejected(self):
-        self.report["fmax"]["clk"]["constraint"] = float("nan")
-        with self.assertRaisesRegex(ValueError, "non-finite"):
-            check_report(self.report, self.oss, "")
-
-    def test_unmatched_clock_warning_rejected(self):
-        for selector in ("get_nets", "get_ports"):
-            with self.subTest(selector=selector), self.assertRaisesRegex(ValueError, "unmatched clock constraint"):
-                check_report(self.report, self.oss, f"Warning: {selector} argument 'typo' matched no objects.")
+    def test_other_target_rejected(self):
+        self.report["clock_domains"]["spi_clk"]["target_period_ps"] = 83333
+        with self.assertRaisesRegex(ValueError, "Siloom spi_clk period"):
+            check_report(self.report, self.oss)
 
 
 if __name__ == "__main__":

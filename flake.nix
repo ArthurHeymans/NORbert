@@ -16,10 +16,6 @@
       url = "git+https://github.com/ArthurHeymans/yosys?ref=norbert-experimental&submodules=1";
       flake = false;
     };
-    nextpnr-src = {
-      url = "git+https://github.com/ArthurHeymans/nextpnr?ref=norbert-experimental&submodules=1";
-      flake = false;
-    };
     apicula-src = {
       url = "github:ArthurHeymans/apicula/norbert-experimental";
       flake = false;
@@ -38,7 +34,6 @@
       rust-overlay,
       gowin-eda,
       yosys-src,
-      nextpnr-src,
       apicula-src,
       siloom-src,
     }:
@@ -92,25 +87,6 @@
           ];
           doCheck = false;
         });
-        experimentalNextpnr =
-          (pkgs.nextpnr.override {
-            architectures = [ "gowin" ];
-            python3Packages = pkgs.python3Packages // {
-              apycula = experimentalApicula;
-            };
-          }).overrideAttrs
-            (old: {
-              version = "0.11.1+norbert";
-              src = nextpnr-src;
-              cmakeFlags = old.cmakeFlags ++ [
-                "-DCURRENT_GIT_VERSION=${nextpnr-src.rev}"
-                "-DHIMBAECHEL_GOWIN_DEVICES=GW5A-25A"
-              ];
-              meta = old.meta // {
-                changelog = "https://github.com/ArthurHeymans/nextpnr/commits/${nextpnr-src.rev}";
-              };
-            });
-
         # Gowin EDA Education edition from gowin-eda.nix
         gowinEda = gowin-eda.packages.${system}.default;
 
@@ -222,7 +198,6 @@
         '';
         developmentInputs = with pkgs; [
           experimentalYosys
-          experimentalNextpnr
           experimentalApicula
           siloom
           iverilog
@@ -241,7 +216,6 @@
       {
         packages = {
           yosys = experimentalYosys;
-          nextpnr = experimentalNextpnr;
           apicula = experimentalApicula;
           inherit siloom;
         };
@@ -295,8 +269,8 @@
             echo "Available tools:"
             echo "  gw_sh            - Gowin CLI synthesis (Education Edition)"
             echo "  gw_ide           - Gowin IDE GUI"
-            echo "  yosys            - Verilog linting and open-source synthesis"
-            echo "  nextpnr-himbaechel, gowin_pack - Open-source place and route"
+            echo "  yosys            - Verilog linting and gate-level tests"
+            echo "  siloom, gowin_pack - Open-source synthesis, place and route"
             echo "  openFPGALoader   - FPGA programming"
             echo "  verilator        - Verilog simulation"
             echo "  gtkwave          - Waveform viewer"
