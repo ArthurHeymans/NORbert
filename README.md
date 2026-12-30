@@ -9,7 +9,7 @@ NORbert uses a [Sipeed Tang Primer 25K](https://wiki.sipeed.com/hardware/en/tang
 - **SPI NOR flash emulation** with full command support: read, fast read, page program, sector/block/chip erase, JEDEC ID, status registers, SFDP. As on a real part, only status reads are accepted while a program/erase is in progress, and a program/erase is not executed if CS rises mid-byte
 - **Configurable chip identity** at runtime -- load any chip definition from [rflasher](https://github.com/benpye/rflasher)'s RON database to set JEDEC ID, size, and SFDP parameters (defaults to Winbond W25Q64FV)
 - **Multi-I/O modes**: 1-1-1, 1-1-2, 1-2-2, 1-1-4, and 1-4-4 SPI read modes, including continuous read (XIP) mode for 1-2-2/1-4-4 (mode bits `Axh`; `FFh`/`FFFFh` mode reset)
-- **Fast SPI reads**: one-burst lookahead with ping-pong SDRAM buffers supports 40 MHz dummy-less reads and 50-70 MHz dual/quad and dummy-assisted reads in simulation (see limits below)
+- **Fast SPI reads**: one-burst lookahead with ping-pong SDRAM buffers supports dummy-less reads at 40 MHz (Tang Primer 25K) or 24 MHz (20K), and 50-70 MHz dual/quad and dummy-assisted reads in simulation (see limits below)
 - **64MB backing store** using two SDRAM chips with byte-serial burst layout for minimal first-byte latency
 - **Pipelined prefetch**: SDRAM reads are issued during SPI address/dummy phases so data is ready on the first clock edge
 - **2 Mbaud UART** interface for loading and dumping images from a host PC
@@ -481,7 +481,7 @@ Configured framing checks are not a 40 MHz promise for every register setting.
 
 | Command | Mode | Simulated max (all offsets) | Notes |
 |---------|------|-----------------------------|-------|
-| 0x03 Read | 1-1-1 | 40 MHz | No dummy clocks; hardest first burst |
+| 0x03 Read | 1-1-1 | 40 MHz (20K: 24 MHz) | No dummy clocks; hardest first burst |
 | 0x0B Fast Read | 1-1-1 | 70 MHz | 8 dummy clocks |
 | 0x3B Dual Output | 1-1-2 | 50 MHz (spot) | 8 dummy clocks |
 | 0xBB Dual I/O | 1-2-2 | 70 MHz | 4 mode clocks |
@@ -499,6 +499,13 @@ Known corners detected by the simulated prefetch fault checks:
 - **Slow reads above 40 MHz** can run out of their 3.5-clock first-burst
   window, particularly at high offsets. Real NOR flashes likewise impose a
   lower clock limit on 0x03 than on dummy-assisted reads.
+- **On the Tang Primer 20K the limit is lower.** DDR3 answers later than the
+  25K's SDRAM, and bytes 4-7 of a burst come 20 ns after bytes 0-3. Measured
+  on the board, 0x03 returns correct data from every offset at 24 MHz, and
+  wrong data from offsets 4-7 at 27 MHz. Use 0x0B above 24 MHz.
+- **Chip select must stay high for longer than one system clock** between two
+  transactions: 8.33 ns on the 25K, 10.04 ns on the 20K. The SDRAM controller
+  can miss a shorter pulse and carry the old transaction over into the next.
 
 Beyond 70 MHz the SPI clock domain of the routed design and the board I/O
 become the limit rather than the SDRAM pipeline: constrained for 100 MHz,

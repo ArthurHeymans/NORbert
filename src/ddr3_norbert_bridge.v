@@ -1,9 +1,9 @@
 // Bridge between NORbert's 64-bit ping-pong SPI / host / program interface
 // and Tang Primer 20K's DDR3-800 controller.
 //
-// - Each 64-bit NORbert read uses a single 15-pclk dual-32b DDR3 command with
+// - Each 64-bit NORbert read uses a single 9-pclk dual-32b DDR3 command with
 //   progressive beat publish via ddr_data_ready_lo (lower 32 bits [bytes 0..3]
-//   publish read_beats[1:0]=2'b11 at ~85 ns so 40 MHz 0x03 starts shifting
+//   publish read_beats[1:0]=2'b11 at ~85 ns so 0x03 starts shifting
 //   immediately while bytes 4..7 fetch in parallel).
 // - Split ACTIVATE / READ_OPEN hides tRCD during SPI address reception.
 // - Each 64-bit NORbert write = 1 x 64-bit (4 x 16-bit) BC4 DDR3 write (~100 MB/s).

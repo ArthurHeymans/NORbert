@@ -83,13 +83,12 @@ module spi_skew_tb;
         host_req = 0; #400;
     endtask
 
-    // The 20K is too slow for 0x03 at 24 MHz.
+    // Up to 24 MHz, with and without dummy clocks, from any byte.
     task automatic checked_read(input bit aligned, input integer count);
         integer speed;
         speed = $urandom_range(0, 2);
         half = speed == 0 ? 20.833 : speed == 1 ? 41.667 : 150;
-        read(24'($urandom) & (aligned ? 24'hfffff8 : 24'hffffff), count,
-             speed == 0 || $urandom_range(0, 1) == 1);
+        read(24'($urandom) & (aligned ? 24'hfffff8 : 24'hffffff), count, $urandom_range(0, 1) == 1);
     endtask
 
     initial begin
@@ -287,13 +286,13 @@ module skew_ddr3(
                 busy      <= 1;
                 reading   <= rd || rd_open;
                 row_after <= act || (rd_open && !auto_pre);
-                left      <= rd ? 17 : rd_open ? 15 : refresh ? 12 : wr ? 7 : 2;
+                left      <= rd ? 11 : rd_open ? 9 : refresh ? 12 : wr ? 7 : 2;
                 for (integer i = 0; i < 8; i++)
                     burst[i*8 +: 8] <= spi_skew_tb.data({ddr_addr[22:2], 3'(i)});
             end
         end else begin
             left <= left - 1'b1;
-            if (reading && left == 9) begin dout[31:0] <= burst[31:0]; ready_lo <= 1; end
+            if (reading && left == 3) begin dout[31:0] <= burst[31:0]; ready_lo <= 1; end
             if (left == 1) begin
                 busy <= 0; row_open <= row_after;
                 if (reading) begin dout <= burst; ready <= 1; end

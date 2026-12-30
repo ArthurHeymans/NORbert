@@ -4,7 +4,7 @@
 // Behavioral DDR3-800 controller stub + testbench for ddr3_norbert_bridge.
 // Verifies:
 //   1. Host 64-bit writes (4 x 16-bit BC4) & single-command 64-bit BL8 reads
-//   2. Split ACTIVATE + READ_OPEN first-beat latency (<= 112 ns for 40 MHz 0x03)
+//   2. Split ACTIVATE + READ_OPEN latency, first beat and whole burst (146 ns for 24 MHz 0x03)
 //      with spi_word = 2'b11 (matching spi_trx 0x03)
 //   3. Latched pair prefetch into Buffer B + stale spi_cmd_read rejection across CS
 //   4. Refresh scheduling & debt handling
@@ -89,7 +89,7 @@ module ddr3_bridge_tb;
         ddr_data_ready    <= 0;
         if (!ddr_busy) begin
             if (ddr_rd) begin
-                ddr_busy <= 1; ddr_op <= 1; ddr_cnt <= 17; ddr_waddr <= ddr_idx;
+                ddr_busy <= 1; ddr_op <= 1; ddr_cnt <= 11; ddr_waddr <= ddr_idx;
             end else if (ddr_wr) begin
                 ddr_busy <= 1; ddr_op <= 2; ddr_cnt <= 7;
                 mem[ddr_idx + 11'd0] <= ddr_din64[15:0];
@@ -102,14 +102,14 @@ module ddr3_bridge_tb;
             end else if (ddr_act) begin
                 ddr_busy <= 1; ddr_op <= 4; ddr_cnt <= 2;
             end else if (ddr_rd_open) begin
-                ddr_busy <= 1; ddr_op <= 5; ddr_cnt <= 15; ddr_waddr <= ddr_idx; ddr_ap <= ddr_auto_pre;
+                ddr_busy <= 1; ddr_op <= 5; ddr_cnt <= 9; ddr_waddr <= ddr_idx; ddr_ap <= ddr_auto_pre;
                 rd_open_count <= rd_open_count + 1;
             end else if (ddr_pre) begin
                 ddr_busy <= 1; ddr_op <= 6; ddr_cnt <= 2;
             end
         end else begin
             // Model early lower-32b strobe at cycle 7 (READ_OPEN) / cycle 9 (READ)
-            if ((ddr_op == 5 && ddr_cnt == 9) || (ddr_op == 1 && ddr_cnt == 9)) begin
+            if ((ddr_op == 5 || ddr_op == 1) && ddr_cnt == 3) begin
                 ddr_dout64[31:0]  <= {mem[ddr_waddr + 11'd1], mem[ddr_waddr]};
                 ddr_data_ready_lo <= 1;
             end
@@ -194,10 +194,13 @@ module ddr3_bridge_tb;
         spi_cmd_read = 1;
         while (read_beats_a[0] == 1'b0) @(posedge clk);
         t1 = $time;
-        $display("SPI first-beat latency: %0d ns (40MHz 0x03 budget: 112 ns)", t1 - t0);
+        $display("SPI first-beat latency: %0d ns", t1 - t0);
         if ((t1 - t0) > 115) $fatal(1, "FAIL SPI latency %0d ns > 115 ns", t1 - t0);
         if (read_buffer[31:0] !== 32'h5566_7788) $fatal(1, "FAIL spi low32: %h", read_buffer[31:0]);
         while (!read_valid_a) @(posedge clk);
+        t1 = $time;
+        $display("SPI whole-burst latency: %0d ns (24 MHz 0x03 budget: 146 ns)", t1 - t0);
+        if ((t1 - t0) > 135) $fatal(1, "FAIL SPI whole-burst latency %0d ns > 135 ns", t1 - t0);
         if (read_buffer !== 64'h1122_3344_5566_7788) $fatal(1, "FAIL spi full64: %h", read_buffer);
 
         // Pair fetch (drop spi_cmd_read on same edge as spi_cmd_pair rises, matching spi_prefetch)
