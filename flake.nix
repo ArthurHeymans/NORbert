@@ -8,10 +8,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    gowin-eda = {
-      url = "github:Blue-Berry/gowin-eda.nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     yosys-src = {
       url = "git+https://github.com/ArthurHeymans/yosys?ref=norbert-experimental&submodules=1";
       flake = false;
@@ -32,7 +28,6 @@
       nixpkgs,
       flake-utils,
       rust-overlay,
-      gowin-eda,
       yosys-src,
       apicula-src,
       siloom-src,
@@ -87,9 +82,6 @@
           ];
           doCheck = false;
         });
-        # Gowin EDA Education edition from gowin-eda.nix
-        gowinEda = gowin-eda.packages.${system}.default;
-
         # Keep the CLI exactly in sync with the wasm-bindgen crate in
         # tool/Cargo.lock. Mismatched versions cannot process its Wasm output.
         wasmBindgenCli = pkgs.runCommand "wasm-bindgen-cli-0.2.127" { } ''
@@ -102,11 +94,11 @@
           }/{wasm-bindgen,wasm-bindgen-test-runner,wasm2es6js} $out/bin/
         '';
 
-        # Create a gw_sh wrapper using the same FHS approach
+        # Gowin EDA, Education edition. cdn.gowinsemi.com.cn no longer has it.
         gowinSrc = pkgs.stdenv.mkDerivation {
           name = "gowin-eda-edu-src";
           src = pkgs.fetchurl {
-            url = "https://cdn.gowinsemi.com.cn/Gowin_V1.9.11.03_Education_Linux.tar.gz";
+            url = "https://eda.gowinsemi.cn/Gowin_V1.9.11.03_Education_Linux.tar.gz";
             hash = "sha256-b9OS90c7JNhHtvjr3HoYXFkYJro12NDlF5YQMNRG+fc=";
           };
           sourceRoot = ".";
@@ -172,29 +164,37 @@
           runScript = "bash";
         };
 
-        # Wrapper script for gw_sh (command-line synthesis)
-        gwSh = pkgs.writeShellScriptBin "gw_sh" ''
-          set -e
-          WORKSPACE_DIR="$HOME/.local/share/gowin-eda-edu"
+        # Run a Gowin tool from a writable copy of the IDE.
+        gowinTool =
+          name: environment:
+          pkgs.writeShellScriptBin name ''
+            set -e
+            WORKSPACE_DIR="$HOME/.local/share/gowin-eda-edu"
 
-          if [ ! -d "$WORKSPACE_DIR/IDE" ]; then
-            echo "First run: Setting up Gowin IDE workspace..."
-            mkdir -p "$WORKSPACE_DIR"
-            cp -r ${gowinSrc}/* "$WORKSPACE_DIR/"
-            chmod -R u+w "$WORKSPACE_DIR"
-            echo "Setup complete!"
-          fi
+            if [ ! -d "$WORKSPACE_DIR/IDE" ]; then
+              echo "First run: Setting up Gowin IDE workspace..."
+              mkdir -p "$WORKSPACE_DIR"
+              cp -r ${gowinSrc}/* "$WORKSPACE_DIR/"
+              chmod -R u+w "$WORKSPACE_DIR"
+              echo "Setup complete!"
+            fi
 
-          # Offscreen mode: unset DISPLAY and use Qt offscreen platform to
-          # avoid GLX initialization failures in headless/server environments.
-          # GOWIN's PnR tool internally uses Qt OpenGL widgets, which fail
-          # with "Could not initialize GLX" if a DISPLAY is set without a
-          # working GLX implementation (e.g. over Xvfb without Mesa swrast).
+            unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
+            ${environment}
+
+            exec ${gowinFhs}/bin/gowin-fhs -c \
+              'cd "$0" && LD_LIBRARY_PATH="$1/lib" exec "$1/bin/${name}" "''${@:2}"' \
+              "$PWD" "$WORKSPACE_DIR/IDE" "$@"
+          '';
+        # Without a display: GOWIN's PnR tool uses Qt OpenGL widgets, which fail
+        # with "Could not initialize GLX" if a DISPLAY is set without a working
+        # GLX implementation (e.g. over Xvfb without Mesa swrast).
+        gwSh = gowinTool "gw_sh" ''
           unset DISPLAY
-          unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
           export QT_QPA_PLATFORM=offscreen
-
-          exec ${gowinFhs}/bin/gowin-fhs -c "cd '$(pwd)' && unset DISPLAY QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE && QT_QPA_PLATFORM=offscreen LD_LIBRARY_PATH='$WORKSPACE_DIR/IDE/lib':\"$LD_LIBRARY_PATH\" '$WORKSPACE_DIR/IDE/bin/gw_sh' $*"
+        '';
+        gwIde = gowinTool "gw_ide" ''
+          export QT_QPA_PLATFORM=xcb QT_XCB_GL_INTEGRATION=none
         '';
         developmentInputs = with pkgs; [
           experimentalYosys
@@ -259,7 +259,7 @@
         devShells.default = pkgs.mkShell {
           buildInputs = [
             gwSh
-            gowinEda
+            gwIde
           ]
           ++ developmentInputs;
 
