@@ -222,7 +222,6 @@ $(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangp
 		--top top \
 		--cst tangprimer20k.cst \
 		--sdc tangprimer20k.sdc \
-		--opt \
 		--report-timing 5 \
 		--pnr-json $(PNR_20K_JSON)
 
