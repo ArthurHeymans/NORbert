@@ -95,35 +95,30 @@ def check_sources(pll, vendor, oss):
     close(option(clock(oss, "spi_clk"), "period"), spi_period, "OSS/vendor SPI periods")
 
 
-def check_report(report, oss, log):
-    """Require actual packed clock targets; failed experimental Fmax is allowed.
+def check_report(report, oss):
+    """Require that Siloom timed the system and SPI clocks at their SDC periods.
 
-    These are the packed clock aliases emitted by the pinned NORbert flow.
-    Missing/renamed clocks fail closed rather than accepting an arbitrary clock
-    with the same frequency. Aux/forwarded outputs have no same-domain Fmax
-    entry: this does not claim their phase or I/O timing has been analyzed.
+    It only warns about a clock whose net or port does not exist. Missing the
+    target frequency is allowed. The other PLL outputs clock no fabric paths
+    of their own.
     """
-    require(not re.search(r"get_(?:nets|ports).*matched no objects", log), "nextpnr: unmatched clock constraint")
-    for net, name in (("clk", "clk"), ("glue_i.spi_clk", "spi_clk")):
-        entry = report.get("fmax", {}).get(net)
-        require(isinstance(entry, dict) and "constraint" in entry, f"nextpnr: missing required clock {net}")
-        expected = 1000 / option(clock(oss, name), "period")
-        close(number(entry["constraint"]), expected, f"nextpnr {net} target MHz", 0.02)
+    require(report["unmatched_clocks"] == [], f"Siloom: unmatched clocks {report['unmatched_clocks']}")
+    for name in ("clk", "spi_clk"):
+        require(name in report["clock_domains"], f"Siloom: nothing is timed by {name}")
+        period = number(report["clock_domains"][name]["target_period_ps"]) / 1000
+        close(period, option(clock(oss, name), "period"), f"Siloom {name} period")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
-    parser.add_argument("--oss-sdc", type=Path, default=Path("tangprimer25k.oss.sdc"))
-    parser.add_argument("--report", type=Path)
-    parser.add_argument("--log", type=Path)
+    parser.add_argument("--report", type=Path, help="Siloom's --timing-json of the 25K build")
     args = parser.parse_args()
-    oss = (args.root / args.oss_sdc).read_text()
+    oss = (args.root / "tangprimer25k.oss.sdc").read_text()
     try:
         check_sources((args.root / "src/pll.v").read_text(), (args.root / "tangprimer25k.sdc").read_text(), oss)
         if args.report is not None:
-            require(args.log is not None, "--report requires --log")
-            check_report(json.loads(args.report.read_text()), oss, args.log.read_text())
+            check_report(json.loads(args.report.read_text()), oss)
         print("Clock contract OK (not timing sign-off)")
     except (ValueError, TypeError, KeyError) as error:
         parser.exit(1, f"Clock contract failed: {error}\n")

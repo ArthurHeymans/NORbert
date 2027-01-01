@@ -48,14 +48,12 @@ fails closed with held CS/stopped SCK: it cancels uncommitted mutations and
 waits for accepted array work and page-buffer scrubbing before reporting the drain complete.
 That guard is not permission to START in the middle of an active master frame.
 
-The nextpnr file is only a frequency-based placement target. That flow does
-not model these PLL phase relationships or board I/O timing. Its independent
-clock declarations must not be used as a phase-aware sign-off model.
-The pinned nextpnr preserves the external SPI input-port constraint through
-packing; constrain `spi_clk_pin`, not its optimized-away internal alias.
-Every OSS build checks the routed report's required system and SPI targets
-and rejects unmatched selectors. This coverage check deliberately permits
-reported experimental Fmax failures; it does not establish timing closure.
+The open-source constraints (`tangprimer25k.oss.sdc`) are frequency targets and
+the same bounds on the SPI crossings. They do not model the PLL phase
+relationships or board I/O timing, and must not be used as a phase-aware
+sign-off model. Siloom only warns about a clock that matches nothing, so
+`make build-oss` checks its report for the system and SPI clocks. It reports
+negative slack without failing.
 
 ## Crossings and ownership
 
@@ -241,10 +239,10 @@ The controller-compatibility base and full performance stack were rebased
 onto the toolchain pins merged in #62. PLL parameter values, functional RTL
 and operating frequencies are unchanged; the vendor constraints now use
 324/180 degrees, and the OSS input-port constraint survives packing.
-`tests/check_clocks.py` verifies both the source contract and nextpnr's actual
+`tests/check_clocks.py` verified both the source contract and nextpnr's actual
 system/SPI target frequencies before packing a bitstream. Missing clocks,
-unmatched selectors and the former 12 MHz fallback are fatal; modeled
-experimental Fmax failures are still permitted and remain visible.
+unmatched selectors and the former 12 MHz fallback were fatal; modeled
+experimental Fmax failures were still permitted and remained visible.
 
 With these corrections, all 17 clock regressions, strict lint, 16 behavioral
 benches, 13 mapped benches, 15 real-rflasher tests, 64 native Rust tests and

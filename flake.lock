@@ -74,25 +74,6 @@
         "type": "github"
       }
     },
-    "nextpnr-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1795076287,
-        "narHash": "sha256-D0eRWK+YoyR4gWnr9m0uwsnoGDnSqfsYYrGI0bWj9v8=",
-        "ref": "norbert-experimental",
-        "rev": "c583d902b5c4d28e6622aa3331d52fb47119fc1e",
-        "revCount": 5304,
-        "submodules": true,
-        "type": "git",
-        "url": "https://github.com/ArthurHeymans/nextpnr"
-      },
-      "original": {
-        "ref": "norbert-experimental",
-        "submodules": true,
-        "type": "git",
-        "url": "https://github.com/ArthurHeymans/nextpnr"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1790463110,
@@ -114,7 +95,6 @@
         "apicula-src": "apicula-src",
         "flake-utils": "flake-utils",
         "gowin-eda": "gowin-eda",
-        "nextpnr-src": "nextpnr-src",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay",
         "siloom-src": "siloom-src",

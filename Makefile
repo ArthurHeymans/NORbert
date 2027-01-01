@@ -1,7 +1,7 @@
 # Makefile for Tang Primer 25K SPI Flash Emulator
 # Uses Gowin IDE (Education Edition) via gw_sh for CLI synthesis.
-# build-oss is an experimental open-source flow (Yosys, nextpnr-himbaechel,
-# Apicula). It builds, but its GW5A timing model is not trusted yet.
+# build-oss is an experimental open-source flow (Siloom, Apicula). It does not
+# analyse the timing at the SDRAM and SPI pins.
 
 # GW5A-LV25MG121NC1/I0 - Tang Primer 25K FPGA (MBGA121N package)
 DEVICE = GW5A-LV25MG121NC1/I0
@@ -38,15 +38,15 @@ CST_FILE = tangprimer25k.cst
 # Gowin IDE output
 BITSTREAM = impl/pnr/spi_flash.fs
 
-# Open-source flow output. Apicula's GW5A-25A database covers the Tang
-# Primer 25K part.
+# Open-source flow output
 OSS_DIR = impl/oss
 OSS_BITSTREAM = $(OSS_DIR)/spi_flash.fs
-OSS_SDC = tangprimer25k.oss.sdc
-OSS_CST = $(CST_FILE)
-OSS_SOURCES = $(VERILOG_FILES)
-OSS_SYNTH_FLAGS = -nolutram -nowidelut
-OSS_PNR_FLAGS =
+
+SILOOM      ?= siloom
+APICULA_DIR ?=
+# Apicula's device database: $(call apicula_db,GW2A-18C)
+apicula_db = $(if $(APICULA_DIR),$(APICULA_DIR)/apycula,$(shell python3 -c "import apycula, pathlib; print(pathlib.Path(apycula.__file__).parent)"))/$(1).msgpack.xz
+GOWIN_PACK  = $(if $(APICULA_DIR),PYTHONPATH=$(APICULA_DIR)) gowin_pack
 
 # Open-source lint tools use Yosys' GW5A primitive declarations so the
 # generated PLL wrapper can be elaborated without the proprietary simulator.
@@ -66,7 +66,7 @@ test-formal:
 	sby -f --prefix impl/formal/host_session tests/formal/host_session.sby
 
 check-clocks:
-	python3 tests/check_clocks.py --oss-sdc $(OSS_SDC)
+	python3 tests/check_clocks.py
 
 test-clocks: check-clocks
 	python3 -m unittest discover -s tests -p check_clocks_test.py
@@ -74,50 +74,23 @@ test-clocks: check-clocks
 $(BITSTREAM): $(VERILOG_FILES) $(VERILOG_HEADERS) $(CST_FILE) tangprimer25k.sdc build.tcl | check-clocks
 	gw_sh build.tcl
 
-# The baseline build does not use shadow SRAM. The tuned build opts into
-# RAM16 and independent register packing with the pinned fork tools.
 # The dual-purpose pins are released as GPIO like in build.tcl: without
 # i2c_as_gpio, IO_sdram_dq[12] on the I2C SDA pin always reads 1.
-# Timing failures are reported but not fatal: the GW5A delays are largely
-# borrowed from GW2A, so the Gowin build stays the reference.
 build-oss: $(OSS_BITSTREAM)
 
-.PHONY: build-oss-tuned
-build-oss-tuned:
-	$(MAKE) build-oss OSS_DIR=impl/oss-tuned OSS_CST=impl/oss-tuned/tangprimer25k.cst \
-		OSS_SOURCES='$(sort $(VERILOG_FILES))' \
-		OSS_SYNTH_FLAGS='-nowidelut -abc9-flow2-resyn -abc9-wire-delay 150 -alu-min-width 7 -prefer-bram' \
-		OSS_PNR_FLAGS='--vopt independent_ff --vopt pack_alu_ff --placer-heap-timingweight 60 --seed 2'
-
-# Only nextpnr understands the output-register packing directive.
-impl/oss-tuned/tangprimer25k.cst: $(CST_FILE) tangprimer25k.oss-tuned.cst
-	mkdir -p "$(@D)"
-	cat "$<" tangprimer25k.oss-tuned.cst > "$@"
-
-# Make does not track command-line variable changes. Record the selected
-# inputs and flags without touching the stamp on an unchanged build.
-oss_quote = '$(subst ','"'"',$(1))'
-.PHONY: oss-config-force
-$(OSS_DIR)/build-config: oss-config-force
-	mkdir -p "$(@D)"
-	printf '%s\n' $(foreach var,DEVICE OSS_SOURCES OSS_CST OSS_SDC OSS_SYNTH_FLAGS OSS_PNR_FLAGS,$(call oss_quote,$(var)=$($(var)))) > "$@.tmp"
-	cmp -s "$@.tmp" "$@" || mv "$@.tmp" "$@"
-	rm -f "$@.tmp"
-
-$(OSS_BITSTREAM): $(OSS_SOURCES) $(VERILOG_HEADERS) $(OSS_CST) $(OSS_SDC) tests/check_clocks.py Makefile flake.lock $(OSS_DIR)/build-config | check-clocks
+$(OSS_DIR)/pnr.json: $(VERILOG_FILES) $(VERILOG_HEADERS) $(CST_FILE) tangprimer25k.oss.sdc Makefile flake.lock | check-clocks
 	mkdir -p $(OSS_DIR)
-	yosys -q -l $(OSS_DIR)/yosys.log \
-		-p "read_verilog -Isrc $(OSS_SOURCES); synth_gowin -family gw5a $(OSS_SYNTH_FLAGS) -top top -json $(OSS_DIR)/top.json"
-	nextpnr-himbaechel --json $(OSS_DIR)/top.json --write $(OSS_DIR)/pnr.json \
-		--device $(DEVICE) --vopt family=GW5A-25A --vopt cst=$(OSS_CST) \
-		--vopt i2c_as_gpio --vopt sspi_as_gpio \
-		--sdc $(OSS_SDC) $(OSS_PNR_FLAGS) --timing-allow-fail -l $(OSS_DIR)/nextpnr.log --report $(OSS_DIR)/timing.json
-	python3 tests/check_clocks.py --oss-sdc $(OSS_SDC) --report $(OSS_DIR)/timing.json --log $(OSS_DIR)/nextpnr.log
-	gowin_pack -d GW5A-25A --i2c_as_gpio --sspi_as_gpio --mspi_as_gpio \
-		--ready_as_gpio --done_as_gpio --cpu_as_gpio -o $@ $(OSS_DIR)/pnr.json
+	$(SILOOM) gowin --db $(call apicula_db,GW5A-25A) --part $(DEVICE) \
+		$(addprefix --sv ,$(VERILOG_FILES)) --top top \
+		--cst $(CST_FILE) --sdc tangprimer25k.oss.sdc --i2c-as-gpio --sspi-as-gpio \
+		--report-timing 5 --timing-json $(OSS_DIR)/timing.json --pnr-json $@
 
-# Open-source syntax, elaboration, and synthesis checks. Match build-oss's
-# plain-LUT/BSRAM mapping. Acknowledge only ABC9's experimental XAIG writer;
+$(OSS_BITSTREAM): $(OSS_DIR)/pnr.json tests/check_clocks.py
+	python3 tests/check_clocks.py --report $(OSS_DIR)/timing.json
+	$(GOWIN_PACK) -d GW5A-25A --i2c_as_gpio --sspi_as_gpio --mspi_as_gpio \
+		--ready_as_gpio --done_as_gpio --cpu_as_gpio -o $@ $<
+
+# Open-source syntax, elaboration, and synthesis checks. Acknowledge only ABC9's experimental XAIG writer;
 # genuine design warnings still fail the build.
 lint: lint-yosys lint-verilator
 
@@ -180,9 +153,7 @@ flash: $(BITSTREAM)
 # Tang Primer 20K (GW2A-LV18PG256C8/I7, DDR3-800 + USB 2.0 HS ULPI)
 # Pure open-source flow via Siloom + Apicula (gowin_pack).
 # ---------------------------------------------------------------------------
-SILOOM         ?= siloom
-APICULA_DIR    ?=
-GW2A_DB        ?= $(if $(APICULA_DIR),$(APICULA_DIR)/apycula/GW2A-18C.msgpack.xz,$(shell python3 -c "import apycula, pathlib; print(pathlib.Path(apycula.__file__).parent / 'GW2A-18C.msgpack.xz')"))
+GW2A_DB        ?= $(call apicula_db,GW2A-18C)
 GW2A_PART      ?= GW2A-LV18PG256C8/I7
 BUILD_20K_DIR  ?= impl/20k
 PNR_20K_JSON   := $(BUILD_20K_DIR)/norbert20k_pnr.json
@@ -216,7 +187,7 @@ build-20k: $(BITSTREAM_20K)
 $(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangprimer20k.sdc Makefile
 	mkdir -p $(BUILD_20K_DIR)
 	$(SILOOM) gowin \
-		$(if $(GW2A_DB),--db $(GW2A_DB)) \
+		--db $(GW2A_DB) \
 		--part $(GW2A_PART) \
 		$(addprefix --sv ,$(VERILOG_20K_FILES)) \
 		--top top \
@@ -226,7 +197,7 @@ $(PNR_20K_JSON): $(VERILOG_20K_FILES) $(VERILOG_HEADERS) tangprimer20k.cst tangp
 		--pnr-json $(PNR_20K_JSON)
 
 $(BITSTREAM_20K): $(PNR_20K_JSON)
-	$(if $(APICULA_DIR),PYTHONPATH=$(APICULA_DIR)) gowin_pack \
+	$(GOWIN_PACK) \
 		-d GW2A-18C \
 		--sspi_as_gpio --done_as_gpio --ready_as_gpio \
 		-o $(BITSTREAM_20K) \
@@ -278,12 +249,11 @@ help:
 	@echo "Tang Primer 25K SPI Flash Emulator"
 	@echo ""
 	@echo "  make build   - Synthesize + PnR (default, requires gw_sh)"
-	@echo "  make build-oss - Experimental open-source build (yosys/nextpnr/apicula)"
-	@echo "  make build-oss-tuned - Tuned Tang Primer 25K open-source build"
+	@echo "  make build-oss - Experimental open-source build (siloom/apicula)"
 	@echo "  make prog-oss  - Program the open-source bitstream (volatile)"
 	@echo "  make prog    - Program FPGA (volatile)"
 	@echo "  make flash   - Program to flash (persistent)"
-	@echo "  make test-clocks - Check PLL/SDC consistency and required OSS clock targets"
+	@echo "  make test-clocks - Check PLL/SDC consistency"
 	@echo "  make lint    - Check Verilog with Yosys and Verilator"
 	@echo "  make test    - Simulate SPI, SDRAM, TOCTOU, FIFO, logger, UART and FT245"
 	@echo "  make test-gate - Run the testbenches on the Yosys GW5A netlist"

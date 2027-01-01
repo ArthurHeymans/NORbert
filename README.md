@@ -142,14 +142,14 @@ If you have [Nix](https://nixos.org/) with flakes enabled, just enter the dev sh
 nix develop    # or let direnv handle it
 ```
 
-This provides the Gowin IDE (Education Edition), yosys, nextpnr, Apicula, openFPGALoader, verilator, the Rust toolchain with the WebAssembly target, `wasm-bindgen-cli`, and Trunk for building and serving the Web UI.
+This provides the Gowin IDE (Education Edition), Siloom, yosys, Apicula, openFPGALoader, verilator, the Rust toolchain with the WebAssembly target, `wasm-bindgen-cli`, and Trunk for building and serving the Web UI.
 
 Without Nix, you'll need:
 
 - [Gowin IDE Education Edition](https://www.gowinsemi.com/en/support/home/) v1.9.11.03 (`gw_sh` on PATH)
 - [openFPGALoader](https://github.com/trabucayre/openFPGALoader)
 - [yosys](https://github.com/YosysHQ/yosys) (optional, for linting)
-- [nextpnr](https://github.com/YosysHQ/nextpnr) with the Gowin himbaechel target and [Apicula](https://github.com/YosysHQ/apicula) (optional, for the open-source build)
+- [Siloom](https://github.com/ArthurHeymans/siloom) and [Apicula](https://github.com/YosysHQ/apicula) (optional, for the open-source build)
 - [Verilator](https://verilator.org/) and a C++ toolchain (for linting/simulation)
 - Rust toolchain (for the host tool)
 
@@ -161,15 +161,12 @@ make prog                   # program FPGA (volatile, lost on power cycle)
 make flash                  # program to flash (persistent)
 ```
 
-An experimental open-source flow builds the same RTL with Yosys,
-nextpnr-himbaechel and Apicula, without the Gowin IDE. The flake pins the
-`norbert-experimental` branches of the [Yosys](https://github.com/ArthurHeymans/yosys/tree/norbert-experimental),
-[nextpnr](https://github.com/ArthurHeymans/nextpnr/tree/norbert-experimental) and
+An experimental open-source flow builds the same RTL with
+[Siloom](https://github.com/ArthurHeymans/siloom) and Apicula, without the Gowin
+IDE. The flake pins Siloom and the `norbert-experimental` branch of the
 [Apicula](https://github.com/ArthurHeymans/apicula/tree/norbert-experimental)
-forks; stock upstream packages are not equivalent. These are local experimental
-patches, not upstream-endorsed support, and the packaged device is GW5A-25A only.
-See [the toolchain notes](docs/oss-toolchain.md) for topic branches, tests and
-remaining upstreaming work.
+fork; stock Apicula is not equivalent. See
+[the toolchain notes](docs/oss-toolchain.md).
 
 ```sh
 nix develop .#oss          # optional: shell without proprietary Gowin tools
@@ -177,13 +174,11 @@ make build-oss              # impl/oss/spi_flash.fs
 make prog-oss               # program FPGA (volatile)
 ```
 
-Earlier experimental builds had PLL fuses matching the Gowin build and loaded
-and verified 8 MiB images over UART on a Tang Primer 25K, across several nextpnr
-seeds. This is not hardware sign-off of every subsequent toolchain or RTL change.
-The SPI target interface is untested on hardware, and timing is not
-signed off: nextpnr's GW5A delays are largely borrowed from GW2A, and it
-does not analyse the PLL phase offsets, the SDRAM pin timing or the SPI
-pin timing that the design relies on. Releases stay on the Gowin flow.
+On a Tang Primer 25K, this build returned 64 MiB of random data correctly over
+UART. An SPI master inside the FPGA read correct data with 0x03 and 0x0B at 25 and
+40 MHz. The SPI and FT245 pins are untested, and the timing is not signed off:
+Siloom does not analyse the PLL phase offsets, the SDRAM pin timing or the
+SPI pin timing that the design relies on. Releases stay on the Gowin flow.
 See [timing and CDC contracts](docs/rtl-timing.md) for the phase-aware Gowin
 constraints, required board I/O profile and remaining hardware sign-off.
 Per-change mapped LUT counts are in [RTL utilization](docs/rtl-utilization.md).
