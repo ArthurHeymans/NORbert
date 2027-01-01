@@ -261,12 +261,13 @@ module sdram(
 
     wire spi_deselect_event = !spi_active_buf[1] && spi_active_buf[2];
     
-    // Track whether ACTIVATE has been dispatched for the current SPI burst.
+    // An SPI ACTIVATE was dispatched and its READ was not yet. The READ ends
+    // it, not a request level: those can drop in any order when CS rises.
     // READ must not dispatch until this is set, preventing a race where
     // independent 2-FF synchronizers cause read_buf[1] to appear before
     // activate_buf[1] (Bug #3 fix).
     reg spi_activate_done;
-    assign spi_row_idle = !spi_activate_done || spi_cmd_read_ack;
+    assign spi_row_idle = !spi_activate_done;
     
     // SPI refresh window: while an array read inhibits refresh, a refresh
     // may still start after a lookahead READ was dispatched and until the
@@ -367,7 +368,7 @@ module sdram(
     // client's inhibit hint (its READ/WRITE auto-precharges it).
     wire refresh_wanted = !auto_opened && !serial_row_open && (
         (hard_refresh_due && access_cmd == 0 &&
-         (!spi_activate_done || spi_cmd_read_ack)) ||
+         spi_row_idle) ||
         (refresh_due && !do_inhibit_refresh && spi_row_idle));
     
     // Address decoding for MT48LC16M16A2 (2 × 32MB = 64MB)
@@ -561,7 +562,7 @@ module sdram(
 
             // If CS drops after ACTIVATE was accepted but before READ was
             // dispatched, close the open row once tRAS has safely elapsed.
-            if (spi_deselect_event && spi_activate_done && !spi_cmd_read_ack)
+            if (spi_deselect_event && spi_activate_done)
                 spi_abort_pending <= 1;
             // A CS drop ends the burst chain. The reset itself is deferred
             // to the next ACTIVATE dispatch: a fill posted just before the
@@ -573,9 +574,8 @@ module sdram(
             // over-fetch post after the last burst). The level/ack handshake
             // would then stay settled-high across the deselect, and the next
             // transaction's posts would find the acks set and never dispatch.
-            // Clear both acks here so every fresh post dispatches; the abort
-            // path below keeps working because it keys off activate_done
-            // (deliberately not cleared) with the now-zero read ack.
+            // Clear both acks here so every fresh post dispatches. The abort
+            // path does not need them: it goes by spi_activate_done.
             if (spi_deselect_event) begin
                 spi_cmd_activate_ack <= 0;
                 spi_cmd_read_ack <= 0;
@@ -643,10 +643,7 @@ module sdram(
                 // release) after its ACTIVATE but before its READ was
                 // dispatched, e.g. when a refresh delayed the pair. The row
                 // is then still open: keep tracking it and close it.
-                if (spi_cmd_read_ack || !spi_activate_done)
-                    spi_activate_done <= 0;
-                else
-                    spi_abort_pending <= 1;
+                if (spi_activate_done) spi_abort_pending <= 1;
             end
             if (spi_cmd_read_ack && !spi_cmd_read_buf[1]) spi_cmd_read_ack <= 0;
 
@@ -903,14 +900,14 @@ module sdram(
                 end
                 else if (hard_refresh_due && !serial_row_open && access_cmd == 0 &&
                          (spi_address_quiet || refresh_force_replay) &&
-                         spi_activate_done && !spi_cmd_read_ack && !spi_cmd_read_buf[1]) begin
+                         spi_activate_done && !spi_cmd_read_buf[1]) begin
                     // SCK may stop after ACTIVATE while CS remains low.
                     // Close the row, refresh, then replay the held ACTIVATE.
                     state <= STA_SPI_ABORT_WAIT;
                     cmdtarget <= tRAS;
                     cmd_wait <= tRAS > 1;
                     spi_cmd_activate_ack <= 0;
-                    spi_act_armed <= 1;
+                    spi_act_armed <= spi_active_buf[1];
                     ras_o <= 1;
                     cas_o <= 1;
                     we_o <= 1;
@@ -1009,7 +1006,7 @@ module sdram(
                     dqm_o <= 2'b11;
                 end
                 else if (hard_refresh_due && !serial_row_open && access_cmd == 0 &&
-                         (!spi_activate_done || spi_cmd_read_ack) && refresh_open == 0) begin
+                         spi_row_idle && refresh_open == 0) begin
                     state <= STA_REFRESH;
                     cmdtarget <= tRC;
                     cmd_wait <= tRC > 1;
@@ -1120,6 +1117,7 @@ module sdram(
                     cmd_wait <= BURST_LEN > 1;
                     read_busy <= 1;
                     spi_cmd_read_ack <= 1;
+                    spi_activate_done <= 0;
                     spi_read_armed <= 0;
                     spi_read_continuation <= spi_cmd_continuation;
                     spi_txn_read_done <= 1;

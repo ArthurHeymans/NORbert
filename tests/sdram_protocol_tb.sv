@@ -220,6 +220,34 @@ module sdram_protocol_tb;
             spi_idle;
         end
 
+`ifndef GOWIN_GW5A
+        // 8. The same skew at the end of a transaction: a level can be seen
+        //    to drop a clock after CS. The row must still count as free, or
+        //    the host never gets at the SDRAM again. (Not on the netlist,
+        //    whose synchronizers cannot be written.)
+        for (integer late = 0; late < 4; late++) begin
+            quiet;
+            spi_addr = {1'b0, 13'h0aaa, 2'd2, 7'h21};
+            last_spi_read = -1;
+            spi_select; spi_inhibit = 1; spi_activate = 1; spi_read = 1;
+            tick(30);
+            if (last_spi_read < 0) $fatal(1, "SPI read before a late drop missing");
+            spi_active = 0;
+            tick(1);
+            if (late[0]) ram.spi_cmd_activate_buf[0] = 1;
+            if (late[1]) ram.spi_cmd_read_buf[0] = 1;
+            tick(30);
+            fork begin
+                fork
+                    serial_post(2'b10, {1'b0, 13'h0200, 2'd0, 9'h000});
+                    begin tick(2000); $fatal(1, "host locked out after a late drop (%0d)", late); end
+                join_any
+                disable fork;
+            end join
+            spi_idle;
+        end
+`endif
+
         $display("PASS SDRAM PROTOCOL: withdrawn rows closed, SPI/serial interlock, burst pairs (%0d ACT, %0d PRE, %0d REF)",
                  banks.activates, banks.precharges, banks.refreshes);
         $finish;
