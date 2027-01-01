@@ -216,6 +216,33 @@ module ddr3_bridge_tb;
         repeat (20) @(posedge clk);
         if (read_valid_a) $fatal(1, "FAIL stale spi_cmd_read dispatched on re-select!");
 
+        // The levels are gated with CS but have synchronizers of their own, so
+        // they can appear a clock after it. That gap is not a low level.
+        for (i = 0; i < 3; i = i + 1) begin
+            @(posedge clk);
+            spi_active <= 0; spi_cmd_activate <= 0; spi_cmd_read <= 0; spi_cmd_pair <= 0;
+            repeat (30) @(posedge clk);
+            spi_active <= 1;
+            @(posedge clk);
+            if (i == 0) spi_cmd_read <= 1;
+            if (i == 1) spi_cmd_activate <= 1;
+            if (i == 2) spi_cmd_pair <= 1;
+            repeat (30) @(posedge clk);
+            if (read_valid_a || ddr_row_open || dut.pair_pending)
+                $fatal(1, "FAIL late stale level %0d taken as a request", i);
+        end
+
+        // The same for a lookahead toggle, which is not gated: after a single
+        // clock of CS high, the last edge can arrive with the new transaction.
+        @(posedge clk);
+        spi_cmd_activate <= 0; spi_cmd_read <= 0; spi_cmd_pair <= 0;
+        repeat (30) @(posedge clk);
+        spi_active <= 0;
+        @(posedge clk);
+        spi_active <= 1; spi_cmd_post_toggle <= !spi_cmd_post_toggle;
+        repeat (10) @(posedge clk);
+        if (dut.post_fill_sel) $fatal(1, "FAIL late lookahead toggle counted for the next transaction");
+
         spi_active <= 0; spi_inhibit_refresh <= 0;
         spi_cmd_activate <= 0; spi_cmd_read <= 0; spi_cmd_pair <= 0;
         repeat (250) @(posedge clk);
