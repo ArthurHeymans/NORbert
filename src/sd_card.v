@@ -711,6 +711,10 @@ module sd_card #(
     // Helper: ACMD41 compatibility check (CMD8 seen, HCS=1, VDD 2.7-3.6V overlap)
     wire acmd41_compat = cmd8_seen && d_arg[30] && (d_arg[23:15] != 9'd0);
 
+    // Every answered command starts the responder the same way, and an R1
+    // reports and clears all error flags. Commands only set these.
+    reg respond, r1_ack;
+    wire arg_oor = d_arg >= {8'd0, eff_sectors};
     always @(posedge sd_clk or posedge sd_rst) begin
         if (sd_rst) begin
             ctx_state          <= CTX_IDLE;
@@ -1352,7 +1356,9 @@ module sd_card #(
             // =================================================================
             // 4. Command Dispatch (1 cycle after bit 47 verified)
             // =================================================================
+            respond = 1'b0; r1_ack = 1'b0;
             if (cmd_valid_pulse) begin
+                ctx_is_r2 <= 1'b0; ctx_is_r3 <= 1'b0;
                 // Clear APP_CMD by default (CMD55 sets it again)
                 if (d_cmd != 6'd55 || run_as_acmd)
                     app_cmd <= 1'b0;
@@ -1413,13 +1419,11 @@ module sd_card #(
                                         acmd41_busy_cnt <= acmd41_busy_cnt + 2'd1;
                                     end
                                 end
-                                ctx_is_r2     <= 1'b0;
                                 ctx_is_r3     <= 1'b1;
                                 ctx_r48_shift <= {2'b00, 6'b111111,
                                                   (acmd41_compat && acmd41_busy_cnt >= 2'd1) ?
                                                   32'hC0FF8000 : 32'h00FF8000};
-                                ctx_cnt       <= NCR_CLOCKS;
-                                ctx_state     <= CTX_NCR;
+                                respond = 1'b1;
                             end else begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1429,17 +1433,8 @@ module sd_card #(
                             // ACMD6: SET_BUS_WIDTH (00=1-bit, 10=4-bit) -> R1
                             if (card_state == ST_TRAN) begin
                                 bus_4bit         <= (d_arg[1:0] == 2'b10);
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd6, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end else begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1448,17 +1443,8 @@ module sd_card #(
                         6'd42: begin
                             // ACMD42: SET_CLR_CARD_DETECT -> R1
                             if (card_state == ST_TRAN) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd42, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end else begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1467,17 +1453,8 @@ module sd_card #(
                         6'd51: begin
                             // ACMD51: SEND_SCR -> R1 + 8-byte DAT block
                             if (card_state == ST_TRAN) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd51, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
 
                                 card_state       <= ST_DATA;
                                 reg_blk_kind     <= RBLK_SCR;
@@ -1492,17 +1469,8 @@ module sd_card #(
                         6'd13: begin
                             // ACMD13: SD_STATUS -> R1 + 64-byte DAT block
                             if (card_state == ST_TRAN) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd13, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
 
                                 card_state       <= ST_DATA;
                                 reg_blk_kind     <= RBLK_SDSTAT;
@@ -1517,17 +1485,8 @@ module sd_card #(
                         6'd22: begin
                             // ACMD22: SEND_NUM_WR_BLOCKS -> R1 + 4-byte DAT block
                             if (card_state == ST_TRAN) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd22, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
 
                                 card_state       <= ST_DATA;
                                 reg_blk_kind     <= RBLK_NUMWR;
@@ -1542,17 +1501,8 @@ module sd_card #(
                         6'd23: begin
                             // ACMD23: SET_WR_BLK_ERASE_COUNT -> R1 (no-op accept)
                             if (card_state == ST_TRAN) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd23, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end else begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1567,11 +1517,8 @@ module sd_card #(
                             // CMD8: SEND_IF_COND -> R7 (only in IDLE, VHS=0001)
                             if (card_state == ST_IDLE && d_arg[11:8] == 4'b0001) begin
                                 cmd8_seen     <= 1'b1;
-                                ctx_is_r2     <= 1'b0;
-                                ctx_is_r3     <= 1'b0;
                                 ctx_r48_shift <= {2'b00, 6'd8, 20'd0, 4'b0001, d_arg[7:0]};
-                                ctx_cnt       <= NCR_CLOCKS;
-                                ctx_state     <= CTX_NCR;
+                                respond = 1'b1;
                             end
                         end
 
@@ -1590,10 +1537,8 @@ module sd_card #(
                             if (card_state == ST_READY) begin
                                 card_state   <= ST_IDENT;
                                 ctx_is_r2    <= 1'b1;
-                                ctx_is_r3    <= 1'b0;
                                 ctx_r2_shift <= cid_120;
-                                ctx_cnt      <= NCR_CLOCKS;
-                                ctx_state    <= CTX_NCR;
+                                respond = 1'b1;
                             end else if (card_state >= ST_STBY) begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1604,11 +1549,8 @@ module sd_card #(
                                 card_state       <= ST_STBY;
                                 err_com_crc      <= 1'b0;
                                 err_illegal_cmd  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd3, CARD_RCA, r6_status};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1;
                             end else if (card_state >= ST_TRAN) begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1617,10 +1559,8 @@ module sd_card #(
                         6'd9: begin
                             if (card_state == ST_STBY && d_arg[31:16] == CARD_RCA) begin
                                 ctx_is_r2    <= 1'b1;
-                                ctx_is_r3    <= 1'b0;
                                 ctx_r2_shift <= csd_120;
-                                ctx_cnt      <= NCR_CLOCKS;
-                                ctx_state    <= CTX_NCR;
+                                respond = 1'b1;
                             end else if (card_state >= ST_TRAN) begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1629,10 +1569,8 @@ module sd_card #(
                         6'd10: begin
                             if (card_state == ST_STBY && d_arg[31:16] == CARD_RCA) begin
                                 ctx_is_r2    <= 1'b1;
-                                ctx_is_r3    <= 1'b0;
                                 ctx_r2_shift <= cid_120;
-                                ctx_cnt      <= NCR_CLOCKS;
-                                ctx_state    <= CTX_NCR;
+                                respond = 1'b1;
                             end else if (card_state >= ST_TRAN) begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1644,17 +1582,8 @@ module sd_card #(
                                     card_state <= ST_TRAN;
                                 else if (card_state == ST_DIS)
                                     card_state <= ST_PRG;
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd7, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end else begin
                                 // Deselect: no response per SD spec
                                 if (card_state == ST_TRAN || card_state == ST_DATA ||
@@ -1678,17 +1607,8 @@ module sd_card #(
 
                         6'd13: begin
                             if (d_arg[31:16] == CARD_RCA && card_state >= ST_STBY) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd13, card_status};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end
                         end
 
@@ -1696,35 +1616,17 @@ module sd_card #(
                             if ((card_state == ST_IDLE && d_arg[31:16] == 16'd0) ||
                                 (card_state >= ST_STBY && d_arg[31:16] == CARD_RCA)) begin
                                 app_cmd          <= 1'b1;
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd55, r1_now | 32'h0000_0020};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end
                         end
 
                         6'd16: begin
                             if (card_state == ST_TRAN) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd16,
                                                      (d_arg == 32'd512) ? r1_now :
                                                                           (r1_now | 32'h2000_0000)};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end else if (card_state >= ST_STBY) begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1750,17 +1652,8 @@ module sd_card #(
                                     hs_pending_switch <= 1'b0;
                                 end
 
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd6, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
 
                                 card_state       <= ST_DATA;
                                 reg_blk_kind     <= RBLK_SWITCH;
@@ -1777,17 +1670,8 @@ module sd_card #(
                             if (card_state == ST_TRAN) begin
                                 cmd23_armed      <= (d_arg != 32'd0);
                                 cmd23_count      <= d_arg;
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd23, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end else if (card_state >= ST_STBY) begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -1797,20 +1681,10 @@ module sd_card #(
                             // CMD17 (single) / CMD18 (multi) READ -> R1 + DAT block(s)
                             if (card_state == ST_TRAN) begin
                                 cmd23_armed      <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
-                                if (d_arg >= {8'd0, eff_sectors}) begin
-                                    err_out_of_range <= 1'b0;
+                                respond = 1'b1; r1_ack = 1'b1;
+                                if (arg_oor) begin
                                     ctx_r48_shift    <= {2'b00, d_cmd, r1_now | 32'h8000_0000};
                                 end else begin
-                                    err_out_of_range <= 1'b0;
                                     ctx_r48_shift    <= {2'b00, d_cmd, r1_now};
                                     card_state       <= ST_DATA;
                                     reg_blk_kind     <= RBLK_NONE;
@@ -1833,25 +1707,12 @@ module sd_card #(
                             // CMD24 (single) / CMD25 (multi) WRITE -> R1 + DAT RX
                             if (card_state == ST_TRAN) begin
                                 cmd23_armed     <= 1'b0;
-                                err_illegal_cmd <= 1'b0;
-                                err_com_crc     <= 1'b0;
-                                err_erase_seq   <= 1'b0;
-                                err_erase_reset <= 1'b0;
-                                ctx_is_r2       <= 1'b0;
-                                ctx_is_r3       <= 1'b0;
-                                ctx_cnt         <= NCR_CLOCKS;
-                                ctx_state       <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                                 if (cfg_readonly) begin
-                                    err_out_of_range <= 1'b0;
-                                    err_wp_violation <= 1'b0;
                                     ctx_r48_shift    <= {2'b00, d_cmd, r1_now | 32'h0400_0000};
-                                end else if (d_arg >= {8'd0, eff_sectors}) begin
-                                    err_out_of_range <= 1'b0;
-                                    err_wp_violation <= 1'b0;
+                                end else if (arg_oor) begin
                                     ctx_r48_shift    <= {2'b00, d_cmd, r1_now | 32'h8000_0000};
                                 end else begin
-                                    err_out_of_range <= 1'b0;
-                                    err_wp_violation <= 1'b0;
                                     ctx_r48_shift    <= {2'b00, d_cmd, r1_now};
                                     card_state       <= ST_RCV;
                                     cur_sector       <= d_arg;
@@ -1873,17 +1734,8 @@ module sd_card #(
                             // CMD12: STOP_TRANSMISSION -> R1b (valid in DATA/RCV/PRG)
                             if (card_state == ST_DATA || card_state == ST_RCV ||
                                 card_state == ST_PRG) begin
-                                err_out_of_range <= 1'b0;
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
                                 ctx_r48_shift    <= {2'b00, 6'd12, r1_now};
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
 
                                 has_block_count  <= 1'b0;
                                 block_count_rem  <= 32'd0;
@@ -1915,17 +1767,8 @@ module sd_card #(
                         6'd32: begin
                             // CMD32: ERASE_WR_BLK_START -> R1
                             if (card_state == ST_TRAN) begin
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                err_out_of_range <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
-                                if (d_arg >= {8'd0, eff_sectors}) begin
+                                respond = 1'b1; r1_ack = 1'b1;
+                                if (arg_oor) begin
                                     erase_start_valid <= 1'b0;
                                     erase_end_valid   <= 1'b0;
                                     ctx_r48_shift     <= {2'b00, 6'd32, card_status | 32'h8000_0000};
@@ -1943,20 +1786,11 @@ module sd_card #(
                         6'd33: begin
                             // CMD33: ERASE_WR_BLK_END -> R1
                             if (card_state == ST_TRAN) begin
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                err_out_of_range <= 1'b0;
-                                ctx_is_r2        <= 1'b0;
-                                ctx_is_r3        <= 1'b0;
-                                ctx_cnt          <= NCR_CLOCKS;
-                                ctx_state        <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                                 if (!erase_start_valid) begin
                                     erase_end_valid <= 1'b0;
                                     ctx_r48_shift   <= {2'b00, 6'd33, card_status | 32'h1000_0000};
-                                end else if (d_arg >= {8'd0, eff_sectors}) begin
+                                end else if (arg_oor) begin
                                     erase_start_valid <= 1'b0;
                                     erase_end_valid   <= 1'b0;
                                     ctx_r48_shift     <= {2'b00, 6'd33, card_status | 32'h8000_0000};
@@ -1973,12 +1807,6 @@ module sd_card #(
                         6'd38: begin
                             // CMD38: ERASE -> R1b
                             if (card_state == ST_TRAN) begin
-                                err_illegal_cmd  <= 1'b0;
-                                err_com_crc      <= 1'b0;
-                                err_wp_violation <= 1'b0;
-                                err_erase_seq    <= 1'b0;
-                                err_erase_reset  <= 1'b0;
-                                err_out_of_range <= 1'b0;
                                 if (cfg_readonly) begin
                                     ctx_r48_shift <= {2'b00, 6'd38, card_status | 32'h0400_0000};
                                 end else if (!erase_start_valid || !erase_end_valid ||
@@ -2001,10 +1829,7 @@ module sd_card #(
                                 end
                                 erase_start_valid <= 1'b0;
                                 erase_end_valid   <= 1'b0;
-                                ctx_is_r2         <= 1'b0;
-                                ctx_is_r3         <= 1'b0;
-                                ctx_cnt           <= NCR_CLOCKS;
-                                ctx_state         <= CTX_NCR;
+                                respond = 1'b1; r1_ack = 1'b1;
                             end else if (card_state >= ST_STBY) begin
                                 err_illegal_cmd <= 1'b1;
                             end
@@ -2017,6 +1842,14 @@ module sd_card #(
                                 err_illegal_cmd <= 1'b1;
                         end
                     endcase
+                end
+                if (respond) begin
+                    ctx_cnt   <= NCR_CLOCKS;
+                    ctx_state <= CTX_NCR;
+                end
+                if (r1_ack) begin
+                    {err_out_of_range, err_illegal_cmd, err_com_crc,
+                     err_wp_violation, err_erase_seq, err_erase_reset} <= 6'd0;
                 end
             end
         end
