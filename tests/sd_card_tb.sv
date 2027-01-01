@@ -39,49 +39,26 @@ module sd_card_tb;
     reg        cfg_fall_launch = 1'b1; // Default Speed tests start with spec timing
 
     // DRAM client model (64-bit bursts; models first 16 sectors = 1024 bursts)
-    wire [1:0]  ram_access_cmd;
-    wire [25:0] ram_access_addr;
-    wire [63:0] ram_write_data;
-    wire        ram_inhibit_refresh;
-    reg         ram_cmd_busy      = 1'b0;
-    reg         ram_access_accept = 1'b0;
-    reg         ram_read_busy     = 1'b0;
-    reg [63:0]  ram_read_buffer   = 64'd0;
+    wire        ram_req, ram_write;
+    wire [23:0] ram_addr;
+    wire [63:0] ram_wdata;
+    reg         ram_rsp_valid = 1'b0;
+    reg [63:0]  ram_rdata     = 64'd0;
     wire        sd_dma_busy;
 
     reg         ram_stall         = 1'b0;
     reg [63:0]  dram [0:1023]; // 16 sectors x 64 bursts
-    reg [3:0]   dram_lat;
-    reg         dram_op_rd;
-    reg [9:0]   dram_idx;
-    reg [63:0]  dram_wdata;
+    reg [3:0]   dram_lat = 4'd0;
+    wire        ram_ready = ram_req && dram_lat == 4'd0 && !ram_stall;
 
     always @(posedge clk) begin
-        ram_access_accept <= 1'b0;
-        if (reset) begin
-            ram_cmd_busy  <= 1'b0;
-            ram_read_busy <= 1'b0;
-            dram_lat      <= 4'd0;
-        end else if (dram_lat != 4'd0) begin
-            if (!ram_stall) begin
-                dram_lat <= dram_lat - 4'd1;
-                if (dram_lat == 4'd1) begin
-                    if (dram_op_rd)
-                        ram_read_buffer <= dram[dram_idx];
-                    else
-                        dram[dram_idx] <= dram_wdata;
-                    ram_cmd_busy  <= 1'b0;
-                    ram_read_busy <= 1'b0;
-                end
-            end
-        end else if (ram_access_cmd != 2'b00 && !ram_cmd_busy && !ram_stall) begin
-            ram_access_accept <= 1'b1;
-            ram_cmd_busy      <= 1'b1;
-            dram_op_rd        <= (ram_access_cmd == 2'b01);
-            ram_read_busy     <= (ram_access_cmd == 2'b01);
-            dram_idx          <= ram_access_addr[11:2];
-            dram_wdata        <= ram_write_data;
-            dram_lat          <= 4'd6;
+        ram_rsp_valid <= 1'b0;
+        if (dram_lat != 4'd0) dram_lat <= dram_lat - 4'd1;
+        if (ram_ready) begin
+            dram_lat      <= 4'd6;
+            ram_rsp_valid <= !ram_write;
+            ram_rdata     <= dram[ram_addr[9:0]];
+            if (ram_write) dram[ram_addr[9:0]] <= ram_wdata;
         end
     end
 
@@ -128,14 +105,13 @@ module sd_card_tb;
         .cfg_readonly(cfg_readonly),
         .cfg_hs_enable(cfg_hs_enable),
         .cfg_fall_launch(cfg_fall_launch),
-        .ram_access_cmd(ram_access_cmd),
-        .ram_access_addr(ram_access_addr),
-        .ram_write_data(ram_write_data),
-        .ram_inhibit_refresh(ram_inhibit_refresh),
-        .ram_cmd_busy(ram_cmd_busy),
-        .ram_access_accept(ram_access_accept),
-        .ram_read_busy(ram_read_busy),
-        .ram_read_buffer(ram_read_buffer),
+        .ram_req(ram_req),
+        .ram_write(ram_write),
+        .ram_addr(ram_addr),
+        .ram_wdata(ram_wdata),
+        .ram_ready(ram_ready),
+        .ram_rsp_valid(ram_rsp_valid),
+        .ram_rdata(ram_rdata),
         .sd_dma_busy(sd_dma_busy),
         .sd_clk(sd_clk),
         .sd_cmd_in(sd_cmd_bus),

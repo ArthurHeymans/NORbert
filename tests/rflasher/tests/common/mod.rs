@@ -1,6 +1,6 @@
 //! Chip configuration shared by the bridge tests.
 
-use norbert_rflasher_integration::{RtlMaster, hex};
+use norbert_rflasher_integration::*;
 use rflasher_chips::{ChipDatabase, Features, FlashChip, Unlock, WriteGranularity};
 use rflasher_core::chip::ChipIdentity;
 use rflasher_core::flash::{FlashContext, SpiFlashDevice};
@@ -19,7 +19,7 @@ pub fn chip(name: &str) -> FlashChip {
 // framing and exact catalog geometry matter; every profile starts unprotected.
 pub fn profile(chip: &FlashChip) -> [u8; 128] {
     assert!(chip.total_size.is_power_of_two());
-    assert!((128..=64 * 1024 * 1024).contains(&chip.total_size));
+    assert!((256..=128 * 1024 * 1024).contains(&chip.total_size));
     assert!(chip.page_size.is_power_of_two() && chip.page_size <= 256);
     let mut p = [0; 128];
     p[0] = 2;
@@ -113,51 +113,105 @@ pub fn profile(chip: &FlashChip) -> [u8; 128] {
     p
 }
 
+/// A chip as the host tool configures it. The tool's own test keeps
+/// `nor_configs.txt` equal to what it compiles; here it must also agree with
+/// the independent encoder.
 pub fn configured(name: &str) -> SpiFlashDevice<RtlMaster> {
     let chip = chip(name);
-    let independent = profile(&chip);
-    // Optional end-to-end path: compare independent geometry/framing, then
-    // actually configure RTL with the production builder's packet.
-    let p = if let Ok(dir) = std::env::var("NORBERT_PROFILE_FIXTURES") {
-        let actual: [u8; 128] = std::fs::read(format!("{dir}/{name}.bin"))
-            .expect("format2 host-generated profile fixture")
-            .try_into()
-            .expect("128-byte profile");
-        for i in [0, 1, 2, 7, 24, 27, 28].into_iter().chain(32..128) {
-            assert_eq!(actual[i], independent[i], "host fixture {name} byte {i}");
+    let actual: Vec<u64> = include_str!("../../nor_configs.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .expect("host-compiled configuration")
+        .split(' ')
+        .map(|word| u64::from_str_radix(word, 16).unwrap())
+        .collect();
+    let expected = config_words(&chip, &profile(&chip), &[]);
+    assert_eq!(actual.len(), expected.len());
+    let hints = TABLES + 1..TABLES + 5;
+    for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+        if i == TABLES {
+            // 4-byte capability is the tool's choice.
+            assert_eq!(actual & !(1 << 24), *expected, "{name} identity");
+        } else if !hints.contains(&i) {
+            assert_eq!(actual, expected, "{name} word {i}");
         }
-        assert_eq!(actual[11] & 0x58, independent[11], "program/ID framing");
-        assert_eq!(&actual[16..24], &UID, "requested production UID");
-        actual
-    } else {
-        independent
+    }
+    let bytes = |words: &[u64]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let (a, e) = (bytes(&actual[hints.clone()]), bytes(&expected[hints]));
+    for i in [0, 1, 2, 7, 27, 28].into_iter().chain(16..24) {
+        assert_eq!(a[i], e[i], "{name} hint {i}");
+    }
+    // The tool pins another catalog revision, which may list fewer opcodes.
+    assert!(a[24] & !e[24] == 0, "{name} chip erase");
+    assert_eq!(a[11] & 0x58, e[11], "{name} program/ID framing");
+    configured_words(chip, &actual, a[2] | a[7])
+}
+
+/// Words from `REG_ERASE`, before those from `REG_NOR_CHIP`.
+const TABLES: usize = 48;
+
+/// Compile a profile to register words, independently of the host tool.
+fn config_words(chip: &FlashChip, p: &[u8; 128], sfdp: &[u8]) -> Vec<u64> {
+    let mut tables = [u64::MAX; TABLES];
+    tables[..32].fill(0);
+    let mut ops = 0;
+    let mut commit = 1 << 12;
+    for d in 0..4 {
+        let descriptor = &p[32 + 24 * d..][..24];
+        ops |= (u64::from(descriptor[0]) | u64::from(descriptor[1]) << 8) << (16 * d);
+        commit |= u64::from(descriptor[2]) << (3 * d);
+        let mut end = 0;
+        for r in 0..usize::from(descriptor[2]) {
+            let record = &descriptor[4 + 4 * r..][..4];
+            let size = 1u64 << record[0];
+            let count = u32::from_le_bytes([record[1], record[2], record[3], 0]);
+            end += size * u64::from(count);
+            tables[8 * d + r] = end << 24 | (size / 8 - 1);
+        }
+    }
+    let mut table = [0xff; 128];
+    table[..sfdp.len()].copy_from_slice(sfdp);
+    let words = |bytes: &[u8]| -> Vec<u64> {
+        bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
+            .collect()
     };
-    configured_profile(chip, &p)
+    tables[32..].copy_from_slice(&words(&table));
+    let [high, low] = chip.jedec_device.to_be_bytes();
+    let id = u32::from_le_bytes([chip.jedec_manufacturer, high, low, 0]);
+    let mut config = tables.to_vec();
+    config.push(u64::from(id) | u64::from(chip.total_size / 8 - 1) << 32);
+    config.extend(words(&p[..32]));
+    config.extend([ops, commit]);
+    config
+}
+
+/// Load a chip the way a host does: tables first, then the registers whose
+/// last word commits them.
+fn load_words(master: &mut RtlMaster, config: &[u64]) {
+    let (tables, registers) = config.split_at(TABLES);
+    assert!(master.bus_write(REG_BASE + REG_ERASE, tables));
+    assert!(master.bus_write(REG_BASE + REG_NOR_CHIP, registers));
+}
+
+pub fn load_config(master: &mut RtlMaster, chip: &FlashChip, p: &[u8; 128], sfdp: &[u8]) {
+    load_words(master, &config_words(chip, p, sfdp));
 }
 
 pub fn configured_profile(chip: FlashChip, p: &[u8; 128]) -> SpiFlashDevice<RtlMaster> {
+    let config = config_words(&chip, p, &[]);
+    configured_words(chip, &config, p[2] | p[7])
+}
+
+fn configured_words(chip: FlashChip, config: &[u64], protection: u8) -> SpiFlashDevice<RtlMaster> {
     let mut master = RtlMaster::new();
-    assert_eq!(master.host(&[0x30]), [10]);
-    assert_eq!(master.host(&[0x35]), [1]);
-    let bursts = chip.total_size / 8 - 1;
-    assert_eq!(
-        master.host(&[
-            0x33,
-            chip.jedec_manufacturer,
-            (chip.jedec_device >> 8) as u8,
-            chip.jedec_device as u8,
-            0,
-            (bursts >> 16) as u8,
-            (bursts >> 8) as u8,
-            bursts as u8,
-            0,
-        ]),
-        [1]
-    );
-    let mut config = vec![0x3c];
-    config.extend(p);
-    assert_eq!(master.host(&config), [1], "CHIPPROFILE {}", hex(p));
-    assert_eq!(master.host(&[0x34]), [1]);
+    assert_eq!(master.register(REG_ID), 0x4e4f_5262_0040_000b);
+    master.stop();
+    load_words(&mut master, config);
+    assert!(master.start());
     assert_eq!(
         master.raw(&[0x9f], 3),
         [
@@ -167,7 +221,7 @@ pub fn configured_profile(chip: FlashChip, p: &[u8; 128]) -> SpiFlashDevice<RtlM
         ]
     );
     assert_eq!(
-        master.raw(&[0x05], 1)[0] & (p[2] | p[7] | 0x83),
+        master.raw(&[0x05], 1)[0] & (protection | 0x83),
         0,
         "initially idle and unprotected (informational WP# may be set)"
     );

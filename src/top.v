@@ -11,8 +11,8 @@
  *   PMOD 3:        FT245 D[7:0] = H5 H8 G7 F5 H7 G8 G5 J5
  * (FT2232H Channel A in async 245 FIFO mode, EEPROM set to "245 FIFO".)
  *
- * Emulated flash chip is configured at runtime via the serial
- * CHIPCONFIG command (defaults to Winbond W25Q64FV 8MB).
+ * The host configures the emulated flash chip at runtime (default: Winbond
+ * W25Q64FV, 8MB).
  */
 `default_nettype none
 
@@ -255,7 +255,7 @@ module top(
     wire [23:0] cfg_jedec_id;
     wire cfg_4byte;
     wire [23:0] cfg_chip_erase_bursts;
-    wire [459:0] cfg_profile;
+    wire [331:0] cfg_profile;
     wire cfg_erase_wren;
     wire [4:0] cfg_erase_waddr;
     wire [51:0] cfg_erase_wdata;
@@ -304,7 +304,6 @@ module top(
         .ram_read_valid_b(sdram_read_valid_b),
         .ram_read_beats_a(sdram_read_beats_a),
         .ram_read_beats_b(sdram_read_beats_b),
-        .ram_read_busy(sdram_read_busy),
         .prefetch_underrun(prefetch_underrun),
         .prefetch_thin(prefetch_thin),
         
@@ -407,7 +406,6 @@ module top(
     
     wire [1:0] sdram_access_cmd;
     wire [25:0] sdram_access_addr;   // 26-bit for serial path (25K uses [24:0])
-    wire sdram_inhibit_refresh;
     wire sdram_cmd_busy;
     wire sdram_access_accept;
     
@@ -452,7 +450,7 @@ module top(
         // Serial path control
         .access_cmd(sdram_access_cmd),
         .access_addr(sdram_access_addr[24:0]),
-        .inhibit_refresh(sdram_inhibit_refresh),
+        .inhibit_refresh(1'b0),
         .cmd_busy(sdram_cmd_busy),
         .access_accept(sdram_access_accept),
         
@@ -526,11 +524,8 @@ module top(
     // -----------------------------------------------------------
     // Logger Module
     //
-    // The logger captures SPI transaction events into its internal 512-
-    // byte ring FIFO.  Glue drains the FIFO on CMD_LOGPOLL requests from
-    // the host, so logging never commandeers the UART or FT245 TX path
-    // and coexists cleanly with any other protocol traffic on either
-    // transport (no active-port mux is needed).
+    // The logger captures SPI transaction events in its own ring; the host
+    // reads it through the register bus.
     // -----------------------------------------------------------
 
     wire log_active;
@@ -538,9 +533,8 @@ module top(
     wire [1:0] trap_notify_index;
     wire [23:0] trap_notify_addr;
 
-    wire log_fifo_data_available;
-    wire [7:0] log_fifo_read_data;
-    wire log_fifo_read_strobe;
+    wire [35:0] log_record;
+    wire log_pop;
 
     logger logger_i(
         .clk(clk),
@@ -565,9 +559,8 @@ module top(
         .sd_log_cmd_idx(6'd0),
         .sd_log_cmd_arg(32'd0),
 
-        .out_data_available(log_fifo_data_available),
-        .out_read_data(log_fifo_read_data),
-        .out_read_strobe(log_fifo_read_strobe)
+        .out_record(log_record),
+        .out_pop(log_pop)
     );
     
     // -----------------------------------------------------------
@@ -606,8 +599,6 @@ module top(
     // Glue Logic
     // -----------------------------------------------------------
     
-    wire [7:0] led_out;
-    
     glue glue_i(
         .clk(clk),
         .reset(reset),
@@ -633,7 +624,6 @@ module top(
         
         .sdram_access_cmd(sdram_access_cmd),
         .sdram_access_addr(sdram_access_addr),
-        .sdram_inhibit_refresh(sdram_inhibit_refresh),
         .sdram_cmd_busy(sdram_cmd_busy),
         .sdram_access_accept(sdram_access_accept),
         
@@ -672,11 +662,8 @@ module top(
 
         .log_active(log_active),
 
-        // Logger FIFO read interface (drained on CMD_LOGPOLL)
-        .log_fifo_data_available(log_fifo_data_available),
-        .log_fifo_read_data(log_fifo_read_data),
-        .log_fifo_read_strobe(log_fifo_read_strobe),
-
+        .log_record(log_record),
+        .log_pop(log_pop),
 
         .log_addr_valid_sync(log_addr_valid_pulse_sys),
         .log_addr_sync(log_addr_out[23:0]),
@@ -700,16 +687,17 @@ module top(
         .cfg_sd_hs_enable(),
         .cfg_sd_fall_launch(),
         .sd_dma_busy(1'b0),
-        .sd_ram_cmd(2'b00),
-        .sd_ram_addr(26'd0),
-        .sd_ram_data(64'd0),
-        .sd_ram_inhibit(1'b0),
-        .sd_ram_accept(),
-
-        .led(led_out)
+        .sd_ram_req(1'b0),
+        .sd_ram_write(1'b0),
+        .sd_ram_addr(24'd0),
+        .sd_ram_wdata(64'd0),
+        .sd_ram_ready(),
+        .sd_ram_rsp_valid()
     );
     
-    // Single LED on Tang Primer 25K (active low)
-    assign led = ~led_out[0];
+    // Heartbeat on the single LED (active low)
+    reg [25:0] heartbeat = 0;
+    always @(posedge clk) heartbeat <= heartbeat + 1'b1;
+    assign led = ~heartbeat[25];
 
 endmodule

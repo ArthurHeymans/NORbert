@@ -67,13 +67,41 @@ module toctou_tb;
         repeat (10) @(negedge clk);
     endtask
 
-    // Align an address event with the parser consuming a final host byte.
-    task host_collision_byte(input [7:0] b);
-        @(negedge clk); host_data = b; host_strobe = 1;
-        @(negedge clk); host_strobe = 0; injected_addr_event = 1;
-        @(negedge clk); injected_addr_event = 0;
-        repeat (3) @(negedge clk);
+    wire host_tx_strobe = dut.uart_txd_strobe;
+    wire [7:0] host_tx_data = dut.uart_txd;
+    `include "host_bus.svh"
+
+    // Clear every triggered flag with one address event injected `lead`
+    // clocks after the last byte. Whatever stage its comparison is in, an
+    // event at or before the write is undone and a later one counts.
+    task automatic clear_collision(input [63:0] ctl, input integer lead);
+        bit event_first, refused;
+        host_header(BUS_WRITE, REG_BASE + 32'(REG_TRAP_CTL), 1);
+        for (integer i = 0; i < 7; i++) host_byte(ctl[i*8 +: 8]);
+        fork
+            host_byte(ctl[63:56]);
+            begin
+                repeat (lead) @(negedge clk);
+                injected_addr_event = 1;
+                @(negedge clk); injected_addr_event = 0;
+            end
+            begin
+                event_first = 0;
+                @(posedge clk);
+                while (!dut.glue_i.trap_ctl_write) begin
+                    event_first |= injected_addr_event;
+                    @(posedge clk);
+                end
+                event_first |= injected_addr_event;
+            end
+        join
+        host_status(refused);
+        if ((dut.glue_i.toctou_i.triggered == 0) !== event_first)
+            $fatal(1, "lead %0d: triggered %b, event first %b", lead,
+                   dut.glue_i.toctou_i.triggered, event_first);
+        if (event_first) collisions++;
     endtask
+    integer collisions = 0;
 
     task automatic delay_initial_read(input integer cycles);
         @(posedge dut.sdram_i.spi_activate_done);
@@ -82,16 +110,14 @@ module toctou_tb;
         release dut.sdram_i.spi_cmd_read_buf;
     endtask
 
-    task host_address(input [23:0] a);
-        host_byte(a[23:16]); host_byte(a[15:8]); host_byte(a[7:0]);
-    endtask
-
     task set_trap(input [1:0] index, input [23:0] start,
                   input [23:0] mask, input [23:0] replacement);
-        host_byte(8'h39); host_byte(1); host_byte({6'b0, index});
-        host_address(start); host_address(mask); host_address(replacement);
-        host_byte(8'h39); host_byte(2); host_byte({6'b0, index});
+        reg_write(REG_TRAPS + 8'(index * 2), {16'b0, mask, start});
+        reg_write(REG_TRAPS + 8'(index * 2) + 8'd1, 64'(replacement));
+        reg_write(REG_TRAP_CTL, 64'b1 << index);
     endtask
+
+    task reset_traps; reg_write(REG_TRAP_CTL, 64'hff0); endtask
 
     /* verilator lint_off ZERODLY */
     task spi_byte(input [7:0] b);
@@ -133,7 +159,7 @@ module toctou_tb;
         #35; cs = 1; #70;
         wait_not_busy;
         repeat (20) @(negedge clk);
-        if (dut.glue_i.trap_triggered !== 0)
+        if (dut.glue_i.toctou_i.triggered !== 0)
             $fatal(1, "SFDP/program/erase address counted as a trap access");
     endtask
 
@@ -164,7 +190,7 @@ module toctou_tb;
         if (opcode == 8'heb)
             repeat (6) begin #(half); sck = 1; #(half); sck = 0; end
         repeat (10) spi_byte(0); // Forty quad or ten single data bytes
-        if (dut.glue_i.trap_triggered !== triggered || dut.redirect_active !== redirect ||
+        if (dut.glue_i.toctou_i.triggered !== triggered || dut.redirect_active !== redirect ||
             notifications != (redirect ? 1 : 0) || accepted_reads < 2)
             $fatal(1, "Wrong trap/redirect state for address %h", a);
         #35; cs = 1;
@@ -180,12 +206,12 @@ module toctou_tb;
         force dut.uart_rxd = host_data;
         wait (!dut.reset);
         repeat (300) @(negedge clk);
-        host_byte(8'h33); host_byte(8'hef); host_byte(8'h40); host_byte(8'h17);
-        host_byte(1); host_address(24'h7fffff); host_byte(0); // Enable 0x13
+        reg_write(REG_NOR_CHIP, {8'b0, 24'h7fffff, 7'b0, 1'b1, 24'h1740ef}); // Enable 0x13
+        reg_write(REG_NOR_COMMIT, 0);
         // Non-contiguous mask, ignored start bits, and overlapping entries.
         set_trap(0, 24'h0010ff, 24'h00f0f0, 24'h003080);
         set_trap(1, 24'h0010a5, 24'h00f000, 24'h002000);
-        host_byte(8'h34);
+        reg_write(REG_RUN, 1);
         wait (!dut.spi_reset_effective);
         non_read_accesses(24'h0015f0);
         read_flash(24'h002000, 4'b0000, 0, 0, 0, 0); // Non-match first
@@ -226,11 +252,11 @@ module toctou_tb;
         if (dut.redirect_active) $fatal(1, "Late pending trap leaked past CS");
         read_flash(24'h002000, 4'b0011, 0, 0, 0, 0);
 
-        host_byte(8'h39); host_byte(5); // Reset/disarm all
+        reset_traps;
         set_trap(2, 24'hffffff, 24'h000000, 24'h005000);
         read_flash(24'h123456, 4'b0100, 0, 0, 0, 0);
         read_flash(24'h654320, 4'b0100, 1, 2, 0, 24'h005000);
-        host_byte(8'h39); host_byte(5);
+        reset_traps;
         set_trap(3, 24'h001234, 24'hffffff, 24'h006000);
         read_flash(24'h001235, 4'b0000, 0, 0, 0, 0);
         read_flash(24'h001234, 4'b1000, 0, 0, 0, 0);
@@ -240,7 +266,7 @@ module toctou_tb;
         // the trap can finish between ACTIVATE and READ (refresh can no
         // longer open that gap: it is inhibited from the opcode on).
         // The first burst must stay original (both row AND column).
-        host_byte(8'h39); host_byte(5);
+        reset_traps;
         set_trap(0, 24'h001238, 24'hfffff8, 24'h007458);
         read_flash(24'h001238, 4'b0001, 0, 0, 0, 0, 8'heb);
         delayed_initial_reads = 0;
@@ -255,11 +281,11 @@ module toctou_tb;
         // interface: a pending comparison cannot undo a concurrent reset.
         force dut.glue_i.log_addr_sync = 24'h001238;
         force dut.glue_i.log_addr_valid_sync = injected_addr_event;
-        host_byte(8'h39); host_collision_byte(5); // RESET_ALL
-        if (dut.glue_i.trap_triggered != 0) $fatal(1, "Pending comparison undid RESET_ALL");
-        host_byte(8'h39); host_byte(2); host_byte(0); // ARM entry 0 again
-        host_byte(8'h39); host_byte(4); host_collision_byte(0); // RESET entry 0
-        if (dut.glue_i.trap_triggered != 0) $fatal(1, "Pending comparison undid RESET");
+        for (integer lead = 0; lead < 12; lead++) begin
+            reg_write(REG_TRAP_CTL, 64'hf01); // Armed, not triggered
+            clear_collision(64'hf00, lead);
+        end
+        if (collisions < 2 || collisions > 10) $fatal(1, "collision sweep missed the write");
         release dut.glue_i.log_addr_sync;
         release dut.glue_i.log_addr_valid_sync;
         $display("PASS TOCTOU: address CDC, masks, priority, single/quad requests, refresh overlap and CS cleanup");

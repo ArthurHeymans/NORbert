@@ -6,7 +6,7 @@
 //     register/status block generators.  Every pin is sampled and driven by
 //     registers that the board constraints place next to its pad.
 //   - clk (sys_clk) domain: 64-bit burst DRAM DMA engine (reads, writes,
-//     and sector erase) connected to sdram_client_mux, decoupled from sd_clk
+//     and sector erase) connected to dram_arb, decoupled from sd_clk
 //     by two 2 x 512 B (1 KiB) dual-clock simple dual-port BSRAMs.
 //
 // Supported at 3.3 V (Default Speed 25 MHz & High Speed 50 MHz):
@@ -35,15 +35,14 @@ module sd_card #(
     input  wire        cfg_hs_enable,      // 1 -> allow CMD6 High Speed (50 MHz)
     input  wire        cfg_fall_launch,    // 1 -> Default Speed drives on the falling edge
 
-    // System-domain DRAM client interface (to sdram_client_mux)
-    output reg  [1:0]  ram_access_cmd,     // 00=nop, 01=read, 10=write
-    output reg  [25:0] ram_access_addr,    // {burst_addr[23:0], 2'b00}
-    output reg  [63:0] ram_write_data,
-    output wire        ram_inhibit_refresh,
-    input  wire        ram_cmd_busy,
-    input  wire        ram_access_accept,
-    input  wire        ram_read_busy,
-    input  wire [63:0] ram_read_buffer,
+    // System-domain DRAM client interface (to dram_arb)
+    output reg         ram_req,            // Holds until ram_ready
+    output reg         ram_write,
+    output reg  [23:0] ram_addr,           // 8-byte bursts
+    output reg  [63:0] ram_wdata,
+    input  wire        ram_ready,
+    input  wire        ram_rsp_valid,      // ram_rdata answers the last read
+    input  wire [63:0] ram_rdata,
     output wire        sd_dma_busy,        // 1 while DMA owns DRAM or draining STOP
 
     // SD bus pins (sd_clk domain)
@@ -63,9 +62,6 @@ module sd_card #(
     output reg  [5:0]  log_cmd_idx,
     output reg  [31:0] log_cmd_arg
 );
-    // SD never inhibits DRAM refresh: ping-pong BSRAM absorbs refresh pauses.
-    assign ram_inhibit_refresh = 1'b0;
-
     // Effective capacity in 512-byte sectors: clamped to [1024, DEFAULT_SECTORS]
     // and aligned down to 1024-sector (512 KiB) CSD v2.0 granularity so CSD
     // and bounds checks always agree and sector[17:0] never aliases DRAM.
@@ -2071,7 +2067,7 @@ module sd_card #(
     assign dma_in_progress = (dma_state != DMA_IDLE);
 
     // 512-byte sector -> 64 x 8-byte burst address (up to 128 MiB = 262,144 sectors)
-    wire [25:0] dma_cur_access_addr = {dma_sector[17:0], dma_burst_idx, 2'b00};
+    wire [23:0] dma_cur_addr = {dma_sector[17:0], dma_burst_idx};
 
     always @(posedge clk) begin
         if (reset) begin
@@ -2082,9 +2078,10 @@ module sd_card #(
             dma_burst_idx   <= 6'd0;
             dma_byte_sub    <= 3'd0;
             dma_burst_buf   <= 64'd0;
-            ram_access_cmd  <= 2'b00;
-            ram_access_addr <= 26'd0;
-            ram_write_data  <= 64'd0;
+            ram_req         <= 1'b0;
+            ram_write       <= 1'b0;
+            ram_addr        <= 24'd0;
+            ram_wdata       <= 64'd0;
             dma_mem_we      <= 1'b0;
             dma_mem_addr    <= 10'd0;
             dma_mem_wdata   <= 8'd0;
@@ -2092,8 +2089,8 @@ module sd_card #(
             erase_ack_tog   <= 1'b0;
         end else begin
             dma_mem_we <= 1'b0;
-            if (ram_access_accept)
-                ram_access_cmd <= 2'b00;
+            if (ram_ready)
+                ram_req <= 1'b0;
 
             case (dma_state)
                 DMA_IDLE: begin
@@ -2135,23 +2132,21 @@ module sd_card #(
                         dma_sector     <= erase_start_sector;
                         dma_erase_end  <= erase_end_sector;
                         dma_burst_idx  <= 6'd0;
-                        ram_write_data <= 64'd0;
                         dma_state      <= DMA_ERASE_ISSUE;
                     end
                 end
 
                 // --- DRAM READ -> rd_buf_mem ---
                 DMA_RD_ISSUE: begin
-                    if (ram_access_cmd == 2'b00 && !ram_cmd_busy && !ram_read_busy) begin
-                        ram_access_cmd  <= 2'b01; // READ
-                        ram_access_addr <= dma_cur_access_addr;
-                        dma_state       <= DMA_RD_WAIT;
-                    end
+                    ram_req   <= 1'b1;
+                    ram_write <= 1'b0;
+                    ram_addr  <= dma_cur_addr;
+                    dma_state <= DMA_RD_WAIT;
                 end
 
                 DMA_RD_WAIT: begin
-                    if (ram_access_cmd == 2'b00 && !ram_cmd_busy && !ram_read_busy) begin
-                        dma_burst_buf <= ram_read_buffer;
+                    if (ram_rsp_valid) begin
+                        dma_burst_buf <= ram_rdata;
                         dma_byte_sub  <= 3'd0;
                         dma_state     <= DMA_RD_STORE;
                     end
@@ -2185,8 +2180,8 @@ module sd_card #(
                 DMA_WR_PACK: begin
                     dma_burst_buf <= {dma_mem_rdata, dma_burst_buf[63:8]};
                     if (dma_byte_sub == 3'd7) begin
-                        ram_write_data <= {dma_mem_rdata, dma_burst_buf[63:8]};
-                        dma_state      <= DMA_WR_ISSUE;
+                        ram_wdata <= {dma_mem_rdata, dma_burst_buf[63:8]};
+                        dma_state <= DMA_WR_ISSUE;
                     end else begin
                         dma_byte_sub <= dma_byte_sub + 3'd1;
                         dma_mem_addr <= {dma_slot, dma_burst_idx, dma_byte_sub + 3'd2};
@@ -2194,15 +2189,14 @@ module sd_card #(
                 end
 
                 DMA_WR_ISSUE: begin
-                    if (ram_access_cmd == 2'b00 && !ram_cmd_busy && !ram_read_busy) begin
-                        ram_access_cmd  <= 2'b10; // WRITE
-                        ram_access_addr <= dma_cur_access_addr;
-                        dma_state       <= DMA_WR_WAIT;
-                    end
+                    ram_req   <= 1'b1;
+                    ram_write <= 1'b1;
+                    ram_addr  <= dma_cur_addr;
+                    dma_state <= DMA_WR_WAIT;
                 end
 
                 DMA_WR_WAIT: begin
-                    if (ram_access_cmd == 2'b00 && !ram_cmd_busy) begin
+                    if (ram_ready) begin
                         if (dma_burst_idx == 6'd63) begin
                             slot_ack_tog[dma_slot] <= ~slot_ack_tog[dma_slot];
                             dma_state              <= DMA_IDLE;
@@ -2216,16 +2210,15 @@ module sd_card #(
 
                 // --- SECTOR ERASE (WRITE ZEROS) ---
                 DMA_ERASE_ISSUE: begin
-                    if (ram_access_cmd == 2'b00 && !ram_cmd_busy && !ram_read_busy) begin
-                        ram_access_cmd  <= 2'b10; // WRITE 0
-                        ram_access_addr <= dma_cur_access_addr;
-                        ram_write_data  <= 64'd0;
-                        dma_state       <= DMA_ERASE_WAIT;
-                    end
+                    ram_req   <= 1'b1;
+                    ram_write <= 1'b1;
+                    ram_addr  <= dma_cur_addr;
+                    ram_wdata <= 64'd0;
+                    dma_state <= DMA_ERASE_WAIT;
                 end
 
                 DMA_ERASE_WAIT: begin
-                    if (ram_access_cmd == 2'b00 && !ram_cmd_busy) begin
+                    if (ram_ready) begin
                         if (dma_burst_idx == 6'd63) begin
                             if (dma_sector == dma_erase_end) begin
                                 erase_ack_tog <= ~erase_ack_tog;

@@ -1,70 +1,75 @@
-// Host serial protocol shared by the UART and FT245 transports: command
-// opcodes, TOCTOU sub-commands and the CMD_LOGPOLL framing and packet
-// types. Included inside glue.v and logger.v.
+// Host bus protocol: framing, register map and log records. Included inside
+// the modules that implement them.
 //
 // tool/src/rtl_sync.rs parses this file and checks tool/src/protocol.rs
 // against it, so `cargo test` fails if the two drift apart.
+//
+// Every transfer is made of 64-bit little-endian words. A request starts with
+// a header word:
+//
+//   [7:0]   BUS_READ or BUS_WRITE; anything else here is skipped as line noise
+//   [15:8]  tag, echoed in the status word
+//   [31:16] length in words, not zero
+//   [63:32] address in words; increments by one per word
+//
+// followed by the data words of a write. The reply is the data words of a
+// read followed by one status word: BUS_STATUS, tag, and the error flag in
+// bit 16. An error means at least one word was refused; refused reads return
+// zero.
+//
+// Addresses below REG_BASE are DRAM bursts. They are refused unless emulation
+// is stopped and drained.
 
-localparam VERSION = 8'h0A;  // Version 10: 4-bit native SD card emulation
+localparam VERSION = 8'h0B;  // Version 11: framed register/memory bus
 
 localparam
-    CMD_NOP          = 8'h00,
-    CMD_VERSION      = 8'h30,
-    CMD_RAMREAD      = 8'h31,
-    CMD_RAMWRITE     = 8'h32,
-    CMD_CHIPCONFIG   = 8'h33,
-    CMD_START        = 8'h34,  // Enable emulation (NOR or SD)
-    CMD_STOP         = 8'h35,  // Disable emulation
-    CMD_STATUS       = 8'h36,  // Query running state
-    CMD_HOLDCTL      = 8'h37,  // Assert/release target flash #HOLD
-    CMD_LOGCTL       = 8'h38,  // Enable/disable bus logging capture
-    CMD_TOCTOU       = 8'h39,  // TOCTOU trap management
-    CMD_LOGPOLL      = 8'h3A,  // Drain logger ring FIFO
-    CMD_PREFETCH     = 8'h3B,  // Read and clear the SDRAM prefetch fault flags
-    CMD_CHIPPROFILE  = 8'h3C,  // 128-byte behavior profile; only while stopped
-    CMD_MODE         = 8'h3D,  // Query/select emulation mode (0xFF=query, 0=NOR, 1=SD)
-    CMD_SDCONFIG     = 8'h3E;  // 4-byte SD config: sectors[23:0] BE + flags (ro, hs, fall_launch)
+    BUS_READ   = 8'hB0,
+    BUS_WRITE  = 8'hB1,
+    BUS_STATUS = 8'hB2;
 
-// Emulation modes (CMD_MODE argument & internal selector)
+localparam REG_BASE = 32'h10000000;
+
+// Registers, as offsets from REG_BASE. "Stopped" registers refuse writes
+// unless emulation is stopped and drained.
 localparam
-    MODE_NOR         = 8'h00,
-    MODE_SD          = 8'h01,
-    MODE_QUERY       = 8'hFF;
+    REG_ID         = 8'h00,  // RO [63:32] ID_MAGIC, [31:16] DRAM MiB, [8] SD support, [7:0] VERSION
+    REG_STATUS     = 8'h01,  // RO see STATUS_*
+    REG_RUN        = 8'h02,  // [0] run emulation; refused while draining or NOR is unconfigured
+    REG_HOLD       = 8'h03,  // [0] assert the target flash's #HOLD
+    REG_LOG_ENABLE = 8'h04,  // [0] capture activity
+    REG_FAULTS     = 8'h05,  // RO prefetch faults, see FAULT_*; cleared by the read
+    REG_MODE       = 8'h06,  // Stopped. [0] 0 = SPI NOR, 1 = SD card
+    REG_SD_CONFIG  = 8'h07,  // Stopped. [23:0] sectors (0 = all), [24] read-only, [25] high speed, [26] falling launch
+    REG_TRAP_CTL   = 8'h08,  // [3:0] arm, [7:4] disarm, [11:8] clear triggered
+    REG_NOR_CHIP   = 8'h09,  // Stopped. [23:0] JEDEC ID, [24] 4-byte, [55:32] capacity in bursts - 1
+    REG_NOR_HINTS  = 8'h0A,  // Stopped. Four words: profile bytes 0-31
+    REG_NOR_OPS    = 8'h0E,  // Stopped. Erase opcodes, {native, plain} per descriptor
+    REG_NOR_COMMIT = 8'h0F,  // Stopped. [11:0] regions per descriptor, [12] profile valid; writing it completes a configuration
+    REG_TRAPS      = 8'h10,  // Two words per trap: [23:0] start and [47:24] mask, then [23:0] replacement; the second commits both
+    REG_ERASE      = 8'h20,  // Stopped. 32 rows {[51:24] region end, [23:0] burst mask}, eight per descriptor
+    REG_SFDP       = 8'h40,  // Stopped. 16 words
+    REG_LOG        = 8'h80;  // RO 128-word window; every word read pops one log record, 0 = empty
 
-// CMD_MODE reply bytes (non-zero, non-0xFF so read_ack never skips them)
+localparam ID_MAGIC = 32'h4E4F5262;  // "NORb"
+
+// REG_STATUS bits
 localparam
-    MODE_REPLY_NOR    = 8'h01,
-    MODE_REPLY_SD     = 8'h02,
-    MODE_REPLY_REJECT = 8'h03;
+    STATUS_RUNNING    = 0,  // The target is being served
+    STATUS_BUSY       = 1,  // Not stopped, or stopped with accepted work still draining
+    STATUS_CONFIGURED = 2,  // No NOR configuration is half written
+    STATUS_MODE_SD    = 3;
 
-// CMD_PREFETCH reply byte. The FPGA keeps both flags set until a host read
-// reports and clears them, so a fault hit during a long read is still
-// visible once the transaction has ended.
+// REG_FAULTS bits
 localparam
-    PREFETCH_UNDERRUN = 8'h01,  // An output sample used an unready SDRAM beat
-    PREFETCH_THIN     = 8'h02,  // The next burst had not landed when needed
-    PREFETCH_VALID    = 8'h80;  // Always set: a clean reply must not be 0x00 noise
+    FAULT_UNDERRUN = 0,  // An output sample used an unready SDRAM beat
+    FAULT_THIN     = 1;  // The next burst had not landed when needed
 
-// CMD_TOCTOU sub-commands
+// Log records: [35:32] type, [31:0] payload
 localparam
-    TOCTOU_SET       = 8'h01,
-    TOCTOU_ARM       = 8'h02,
-    TOCTOU_DISARM    = 8'h03,
-    TOCTOU_RESET     = 8'h04,
-    TOCTOU_RESET_ALL = 8'h05;
-
-// Terminator byte appended to every CMD_LOGPOLL response.  Log data
-// bytes equal to the terminator or escape byte are byte-stuffed as
-// 0xA5 0x00 (for 0xA0) or 0xA5 0x05 (for 0xA5), so the terminator is
-// unambiguous even when raw packet payloads contain 0xA0.
-localparam LOG_POLL_TERMINATOR = 8'hA0;
-localparam LOG_POLL_ESCAPE     = 8'hA5;
-
-// Log packet types written by logger.v (payload lengths in bytes)
-localparam
-    LOG_PKT_CMD      = 8'hA1,  // opcode (1)
-    LOG_PKT_ADDR     = 8'hA2,  // address (4)
-    LOG_PKT_END      = 8'hA3,  // byte count (3)
-    LOG_PKT_TRAP     = 8'hA4,  // trap index, address (3), pad (1)
-    LOG_PKT_LOST     = 8'hA6,  // dropped event count (2), saturated at 65535
-    LOG_PKT_SD_CMD   = 8'hA7;  // {is_acmd, crc_err, cmd_idx[5:0]} (1), arg (4)
+    LOG_CMD    = 4'h1,  // SPI opcode
+    LOG_ADDR   = 4'h2,  // SPI address
+    LOG_END    = 4'h3,  // Bytes read in the transaction
+    LOG_TRAP   = 4'h4,  // [25:24] index, [23:0] address
+    LOG_SD_CMD = 4'h5,  // [7] ACMD, [6] CRC error, [5:0] index; LOG_SD_ARG follows
+    LOG_SD_ARG = 4'h6,
+    LOG_LOST   = 4'h7;  // Events dropped at this point, saturating

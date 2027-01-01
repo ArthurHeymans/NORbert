@@ -1,8 +1,8 @@
+use crate::profile::{ChipProfile, ChipState, NorConfig};
 use crate::protocol::*;
 use anyhow::{Context, Result, bail};
-use std::mem::size_of;
 use web_time::{Duration, Instant};
-use zerocopy::IntoBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 #[cfg(any(feature = "ftdi", feature = "wasm"))]
 pub(crate) const FTDI_VID: u16 = 0x0403;
@@ -29,9 +29,17 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 // 4 KiB read takes about 20 ms, leaving adequate margin.
 const UART_READ_BLOCK_SIZE: usize = 4_096;
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
-pub(crate) const SDRAM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
-#[cfg(any(feature = "ftdi", feature = "wasm", test))]
-pub(crate) const DDR3_SIZE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Tag of the identification request. Bitstreams before the framed bus read it
+/// as their VERSION opcode and answer with one byte, so they can be named.
+/// Only the first attempt uses it: the tags differ so that a late answer to
+/// one attempt is not taken for the answer to the next.
+const IDENTIFY_TAGS: [u8; 3] = [0x30, 0xf0, 0xf1];
+const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A stopped emulator first finishes the program or erase it accepted; a
+/// whole-chip erase of 128 MiB takes a few seconds.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConnectionKind {
@@ -60,46 +68,6 @@ impl ConnectionKind {
             _ => MAX_WRITE_BLOCK_SIZE,
         }
     }
-
-    fn ram_size_bytes(self) -> u64 {
-        match self {
-            #[cfg(any(feature = "ftdi", feature = "wasm", test))]
-            Self::Ft245 => SDRAM_SIZE_BYTES,
-            #[cfg(any(feature = "ftdi", feature = "wasm", test))]
-            Self::UsbBulk => DDR3_SIZE_BYTES,
-            Self::Uart => SDRAM_SIZE_BYTES,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ProtocolCapabilities {
-    pub(crate) version: u8,
-    pub(crate) emulation_control: bool,
-    pub(crate) hold_control: bool,
-    pub(crate) activity_log: bool,
-    pub(crate) toctou: bool,
-    pub(crate) prefetch_diagnostics: bool,
-    pub(crate) sd_card: bool,
-}
-
-impl ProtocolCapabilities {
-    fn from_version(version: u8) -> Result<Self> {
-        if !is_supported_protocol_version(version) {
-            bail!(
-                "unsupported protocol version {version}; supported versions are {MIN_SUPPORTED_PROTOCOL_VERSION} through {PROTOCOL_VERSION}"
-            );
-        }
-        Ok(Self {
-            version,
-            emulation_control: supports_emulation_control(version),
-            hold_control: supports_hold_control(version),
-            activity_log: supports_activity_log(version),
-            toctou: supports_toctou(version),
-            prefetch_diagnostics: supports_prefetch_diagnostics(version),
-            sd_card: supports_sd_card(version),
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,6 +75,29 @@ pub(crate) enum EmulationMode {
     Nor,
     Sd,
 }
+
+/// The device understood a request and would not carry it out.
+#[derive(Debug)]
+struct Refusal(String);
+
+impl Refusal {
+    /// Add a hint to a refusal; other errors have other causes.
+    fn explain(error: anyhow::Error, hint: &'static str) -> anyhow::Error {
+        if error.is::<Self>() {
+            error.context(hint)
+        } else {
+            error
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: refused by the device", self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 #[cfg_attr(feature = "cli", allow(dead_code))]
 #[maybe_async::maybe_async(?Send)]
@@ -121,8 +112,8 @@ pub(crate) struct FlashDevice {
     transport: Box<dyn Transport>,
     read_block_size: usize,
     write_block_size: usize,
-    ram_size_bytes: u64,
-    capabilities: Option<ProtocolCapabilities>,
+    identity: Option<Identity>,
+    next_tag: u8,
 }
 
 pub(crate) struct WriteSession<'a> {
@@ -132,49 +123,20 @@ pub(crate) struct WriteSession<'a> {
     was_running: bool,
 }
 
-pub(crate) fn validate_sdram_range(
-    address: u32,
-    length: usize,
-    max_bytes: u64,
-    what: &str,
-) -> Result<()> {
-    let end = (address as u64)
-        .checked_add(length as u64)
-        .with_context(|| format!("{what} range overflows address arithmetic"))?;
-    if end > max_bytes {
-        bail!(
-            "{what} range 0x{address:08x}..0x{end:08x} exceeds {} MiB SDRAM backing store",
-            max_bytes / (1024 * 1024)
-        );
-    }
-    Ok(())
-}
-
 #[cfg_attr(feature = "cli", allow(dead_code))]
 #[maybe_async::maybe_async(?Send)]
 impl FlashDevice {
-    pub(crate) fn new<T>(
-        transport: T,
-        connection: ConnectionKind,
-        known_version: Option<u8>,
-    ) -> Result<Self>
+    pub(crate) fn new<T>(transport: T, connection: ConnectionKind) -> Self
     where
         T: Transport + 'static,
     {
-        let capabilities = known_version
-            .map(ProtocolCapabilities::from_version)
-            .transpose()?;
-        Ok(Self {
+        Self {
             transport: Box::new(transport),
             read_block_size: connection.read_block_size(),
             write_block_size: connection.write_block_size(),
-            ram_size_bytes: connection.ram_size_bytes(),
-            capabilities,
-        })
-    }
-
-    pub(crate) fn ram_size_bytes(&self) -> u64 {
-        self.ram_size_bytes
+            identity: None,
+            next_tag: 0,
+        }
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -185,41 +147,76 @@ impl FlashDevice {
         self.transport.disconnect().await
     }
 
-    pub(crate) async fn capabilities(&mut self) -> Result<ProtocolCapabilities> {
-        if let Some(capabilities) = self.capabilities {
-            return Ok(capabilities);
+    /// Find out what is connected, once. Skips whatever a transport emits
+    /// while it is being opened.
+    pub(crate) async fn identify(&mut self) -> Result<Identity> {
+        if let Some(identity) = self.identity {
+            return Ok(identity);
         }
-
-        self.transport.write_all(&[CMD_VERSION]).await?;
-        let version = self.read_ack("version").await?;
-        let capabilities = ProtocolCapabilities::from_version(version)?;
-        self.capabilities = Some(capabilities);
-        Ok(capabilities)
+        let mut failure = anyhow::anyhow!("no answer");
+        for tag in IDENTIFY_TAGS {
+            // A glitch can look like the first byte of a header. The zeros
+            // complete it to an empty request, and are skipped otherwise.
+            let header = Header::new(BUS_READ, tag, REG_BASE + u32::from(REG_ID), 1);
+            let request = [&[0; WORD], header.as_bytes()].concat();
+            self.transport.write_all(&request).await?;
+            match self.read_identity(tag).await {
+                Ok(identity) => {
+                    if identity.version != PROTOCOL_VERSION {
+                        bail!(
+                            "the bitstream speaks protocol {}, this tool needs {PROTOCOL_VERSION}; \
+                             load a matching bitstream or use the tool released with this one",
+                            identity.version
+                        );
+                    }
+                    self.identity = Some(identity);
+                    return Ok(identity);
+                }
+                Err(error) => failure = error,
+            }
+            if !self.transport.is_connected() {
+                break;
+            }
+        }
+        Err(failure.context("could not identify a NORbert bitstream"))
     }
 
-    pub(crate) async fn get_version(&mut self) -> Result<u8> {
-        Ok(self.capabilities().await?.version)
-    }
-
-    async fn require_capability(
-        &mut self,
-        name: &str,
-        supported: impl FnOnce(ProtocolCapabilities) -> bool,
-    ) -> Result<()> {
-        let capabilities = self.capabilities().await?;
-        if supported(capabilities) {
-            Ok(())
-        } else {
-            bail!(
-                "{name} is unavailable with protocol version {}",
-                capabilities.version
-            )
+    async fn read_identity(&mut self, tag: u8) -> Result<Identity> {
+        const REPLY: usize = 2 * WORD;
+        const MAX_NOISE: usize = 1024;
+        let deadline = Instant::now() + IDENTIFY_TIMEOUT;
+        let mut seen = Vec::new();
+        let ended = loop {
+            let mut chunk = [0; 64];
+            match self.transport.read(&mut chunk).await {
+                Ok(count) => seen.extend_from_slice(&chunk[..count]),
+                Err(error) => break Err(error),
+            }
+            let found = seen.windows(REPLY).find_map(|reply| {
+                let (identity, rest) = Identity::read_from_prefix(reply).ok()?;
+                let status = Status::read_from_bytes(rest).ok()?;
+                (identity.is_norbert() && status.marker == BUS_STATUS && status.tag == tag)
+                    .then_some(identity)
+            });
+            if let Some(identity) = found {
+                return Ok(identity);
+            }
+            if seen.len() > MAX_NOISE || Instant::now() >= deadline {
+                break Ok(());
+            }
+        };
+        // Tell an old bitstream apart from silence and noise.
+        seen.retain(|&byte| byte != 0x00 && byte != 0xff);
+        if let [version @ 3..PROTOCOL_VERSION] = seen[..] {
+            return Ok(Identity::legacy(version));
         }
+        ended?;
+        bail!("no valid answer in {} bytes", seen.len())
     }
 
     async fn read_exact(&mut self, buffer: &mut [u8]) -> Result<()> {
         // The deadline bounds the wait. Empty reads take about 1ms on the
-        // FT245 (latency timer) and 5ms on the UART (port timeout), so the
+        // FT245 (latency timer) and up to the port timeout on the UART, so the
         // count only stops a transport that returns nothing without waiting
         // from spinning until the deadline.
         const MAX_EMPTY_READS: usize = 100_000;
@@ -248,60 +245,104 @@ impl FlashDevice {
         Ok(())
     }
 
-    /// Read one response byte while tolerating the known startup/status noise
-    /// bytes emitted by the UART and FT2232H paths.
-    pub(crate) async fn read_ack(&mut self, context: &str) -> Result<u8> {
-        let mut response = [0u8; 1];
-        for _ in 0..=8 {
-            self.read_exact(&mut response).await?;
-            if response[0] != 0x00 && response[0] != 0xff {
-                return Ok(response[0]);
-            }
-        }
-        bail!("{context}: too many synchronization bytes before ACK")
+    // -------------------------------------------------------------------
+    // Bus transactions
+    // -------------------------------------------------------------------
+
+    fn header(&mut self, op: u8, address: u32, bytes: usize) -> Result<Header> {
+        let words = u16::try_from(bytes / WORD)
+            .ok()
+            .filter(|&words| words != 0 && bytes.is_multiple_of(WORD))
+            .context("transfers are 1 to 65535 whole words")?;
+        self.next_tag = self.next_tag.wrapping_add(1);
+        Ok(Header::new(op, self.next_tag, address, words))
     }
 
-    async fn expect_ack(&mut self, context: &str) -> Result<()> {
-        let response = self.read_ack(context).await?;
-        if response == 0x01 {
-            Ok(())
-        } else {
-            bail!("{context}: unexpected response 0x{response:02x}")
+    fn check_status(header: &Header, reply: &[u8], what: &str) -> Result<()> {
+        match Status::read_from_bytes(reply) {
+            Ok(status) if status.marker == BUS_STATUS && status.tag == header.tag => {
+                if status.refused != 0 {
+                    return Err(Refusal(what.to_owned()).into());
+                }
+                Ok(())
+            }
+            _ => bail!("{what}: lost synchronization, reply ends in {reply:02x?}"),
         }
+    }
+
+    async fn bus_read(&mut self, address: u32, bytes: usize, what: &str) -> Result<Vec<u8>> {
+        self.identify().await?;
+        let header = self.header(BUS_READ, address, bytes)?;
+        self.transport.write_all(header.as_bytes()).await?;
+        let mut reply = vec![0; bytes + WORD];
+        self.read_exact(&mut reply)
+            .await
+            .with_context(|| what.to_owned())?;
+        Self::check_status(&header, &reply[bytes..], what)?;
+        reply.truncate(bytes);
+        Ok(reply)
+    }
+
+    async fn bus_write(&mut self, address: u32, data: &[u8], what: &str) -> Result<()> {
+        self.identify().await?;
+        let header = self.header(BUS_WRITE, address, data.len())?;
+        let mut request = Vec::with_capacity(WORD + data.len());
+        request.extend_from_slice(header.as_bytes());
+        request.extend_from_slice(data);
+        self.transport.write_all(&request).await?;
+        let mut reply = [0; WORD];
+        self.read_exact(&mut reply)
+            .await
+            .with_context(|| what.to_owned())?;
+        Self::check_status(&header, &reply, what)
+    }
+
+    async fn read_registers(&mut self, first: u8, count: usize, what: &str) -> Result<Vec<u64>> {
+        let bytes = self
+            .bus_read(REG_BASE + u32::from(first), count * WORD, what)
+            .await?;
+        let words = bytes.as_chunks().0.iter();
+        Ok(words.map(|word| u64::from_le_bytes(*word)).collect())
+    }
+
+    async fn read_register(&mut self, register: u8, what: &str) -> Result<u64> {
+        Ok(self.read_registers(register, 1, what).await?[0])
+    }
+
+    async fn write_registers(&mut self, first: u8, values: &[u64], what: &str) -> Result<()> {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        self.bus_write(REG_BASE + u32::from(first), &bytes, what)
+            .await
     }
 
     pub(crate) async fn start_emulation(&mut self) -> Result<()> {
-        self.require_capability("emulation control", |c| c.emulation_control)
-            .await?;
-        self.command_with_ack(CMD_START, "start").await
+        self.write_registers(REG_RUN, &[1], "start").await
     }
 
+    /// Stop, and wait until what the target already started has finished.
     pub(crate) async fn stop_emulation(&mut self) -> Result<()> {
-        self.require_capability("emulation control", |c| c.emulation_control)
-            .await?;
-        self.command_with_ack(CMD_STOP, "stop").await
+        self.write_registers(REG_RUN, &[0], "stop").await?;
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        while self.read_register(REG_STATUS, "stop").await? & STATUS_BUSY != 0 {
+            if Instant::now() >= deadline {
+                bail!("stop: the target's last operation did not finish");
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn status(&mut self) -> Result<bool> {
-        self.require_capability("emulation status", |c| c.emulation_control)
-            .await?;
-        self.transport.write_all(&[CMD_STATUS]).await?;
-        match self.read_ack("status").await? {
-            0x01 => Ok(true),
-            0x02 => Ok(false),
-            response => bail!("status: unexpected response 0x{response:02x}"),
-        }
+        Ok(self.read_register(REG_STATUS, "status").await? & STATUS_RUNNING != 0)
     }
 
+    /// Returns whether emulation was running.
     pub(crate) async fn prepare_stopped(&mut self) -> Result<bool> {
-        let capabilities = self.capabilities().await?;
-        if !capabilities.emulation_control {
-            return Ok(false);
-        }
         let was_running = self.status().await?;
-        if was_running {
-            self.stop_emulation().await?;
-        }
+        // Also waits for the drain when somebody else just stopped it.
+        self.stop_emulation().await?;
         Ok(was_running)
     }
 
@@ -344,6 +385,23 @@ impl FlashDevice {
         Ok(value)
     }
 
+    pub(crate) async fn check_dram_range(
+        &mut self,
+        address: u32,
+        length: usize,
+        what: &str,
+    ) -> Result<()> {
+        let max_bytes = self.identify().await?.dram_bytes();
+        let end = u64::from(address) + length as u64;
+        if end > max_bytes {
+            bail!(
+                "{what} range 0x{address:08x}..0x{end:08x} exceeds {} MiB SDRAM backing store",
+                max_bytes / (1024 * 1024)
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) async fn read(&mut self, address: u32, length: u32) -> Result<Vec<u8>> {
         self.read_with_progress(address, length, |_| Ok(())).await
     }
@@ -354,7 +412,8 @@ impl FlashDevice {
         length: u32,
         mut progress: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        validate_sdram_range(address, length as usize, self.ram_size_bytes, "read")?;
+        self.check_dram_range(address, length as usize, "read")
+            .await?;
         let mut result = Vec::new();
         result
             .try_reserve_exact(length as usize)
@@ -373,7 +432,8 @@ impl FlashDevice {
         length: u32,
         mut on_chunk: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        validate_sdram_range(address, length as usize, self.ram_size_bytes, "read")?;
+        self.check_dram_range(address, length as usize, "read")
+            .await?;
         let was_running = self.prepare_stopped().await?;
         let operation = self.read_raw_chunks(address, length, &mut on_chunk).await;
         self.finish_stopped(was_running, operation).await
@@ -401,7 +461,8 @@ impl FlashDevice {
         length: u32,
         mut on_chunk: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        validate_sdram_range(address, length as usize, self.ram_size_bytes, "read")?;
+        self.check_dram_range(address, length as usize, "read")
+            .await?;
         let mut current = address;
         let mut remaining = length as usize;
 
@@ -441,7 +502,7 @@ impl FlashDevice {
         if length == 0 {
             bail!("no data to write");
         }
-        validate_sdram_range(address, length, self.ram_size_bytes, "write")?;
+        self.check_dram_range(address, length, "write").await?;
         let was_running = self.prepare_stopped().await?;
         Ok(WriteSession {
             device: self,
@@ -471,7 +532,7 @@ impl FlashDevice {
         if data.is_empty() {
             bail!("no data to write");
         }
-        validate_sdram_range(address, data.len(), self.ram_size_bytes, "write")?;
+        self.check_dram_range(address, data.len(), "write").await?;
 
         let mut current_address = address;
         let mut remaining = data;
@@ -532,53 +593,28 @@ impl FlashDevice {
     pub(crate) async fn configure_chip(
         &mut self,
         chip: &crate::chip::FlashChip,
-        state: crate::profile::ChipState,
+        state: ChipState,
     ) -> Result<()> {
-        let profile = crate::profile::ChipProfile::build(chip, state)?;
-        let sfdp = crate::sfdp::generate_sfdp(chip)?;
-        self.validate_chip_config(chip.total_size, &sfdp)?;
-        self.require_capability("chip profiles (requires protocol 9)", |c| {
-            supports_chip_profile(c.version)
-        })
-        .await?;
-        let was_running = self.prepare_stopped().await?;
         use crate::chip::FlashChipExt;
+        let profile = ChipProfile::build(chip, state)?;
+        let sfdp = crate::sfdp::generate_sfdp(chip)?;
         let mut jedec = chip.jedec_id_bytes();
         // Opcode 15 returns manufacturer + the legacy one-byte device ID.
         if profile.as_bytes()[11] & 64 != 0 {
             jedec[1] = chip.jedec_device as u8;
             jedec[2] = 0;
         }
-        self.configure_raw(jedec, chip.total_size, chip.supports_4byte(), &sfdp)
-            .await?;
-        let mut request = Vec::with_capacity(129);
-        request.push(CMD_CHIPPROFILE);
-        request.extend_from_slice(profile.as_bytes());
-        self.transport.write_all(&request).await?;
-        self.expect_ack("chip profile").await?;
-        if was_running {
-            self.start_emulation().await?;
-        }
-        Ok(())
+        let config = NorConfig::new(
+            jedec,
+            chip.total_size,
+            chip.supports_4byte(),
+            &sfdp,
+            Some(&profile),
+        )?;
+        self.configure_nor(chip.total_size, &config).await
     }
 
-    fn validate_chip_config(&self, total_size: u32, sfdp_table: &[u8]) -> Result<u32> {
-        let erase_bursts = capacity_erase_bursts(total_size)
-            .context("chip size must be a power of two between 8 bytes and 128 MiB")?;
-        if u64::from(total_size) > self.ram_size_bytes {
-            bail!(
-                "chip size {} MiB exceeds {} MiB backing store",
-                total_size / (1024 * 1024),
-                self.ram_size_bytes / (1024 * 1024)
-            );
-        }
-        if sfdp_table.len() > 128 {
-            bail!("SFDP table exceeds 128 bytes");
-        }
-        Ok(erase_bursts)
-    }
-
-    /// Explicit legacy/generic configuration, without chip-specific guarantees.
+    /// Explicit generic configuration, without chip-specific guarantees.
     pub(crate) async fn configure(
         &mut self,
         jedec_id: [u8; 3],
@@ -586,95 +622,65 @@ impl FlashDevice {
         supports_4byte: bool,
         sfdp_table: &[u8],
     ) -> Result<()> {
-        self.validate_chip_config(total_size, sfdp_table)?;
+        let config = NorConfig::new(jedec_id, total_size, supports_4byte, sfdp_table, None)?;
+        self.configure_nor(total_size, &config).await
+    }
+
+    async fn configure_nor(&mut self, total_size: u32, config: &NorConfig) -> Result<()> {
+        self.check_dram_range(0, total_size as usize, "chip")
+            .await?;
         let was_running = self.prepare_stopped().await?;
-        let operation = self
-            .configure_raw(jedec_id, total_size, supports_4byte, sfdp_table)
-            .await;
+        let operation = self.write_nor_config(config).await;
         self.finish_stopped_on_success(was_running, operation).await
     }
 
-    async fn configure_raw(
-        &mut self,
-        jedec_id: [u8; 3],
-        total_size: u32,
-        supports_4byte: bool,
-        sfdp_table: &[u8],
-    ) -> Result<()> {
-        let erase_bursts = self.validate_chip_config(total_size, sfdp_table)?;
-
-        let flags = u8::from(supports_4byte);
-        let header = ChipConfigHeader::new(jedec_id, flags, erase_bursts, sfdp_table.len() as u8)
-            .context("chip erase burst count exceeds the protocol field")?;
-        let mut request = Vec::with_capacity(size_of::<ChipConfigHeader>() + sfdp_table.len());
-        request.extend_from_slice(header.as_bytes());
-        request.extend_from_slice(sfdp_table);
-        self.transport.write_all(&request).await?;
-        self.expect_ack("chip config").await
+    async fn write_nor_config(&mut self, config: &NorConfig) -> Result<()> {
+        self.write_registers(REG_ERASE, &config.tables, "chip tables")
+            .await?;
+        self.write_registers(REG_NOR_CHIP, &config.chip, "chip configuration")
+            .await
     }
 
     pub(crate) async fn set_hold(&mut self, enabled: bool) -> Result<()> {
-        self.require_capability("target flash HOLD control", |c| c.hold_control)
-            .await?;
-        self.transport
-            .write_all(ControlRequest::hold(enabled).as_bytes())
-            .await?;
-        self.expect_ack("hold control").await
+        self.write_registers(REG_HOLD, &[u64::from(enabled)], "hold control")
+            .await
     }
 
     /// Read and clear the sticky SDRAM prefetch fault flags.
-    ///
-    /// A non-empty result means the SPI fast path did not keep up at least
-    /// once since the previous read: `underrun` is data shifted out before
-    /// the SDRAM burst filled it, `thin` is a burst that had not landed yet
-    /// when its first byte was needed.
     pub(crate) async fn prefetch_faults(&mut self) -> Result<PrefetchFaults> {
-        self.require_capability("prefetch diagnostics", |c| c.prefetch_diagnostics)
+        let faults = self
+            .read_register(REG_FAULTS, "prefetch diagnostics")
             .await?;
-        // A single opcode byte, like STATUS: glue takes no argument for it,
-        // and a trailing byte would sit at the head of the FT245 FIFO while
-        // the target holds CS low, blocking every command behind it.
-        self.transport.write_all(&[CMD_PREFETCH]).await?;
-        let reply = self.read_ack("prefetch diagnostics").await?;
-        if reply & !(PREFETCH_UNDERRUN | PREFETCH_THIN) != PREFETCH_VALID {
-            bail!("prefetch diagnostics: unexpected response 0x{reply:02x}");
-        }
-        Ok(PrefetchFaults::from_reply(reply))
+        Ok(PrefetchFaults::from_register(faults))
     }
 
     pub(crate) async fn get_mode(&mut self) -> Result<EmulationMode> {
-        self.require_capability("SD card mode", |c| c.sd_card)
-            .await?;
-        self.transport
-            .write_all(ControlRequest::mode(MODE_QUERY).as_bytes())
-            .await?;
-        match self.read_ack("mode query").await? {
-            MODE_REPLY_NOR => Ok(EmulationMode::Nor),
-            MODE_REPLY_SD => Ok(EmulationMode::Sd),
-            other => bail!("mode query: unexpected response 0x{other:02x}"),
-        }
+        let status = self.read_register(REG_STATUS, "mode query").await?;
+        Ok(if status & STATUS_MODE_SD != 0 {
+            EmulationMode::Sd
+        } else {
+            EmulationMode::Nor
+        })
     }
 
-    pub(crate) async fn set_mode(&mut self, mode: EmulationMode) -> Result<EmulationMode> {
-        self.require_capability("SD card mode", |c| c.sd_card)
-            .await?;
-        let arg = match mode {
-            EmulationMode::Nor => MODE_NOR,
-            EmulationMode::Sd => MODE_SD,
-        };
-        self.transport
-            .write_all(ControlRequest::mode(arg).as_bytes())
-            .await?;
-        match self.read_ack("set mode").await? {
-            MODE_REPLY_NOR => Ok(EmulationMode::Nor),
-            MODE_REPLY_SD => Ok(EmulationMode::Sd),
-            MODE_REPLY_REJECT => {
-                bail!(
-                    "mode switch rejected (stop emulation first or SD not supported on this board)"
-                )
-            }
-            other => bail!("set mode: unexpected response 0x{other:02x}"),
+    pub(crate) async fn set_mode(&mut self, mode: EmulationMode) -> Result<()> {
+        if mode == EmulationMode::Sd {
+            self.require_sd_card().await?;
         }
+        self.write_registers(
+            REG_MODE,
+            &[u64::from(mode == EmulationMode::Sd)],
+            "set mode",
+        )
+        .await
+        .map_err(|error| Refusal::explain(error, "stop emulation before switching modes"))
+    }
+
+    async fn require_sd_card(&mut self) -> Result<()> {
+        if !self.identify().await?.sd_card() {
+            bail!("this board does not support SD card emulation");
+        }
+        Ok(())
     }
 
     pub(crate) async fn configure_sd(
@@ -684,76 +690,46 @@ impl FlashDevice {
         hs_enable: bool,
         fall_launch: bool,
     ) -> Result<()> {
-        self.require_capability("SD card configuration", |c| c.sd_card)
-            .await?;
-        let req = SdConfigRequest::new(sectors, readonly, hs_enable, fall_launch).ok_or_else(|| {
-            anyhow::anyhow!(
+        let value = sd_config(sectors, readonly, hs_enable, fall_launch).with_context(|| {
+            format!(
                 "SD sector count {sectors} must be 0 (full RAM) or a multiple of {SD_SECTOR_GRANULARITY} in {SD_SECTOR_GRANULARITY}..={MAX_SD_SECTORS}"
             )
         })?;
-        self.transport.write_all(req.as_bytes()).await?;
-        match self.read_ack("SD config").await? {
-            0x01 => Ok(()),
-            0x02 => bail!(
-                "SD config rejected (unsupported on this board, invalid sector count, or emulation running)"
-            ),
-            other => bail!("SD config: unexpected response 0x{other:02x}"),
-        }
+        self.require_sd_card().await?;
+        self.write_registers(REG_SD_CONFIG, &[value], "SD config")
+            .await
+            .map_err(|error| Refusal::explain(error, "stop emulation before configuring the card"))
     }
 
     pub(crate) async fn log_start(&mut self) -> Result<()> {
-        self.require_capability("activity logging", |c| c.activity_log)
-            .await?;
-        self.transport
-            .write_all(ControlRequest::log(true).as_bytes())
-            .await?;
-        self.expect_ack("log start").await
+        self.write_registers(REG_LOG_ENABLE, &[1], "log start")
+            .await
     }
 
     pub(crate) async fn log_stop(&mut self) -> Result<()> {
-        self.require_capability("activity logging", |c| c.activity_log)
-            .await?;
-        self.transport
-            .write_all(ControlRequest::log(false).as_bytes())
-            .await?;
-        self.expect_ack("log stop").await
+        self.write_registers(REG_LOG_ENABLE, &[0], "log stop").await
     }
 
-    pub(crate) async fn log_poll(&mut self) -> Result<Vec<u8>> {
-        self.require_capability("activity logging", |c| c.activity_log)
-            .await?;
-        self.transport.write_all(&[CMD_LOGPOLL]).await?;
-        let mut output = Vec::with_capacity(256);
-        loop {
-            let byte = self.read_byte().await?;
-            match byte {
-                LOG_POLL_TERMINATOR => return Ok(output),
-                LOG_POLL_ESCAPE => match self.read_byte().await? {
-                    0x00 => output.push(LOG_POLL_TERMINATOR),
-                    0x05 => output.push(LOG_POLL_ESCAPE),
-                    code => bail!("invalid log escape 0x{code:02x}"),
-                },
-                value => output.push(value),
-            }
-            if output.len() > 1024 {
-                bail!("log poll exceeded 1024 bytes without terminator");
-            }
-        }
+    /// Take the oldest log records, at most a window's worth.
+    pub(crate) async fn log_poll(&mut self) -> Result<Vec<u64>> {
+        const POLL: usize = LOG_WINDOW / 4;
+        let mut records = self.read_registers(REG_LOG, POLL, "log poll").await?;
+        records.retain(|&record| record != 0);
+        Ok(records)
     }
 
-    /// Stop activity logging and drain all buffered log bytes in bounded
-    /// `CMD_LOGPOLL` chunks (each poll returns at most 255 bytes).
-    pub(crate) async fn log_stop_and_drain(&mut self) -> Result<Vec<u8>> {
-        const MAX_DRAIN_POLLS: usize = 16;
-
+    /// Stop activity logging and take everything that was still buffered.
+    pub(crate) async fn log_stop_and_drain(&mut self) -> Result<Vec<u64>> {
+        /// More than the FPGA can hold (`src/logger.v`).
+        const MAX_BUFFERED: usize = 1024;
         self.log_stop().await?;
         let mut drained = Vec::new();
-        for _ in 0..MAX_DRAIN_POLLS {
-            let chunk = self.log_poll().await?;
-            if chunk.is_empty() {
+        while drained.len() < MAX_BUFFERED {
+            let records = self.log_poll().await?;
+            if records.is_empty() {
                 break;
             }
-            drained.extend_from_slice(&chunk);
+            drained.extend(records);
         }
         Ok(drained)
     }
@@ -765,59 +741,22 @@ impl FlashDevice {
         mask: u32,
         replace: u32,
     ) -> Result<()> {
-        self.require_capability("TOCTOU traps", |c| c.toctou)
-            .await?;
-        let request = ToctouSetRequest::new(index, start, mask, replace)
+        let entry = trap_entry(start, mask, replace)
+            .filter(|_| index < 4)
             .context("TOCTOU index must be 0-3 and addresses must fit in 24 bits")?;
-        self.transport.write_all(request.as_bytes()).await?;
-        self.expect_ack("TOCTOU set").await
-    }
-
-    async fn toctou_index(
-        &mut self,
-        request: Option<ToctouIndexRequest>,
-        context: &str,
-    ) -> Result<()> {
-        self.require_capability("TOCTOU traps", |c| c.toctou)
-            .await?;
-        let request = request.context("TOCTOU index must be 0-3")?;
-        self.transport.write_all(request.as_bytes()).await?;
-        self.expect_ack(context).await
-    }
-
-    pub(crate) async fn toctou_arm(&mut self, index: u8) -> Result<()> {
-        self.toctou_index(ToctouIndexRequest::arm(index), "TOCTOU arm")
+        self.write_registers(REG_TRAPS + 2 * index, &entry, "TOCTOU set")
             .await
     }
 
-    pub(crate) async fn toctou_disarm(&mut self, index: u8) -> Result<()> {
-        self.toctou_index(ToctouIndexRequest::disarm(index), "TOCTOU disarm")
-            .await
-    }
-
-    pub(crate) async fn toctou_reset(&mut self, index: u8) -> Result<()> {
-        self.toctou_index(ToctouIndexRequest::reset(index), "TOCTOU reset")
+    pub(crate) async fn toctou_control(&mut self, index: u8, control: TrapControl) -> Result<()> {
+        let bits = control.bits(index).context("TOCTOU index must be 0-3")?;
+        self.write_registers(REG_TRAP_CTL, &[bits], "TOCTOU control")
             .await
     }
 
     pub(crate) async fn toctou_reset_all(&mut self) -> Result<()> {
-        self.require_capability("TOCTOU traps", |c| c.toctou)
-            .await?;
-        self.transport
-            .write_all(ControlRequest::toctou_reset_all().as_bytes())
-            .await?;
-        self.expect_ack("TOCTOU reset-all").await
-    }
-
-    async fn read_byte(&mut self) -> Result<u8> {
-        let mut byte = [0u8; 1];
-        self.read_exact(&mut byte).await?;
-        Ok(byte[0])
-    }
-
-    async fn command_with_ack(&mut self, command: u8, context: &str) -> Result<()> {
-        self.transport.write_all(&[command]).await?;
-        self.expect_ack(context).await
+        self.write_registers(REG_TRAP_CTL, &[TrapControl::ALL_OFF], "TOCTOU reset-all")
+            .await
     }
 
     async fn read_block(&mut self, address: u32, length: usize) -> Result<Vec<u8>> {
@@ -831,13 +770,7 @@ impl FlashDevice {
                 self.read_block_size
             );
         }
-        validate_sdram_range(address, length, self.ram_size_bytes, "read")?;
-        let header = RamHeader::read(address / 8, (length / 8) as u16)
-            .context("read address exceeds the protocol field")?;
-        self.transport.write_all(header.as_bytes()).await?;
-        let mut data = vec![0u8; length];
-        self.read_exact(&mut data).await?;
-        Ok(data)
+        self.bus_read(address / WORD as u32, length, "read").await
     }
 
     async fn write_block(&mut self, address: u32, data: &[u8]) -> Result<()> {
@@ -851,14 +784,7 @@ impl FlashDevice {
                 self.write_block_size
             );
         }
-        validate_sdram_range(address, data.len(), self.ram_size_bytes, "write")?;
-        let header = RamHeader::write(address / 8, (data.len() / 8) as u16)
-            .context("write address exceeds the protocol field")?;
-        let mut request = Vec::with_capacity(size_of::<RamHeader>() + data.len());
-        request.extend_from_slice(header.as_bytes());
-        request.extend_from_slice(data);
-        self.transport.write_all(&request).await?;
-        self.expect_ack("write").await
+        self.bus_write(address / WORD as u32, data, "write").await
     }
 }
 
@@ -912,15 +838,6 @@ impl FlashDevice {
     where
         F: FnOnce(&mut Self) -> Result<R>,
     {
-        let capabilities = self.capabilities()?;
-        if !capabilities.emulation_control {
-            eprintln!(
-                "Note: FPGA protocol v{} has no START/STOP; assuming idle SPI bus.",
-                capabilities.version
-            );
-            return operation(self);
-        }
-
         eprintln!("Stopping emulation...");
         self.stop_emulation()?;
         let value = operation(self)?;
@@ -938,263 +855,234 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    struct MockTransport {
+    /// What the device answers to one request.
+    enum Answer {
+        Words(Vec<u64>),
+        /// Arrives only once the next request was sent.
+        Late(Vec<u64>),
+        Done,
+        Refused,
+    }
+    use Answer::*;
+
+    const ID: u64 = (ID_MAGIC as u64) << 32 | 64 << 16 | PROTOCOL_VERSION as u64;
+
+    /// `(op, address, payload words)` of every request sent.
+    type Requests = Rc<RefCell<Vec<(u8, u32, usize)>>>;
+
+    struct ScriptedTransport {
+        answers: VecDeque<Answer>,
         reads: VecDeque<u8>,
-        writes: Rc<RefCell<Vec<Vec<u8>>>>,
-        connected: bool,
+        late: Vec<u8>,
+        requests: Requests,
     }
 
-    impl MockTransport {
-        fn new(reads: impl IntoIterator<Item = u8>) -> (Self, Rc<RefCell<Vec<Vec<u8>>>>) {
-            let writes = Rc::new(RefCell::new(Vec::new()));
-            (
-                Self {
-                    reads: reads.into_iter().collect(),
-                    writes: writes.clone(),
-                    connected: true,
-                },
-                writes,
-            )
-        }
+    /// A device that has just been opened; identification is answered first.
+    fn device(answers: impl IntoIterator<Item = Answer>) -> (FlashDevice, Requests) {
+        let requests = Requests::default();
+        let transport = ScriptedTransport {
+            answers: [Words(vec![ID])].into_iter().chain(answers).collect(),
+            reads: VecDeque::new(),
+            late: Vec::new(),
+            requests: requests.clone(),
+        };
+        (FlashDevice::new(transport, ConnectionKind::Ft245), requests)
     }
 
     #[maybe_async::maybe_async(?Send)]
-    impl Transport for MockTransport {
+    impl Transport for ScriptedTransport {
         async fn write_all(&mut self, data: &[u8]) -> Result<()> {
-            self.writes.borrow_mut().push(data.to_vec());
+            // Identification, and nothing else, puts a word of zeros first.
+            let padded = data.strip_prefix(&[0; WORD]);
+            let (header, payload) = Header::read_from_prefix(padded.unwrap_or(data)).unwrap();
+            let identification = header.address.get() == REG_BASE + u32::from(REG_ID);
+            assert_eq!(padded.is_some(), identification);
+            self.reads.extend(self.late.drain(..));
+            self.requests.borrow_mut().push((
+                header.op,
+                header.address.get(),
+                payload.len() / WORD,
+            ));
+            let Some(answer) = self.answers.pop_front() else {
+                return Ok(());
+            };
+            let refused = matches!(answer, Refused).into();
+            let late = matches!(answer, Late(_));
+            let mut reply = Vec::new();
+            if let Words(words) | Late(words) = answer {
+                reply.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+            }
+            let status = Status {
+                marker: BUS_STATUS,
+                tag: header.tag,
+                refused,
+                reserved: [0; 5],
+            };
+            reply.extend(status.as_bytes());
+            if late {
+                self.late = reply;
+            } else {
+                self.reads.extend(reply);
+            }
             Ok(())
         }
 
         async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
             let count = buffer.len().min(self.reads.len());
-            for slot in &mut buffer[..count] {
-                *slot = self.reads.pop_front().unwrap();
+            for (slot, byte) in buffer.iter_mut().zip(self.reads.drain(..count)) {
+                *slot = byte;
             }
             Ok(count)
         }
 
         async fn disconnect(&mut self) -> Result<()> {
-            self.connected = false;
             Ok(())
         }
 
         fn is_connected(&self) -> bool {
-            self.connected
+            true
         }
     }
 
+    const RUN: (u8, u32, usize) = (BUS_WRITE, REG_BASE + REG_RUN as u32, 1);
+    const STATUS: (u8, u32, usize) = (BUS_READ, REG_BASE + REG_STATUS as u32, 0);
+    const READ_0: (u8, u32, usize) = (BUS_READ, 0, 0);
+    const WRITE_0: (u8, u32, usize) = (BUS_WRITE, 0, 1);
+
+    fn sent(requests: &Requests) -> Vec<(u8, u32, usize)> {
+        requests.borrow()[1..].to_vec()
+    }
+
     #[test]
-    fn out_of_range_read_is_rejected_before_transport_io() {
-        let (transport, writes) = MockTransport::new([]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
+    fn late_identification_does_not_desynchronize_the_next_request() {
+        let transport = ScriptedTransport {
+            answers: [Late(vec![ID]), Words(vec![ID]), Done].into(),
+            reads: VecDeque::new(),
+            late: Vec::new(),
+            requests: Requests::default(),
+        };
+        let mut device = FlashDevice::new(transport, ConnectionKind::Uart);
+        device.identify().unwrap();
+        device.set_hold(true).unwrap();
+    }
 
-        let error = device
-            .read(SDRAM_SIZE_BYTES as u32, 1)
-            .unwrap_err()
-            .to_string();
+    #[test]
+    fn only_refusals_get_a_hint() {
+        let (mut refused, _) = device([Refused]);
+        let error = refused.set_mode(EmulationMode::Nor).unwrap_err();
+        assert!(format!("{error:#}").contains("stop emulation"));
+        let (mut silent, _) = device([]);
+        let error = silent.set_mode(EmulationMode::Nor).unwrap_err();
+        assert!(!format!("{error:#}").contains("stop emulation"));
+    }
 
+    #[test]
+    fn identification_skips_noise_and_names_old_bitstreams() {
+        let mut reads = VecDeque::from([0xff, 0x00, 0x62]);
+        reads.extend(ID.to_le_bytes());
+        reads.extend([BUS_STATUS, IDENTIFY_TAGS[0], 0, 0, 0, 0, 0, 0]);
+        let transport = |reads: VecDeque<u8>| ScriptedTransport {
+            answers: VecDeque::new(),
+            reads,
+            late: Vec::new(),
+            requests: Requests::default(),
+        };
+        let mut noisy = FlashDevice::new(transport(reads), ConnectionKind::Uart);
+        let identity = noisy.identify().unwrap();
+        assert_eq!(identity.dram_bytes(), 64 << 20);
+        assert!(!identity.sd_card());
+
+        let mut old = FlashDevice::new(transport([0xff, 10].into()), ConnectionKind::Uart);
+        let error = old.identify().unwrap_err().to_string();
+        assert!(error.contains("speaks protocol 10"), "{error}");
+    }
+
+    #[test]
+    fn out_of_range_access_is_never_sent() {
+        let (mut device, requests) = device([]);
+        let error = device.read(64 << 20, 1).unwrap_err().to_string();
         assert!(error.contains("exceeds 64 MiB SDRAM"));
-        assert!(writes.borrow().is_empty());
+        assert!(device.write((64 << 20) - 1, &[0; 2]).is_err());
+        assert!(sent(&requests).is_empty());
     }
 
     #[test]
-    fn repeated_empty_reads_fail_instead_of_hanging() {
-        let (transport, _) = MockTransport::new([]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-
-        let error = device.read_ack("test").unwrap_err().to_string();
-
-        assert!(error.contains("made no read progress"));
+    fn a_silent_device_fails_instead_of_hanging() {
+        let (mut device, _) = device([Words(vec![0])]);
+        let error = format!("{:#}", device.bus_read(0, 16, "read").unwrap_err());
+        assert!(error.contains("no read progress"), "{error}");
     }
 
     #[test]
-    fn prefetch_reply_distinguishes_clean_status_from_transport_noise() {
-        let (transport, writes) =
-            MockTransport::new([0x00, PREFETCH_VALID, PREFETCH_VALID | PREFETCH_THIN]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
+    fn reads_stop_a_running_emulator_wait_for_the_drain_and_resume() {
+        let busy = STATUS_BUSY;
+        let answers = [
+            Words(vec![STATUS_RUNNING | busy]),
+            Done,
+            Words(vec![busy]),
+            Words(vec![0]),
+            Words(vec![0x1716151413121110]),
+            Done,
+        ];
+        let (mut running, requests) = device(answers);
+        assert_eq!(running.read(1, 3).unwrap(), [0x11, 0x12, 0x13]);
+        assert_eq!(sent(&requests), [STATUS, RUN, STATUS, STATUS, READ_0, RUN]);
 
-        assert_eq!(device.prefetch_faults().unwrap(), PrefetchFaults::default());
-        assert_eq!(
-            device.prefetch_faults().unwrap(),
-            PrefetchFaults {
-                underrun: false,
-                thin: true
-            }
-        );
-        assert_eq!(&*writes.borrow(), &[vec![CMD_PREFETCH], vec![CMD_PREFETCH]]);
+        // Cancelling still resumes: nothing was changed.
+        let answers = [
+            Words(vec![STATUS_RUNNING]),
+            Done,
+            Words(vec![0]),
+            Words(vec![0]),
+            Done,
+        ];
+        let (mut cancelled, requests) = device(answers);
+        let error = cancelled.read_chunks(0, 8, |_, _| bail!("cancelled"));
+        assert!(error.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(sent(&requests).last(), Some(&RUN));
     }
 
     #[test]
-    fn prefetch_reply_requires_only_the_marker_and_fault_bits() {
-        for reply in [0x01, PREFETCH_VALID | 0x04] {
-            let (transport, _) = MockTransport::new([reply]);
-            let mut device =
-                FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-            assert!(
-                device
-                    .prefetch_faults()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("unexpected response")
-            );
-        }
-    }
-
-    #[test]
-    fn unsupported_protocol_is_rejected_before_commands_continue() {
-        let (transport, writes) = MockTransport::new([PROTOCOL_VERSION + 1]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, None).unwrap();
-
-        let error = device.get_version().unwrap_err().to_string();
-
-        assert!(error.contains("unsupported protocol version"));
-        assert_eq!(&*writes.borrow(), &[vec![CMD_VERSION]]);
-    }
-
-    #[test]
-    fn shared_read_path_stops_and_restores_emulation() {
-        let data = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17];
-        let reads = [5, 1, 1].into_iter().chain(data).chain([1]);
-        let (transport, writes) = MockTransport::new(reads);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, None).unwrap();
-
-        assert_eq!(device.read(0, 8).unwrap(), data);
-        assert_eq!(
-            &*writes.borrow(),
-            &[
-                vec![CMD_VERSION],
-                vec![CMD_STATUS],
-                vec![CMD_STOP],
-                RamHeader::read(0, 1).unwrap().as_bytes().to_vec(),
-                vec![CMD_START],
-            ]
-        );
-    }
-
-    #[test]
-    fn cancelled_streaming_read_still_restores_emulation() {
-        let reads = [1, 1].into_iter().chain([0u8; 8]).chain([1]);
-        let (transport, writes) = MockTransport::new(reads);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-
-        let error = device
-            .read_chunks(0, 8, |_, _| bail!("cancelled by test"))
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("cancelled by test"));
-        assert_eq!(writes.borrow().last(), Some(&vec![CMD_START]));
-    }
-
-    #[test]
-    fn cancelled_write_session_leaves_emulation_stopped() {
-        let (transport, writes) = MockTransport::new([1, 1, 1]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-
-        let mut session = device.begin_write(0, 16).unwrap();
+    fn failed_or_cancelled_writes_leave_emulation_stopped() {
+        let start = || [Words(vec![STATUS_RUNNING]), Done, Words(vec![0])];
+        let (mut cancelled, requests) = device(start().into_iter().chain([Done]));
+        let mut session = cancelled.begin_write(0, 16).unwrap();
         session.write_chunk(&[0xaa; 8], |_| Ok(())).unwrap();
-        let error = session
-            .finish(Err(anyhow::anyhow!("cancelled by test")))
-            .unwrap_err()
-            .to_string();
+        assert!(session.finish(Err(anyhow::anyhow!("cancelled"))).is_err());
+        assert_eq!(sent(&requests), [STATUS, RUN, STATUS, WRITE_0]);
 
-        assert!(error.contains("cancelled by test"));
-        let sent = writes.borrow();
-        assert_eq!(
-            sent.iter().map(|packet| packet[0]).collect::<Vec<_>>(),
-            [CMD_STATUS, CMD_STOP, CMD_WRITE]
-        );
+        let (mut refused, requests) = device(start().into_iter().chain([Refused]));
+        let error = refused.write(0, &[0xaa; 8]).unwrap_err();
+        assert!(format!("{error:#}").contains("refused"));
+        assert_eq!(sent(&requests), [STATUS, RUN, STATUS, WRITE_0]);
     }
 
     #[test]
-    fn with_emulation_then_start_starts_only_on_success() {
-        let (transport, writes) = MockTransport::new([1, 1, 1]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-
-        device
-            .with_emulation_then_start(|dev| dev.write_raw_with_progress(0, &[0x55; 8], |_| Ok(())))
-            .unwrap();
-
-        let sent = writes.borrow();
-        assert_eq!(
-            sent.iter().map(|packet| packet[0]).collect::<Vec<_>>(),
-            [CMD_STOP, CMD_WRITE, CMD_START]
-        );
-    }
-
-    #[test]
-    fn with_emulation_then_start_leaves_stopped_on_write_or_verify_failure() {
-        // Write NAK -> must not send CMD_START.
-        let (transport, writes) = MockTransport::new([1, 2]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-        let error = format!(
-            "{:#}",
-            device
-                .with_emulation_then_start(|dev| {
-                    dev.write_raw_with_progress(0, &[0x55; 8], |_| Ok(()))
-                })
-                .unwrap_err()
-        );
-        assert!(error.contains("write"));
-        assert_eq!(
-            writes
-                .borrow()
-                .iter()
-                .map(|packet| packet[0])
-                .collect::<Vec<_>>(),
-            [CMD_STOP, CMD_WRITE]
-        );
-
-        // Write succeeds, verify fails -> must not send CMD_START.
-        let (transport, writes) = MockTransport::new([1, 1]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-        let error = device
-            .with_emulation_then_start(|dev| -> Result<()> {
-                dev.write_raw_with_progress(0, &[0x55; 8], |_| Ok(()))?;
-                bail!("Verification failed: 1 byte(s) differ")
+    fn load_starts_emulation_only_after_success() {
+        let load = |device: &mut FlashDevice, verify: bool| {
+            device.with_emulation_then_start(|device| {
+                device.write_raw_with_progress(0, &[0x55; 8], |_| Ok(()))?;
+                anyhow::ensure!(verify, "verification failed");
+                Ok(())
             })
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Verification failed"));
-        assert_eq!(
-            writes
-                .borrow()
-                .iter()
-                .map(|packet| packet[0])
-                .collect::<Vec<_>>(),
-            [CMD_STOP, CMD_WRITE]
-        );
-    }
+        };
+        let stop = || [Done, Words(vec![0])];
 
-    #[test]
-    fn with_emulation_then_start_reports_start_failure_after_load() {
-        let (transport, writes) = MockTransport::new([1, 1, 2]);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
+        let (mut good, requests) = device(stop().into_iter().chain([Done, Done]));
+        load(&mut good, true).unwrap();
+        assert_eq!(sent(&requests), [RUN, STATUS, WRITE_0, RUN]);
 
-        let error = device
-            .with_emulation_then_start(|dev| dev.write_raw_with_progress(0, &[0x55; 8], |_| Ok(())))
-            .unwrap_err()
-            .to_string();
+        for (write, verify) in [(Refused, true), (Done, false)] {
+            let (mut bad, requests) = device(stop().into_iter().chain([write]));
+            assert!(load(&mut bad, verify).is_err());
+            assert_eq!(sent(&requests), [RUN, STATUS, WRITE_0]);
+        }
 
+        let (mut stuck, _) = device(stop().into_iter().chain([Done, Refused]));
+        let error = load(&mut stuck, true).unwrap_err().to_string();
         assert!(error.contains("load completed, but emulation could not be started"));
-        assert_eq!(
-            writes
-                .borrow()
-                .iter()
-                .map(|packet| packet[0])
-                .collect::<Vec<_>>(),
-            [CMD_STOP, CMD_WRITE, CMD_START]
-        );
     }
+
     fn catalog_chip() -> crate::chip::FlashChip {
         crate::chip::find_chip_by_name(&crate::chip::ChipDatabase::new(), "W25Q128.V")
             .unwrap()
@@ -1202,251 +1090,82 @@ mod tests {
     }
 
     #[test]
-    fn bad_profiles_are_rejected_before_even_version_or_status_io() {
-        for mutation in 0..7 {
+    fn unsupported_chips_and_states_are_rejected_before_any_io() {
+        type Mutation = fn(&mut crate::chip::FlashChip);
+        let mutations: [Mutation; 5] = [
+            |chip| chip.total_size = 384,
+            |chip| chip.page_size = 512,
+            |chip| chip.page_size = 0,
+            |chip| chip.erase_blocks[0].regions[0].count -= 1,
+            |chip| {
+                chip.erase_blocks = (0xd0..=0xd4)
+                    .map(|op| crate::chip::EraseBlock::with_count(op, 4096, 4096))
+                    .collect()
+            },
+        ];
+        for mutate in mutations {
             let mut chip = catalog_chip();
-            match mutation {
-                0 => chip.total_size = 384,
-                1 => chip.total_size = 128 * 1024 * 1024,
-                2 => chip.page_size = 512,
-                3 => chip.erase_blocks[0].regions[0].count -= 1,
-                4 => chip.page_size = 0,
-                5 => {
-                    chip.erase_blocks = (0xd0..=0xd4)
-                        .map(|op| crate::chip::EraseBlock::with_count(op, 4096, 4096))
-                        .collect()
-                }
-                _ => {
-                    chip.unlock = rflasher_chips::Unlock::None;
-                    chip.features = crate::chip::Features::empty();
-                    chip.total_size = 4 * 1024 * 1024;
-                    chip.erase_blocks = vec![crate::chip::EraseBlock::with_regions(
-                        0xd0,
-                        &[
-                            rflasher_chips::EraseRegion::new(4096, 1),
-                            rflasher_chips::EraseRegion::new(65536, 63),
-                            rflasher_chips::EraseRegion::new(4096, 15),
-                        ],
-                    )];
-                }
-            }
-            let (transport, writes) = MockTransport::new([]);
-            let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, None).unwrap();
-            assert!(
-                device
-                    .configure_chip(&chip, crate::profile::ChipState::default())
-                    .is_err()
-            );
-            assert!(writes.borrow().is_empty(), "mutation {mutation}");
+            mutate(&mut chip);
+            let (mut device, requests) = device([]);
+            assert!(device.configure_chip(&chip, ChipState::default()).is_err());
+            assert!(requests.borrow().is_empty());
         }
-        let (transport, writes) = MockTransport::new([]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, None).unwrap();
-        assert!(
-            device
-                .configure_chip(
-                    &catalog_chip(),
-                    crate::profile::ChipState {
-                        sr1: Some(3),
-                        ..Default::default()
-                    }
-                )
-                .is_err()
-        );
-        assert!(writes.borrow().is_empty());
-        let (transport, writes) = MockTransport::new([]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, None).unwrap();
-        let error = device
-            .configure_chip(
-                &catalog_chip(),
-                crate::profile::ChipState {
-                    protected: Some(true),
-                    ..Default::default()
-                },
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("never enforces protection"));
-        assert!(writes.borrow().is_empty());
-    }
-
-    #[test]
-    fn profile_requires_v9_before_stop_and_leaves_failed_configuration_stopped() {
-        let chip = catalog_chip();
-        let (transport, writes) = MockTransport::new([]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(8)).unwrap();
-        assert!(
-            device
-                .configure_chip(&chip, crate::profile::ChipState::default())
-                .is_err()
-        );
-        assert!(writes.borrow().is_empty());
-        let (transport, writes) = MockTransport::new([8]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, None).unwrap();
-        assert!(
-            device
-                .configure_chip(&chip, crate::profile::ChipState::default())
-                .is_err()
-        );
-        assert_eq!(*writes.borrow(), vec![vec![CMD_VERSION]]);
-        // Initially running, STOP succeeds, CHIPCONFIG succeeds, profile NAK.
-        let (transport, writes) = MockTransport::new([1, 1, 1, 2, 2]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(9)).unwrap();
-        assert!(
-            device
-                .configure_chip(&chip, crate::profile::ChipState::default())
-                .unwrap_err()
-                .to_string()
-                .contains("chip profile")
-        );
-        // The browser refreshes status even after configuration fails.
-        assert!(!device.status().unwrap());
-        let sent = writes.borrow();
-        assert_eq!(
-            sent.iter().map(|packet| packet[0]).collect::<Vec<_>>(),
-            [
-                CMD_STATUS,
-                CMD_STOP,
-                CMD_CHIPCONFIG,
-                CMD_CHIPPROFILE,
-                CMD_STATUS
-            ]
-        );
-        assert_eq!(sent[3].len(), 129);
-        // CHIPCONFIG NAK also must not resume generic emulation.
-        let (transport, writes) = MockTransport::new([1, 1, 2]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(9)).unwrap();
-        assert!(
-            device
-                .configure_chip(&chip, crate::profile::ChipState::default())
-                .is_err()
-        );
-        assert_eq!(writes.borrow().last().unwrap()[0], CMD_CHIPCONFIG);
-    }
-
-    #[test]
-    fn successful_profile_configures_in_order_then_resumes_only_if_running() {
-        for (status, expected_commands) in [
-            (
-                1,
-                vec![
-                    CMD_STATUS,
-                    CMD_STOP,
-                    CMD_CHIPCONFIG,
-                    CMD_CHIPPROFILE,
-                    CMD_START,
-                ],
-            ),
-            (2, vec![CMD_STATUS, CMD_CHIPCONFIG, CMD_CHIPPROFILE]),
+        for state in [
+            ChipState {
+                sr1: Some(3),
+                ..Default::default()
+            },
+            ChipState {
+                protected: Some(true),
+                ..Default::default()
+            },
         ] {
-            let (transport, writes) = MockTransport::new([status, 1, 1, 1, 1]);
-            let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(9)).unwrap();
-            device
-                .configure_chip(&catalog_chip(), crate::profile::ChipState::default())
-                .unwrap();
-            let sent = writes.borrow();
-            assert_eq!(
-                sent.iter().map(|packet| packet[0]).collect::<Vec<_>>(),
-                expected_commands
-            );
-            let payload = sent.iter().find(|p| p[0] == CMD_CHIPPROFILE).unwrap();
-            assert_eq!(
-                &payload[1..],
-                include_bytes!("../tests/fixtures/w25q128-v.profile")
-            );
+            let (mut device, requests) = device([]);
+            assert!(device.configure_chip(&catalog_chip(), state).is_err());
+            assert!(requests.borrow().is_empty());
         }
     }
 
     #[test]
-    fn selected_catalog_entry_preserves_duplicate_name_identity() {
-        use crate::chip::FlashChipExt;
-        let db = crate::chip::ChipDatabase::new();
-        let chips: Vec<_> = db.iter().filter(|chip| chip.name == "XM25QU64A").collect();
-        assert_eq!(chips.len(), 2);
-        assert_ne!(chips[0].jedec_id_bytes(), chips[1].jedec_id_bytes());
-        for chip in chips {
-            let (transport, writes) = MockTransport::new([2, 1, 1]);
-            let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(9)).unwrap();
+    fn configuration_commits_last_and_resumes_only_on_success() {
+        const TABLES: (u8, u32, usize) = (BUS_WRITE, REG_BASE + REG_ERASE as u32, 48);
+        const CHIP: (u8, u32, usize) = (BUS_WRITE, REG_BASE + REG_NOR_CHIP as u32, 7);
+        for (status, resumes) in [(STATUS_RUNNING, true), (0, false)] {
+            let answers = [Words(vec![status]), Done, Words(vec![0]), Done, Done, Done];
+            let (mut device, requests) = device(answers);
             device
-                .configure_chip(chip, crate::profile::ChipState::default())
+                .configure_chip(&catalog_chip(), ChipState::default())
                 .unwrap();
-            let sent = writes.borrow();
-            assert_eq!(sent[1][0], CMD_CHIPCONFIG);
-            assert_eq!(&sent[1][1..4], &chip.jedec_id_bytes());
-            assert_eq!(sent[2][0], CMD_CHIPPROFILE);
-            assert_eq!(
-                &sent[2][1..],
-                crate::profile::ChipProfile::build(chip, crate::profile::ChipState::default())
-                    .unwrap()
-                    .as_bytes()
-            );
+            let mut expected = vec![STATUS, RUN, STATUS, TABLES, CHIP];
+            expected.extend(resumes.then_some(RUN));
+            assert_eq!(sent(&requests), expected);
         }
-    }
-
-    #[test]
-    fn generic_configuration_stays_available_and_legacy_id_uses_type_byte() {
-        let (transport, writes) = MockTransport::new([2, 1]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(7)).unwrap();
-        device
-            .configure([0xef, 0x40, 0x18], 16 * 1024 * 1024, false, &[])
-            .unwrap();
-        assert_eq!(writes.borrow().len(), 2);
-        assert_eq!(writes.borrow()[1][0], CMD_CHIPCONFIG);
-        let at = crate::chip::find_chip_by_name(&crate::chip::ChipDatabase::new(), "AT25F512")
-            .unwrap()
-            .clone();
-        let (transport, writes) = MockTransport::new([2, 1, 1]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(9)).unwrap();
-        device
-            .configure_chip(&at, crate::profile::ChipState::default())
-            .unwrap();
-        assert_eq!(&writes.borrow()[1][1..4], &[0x1f, 0x60, 0]);
-    }
-    #[test]
-    fn incomplete_profile_ack_never_restarts_emulation() {
-        let (transport, writes) = MockTransport::new([1, 1, 1]);
-        let mut device = FlashDevice::new(transport, ConnectionKind::Ft245, Some(9)).unwrap();
+        let answers = [
+            Words(vec![STATUS_RUNNING]),
+            Done,
+            Words(vec![0]),
+            Done,
+            Refused,
+        ];
+        let (mut device, requests) = device(answers);
         assert!(
             device
-                .configure_chip(&catalog_chip(), crate::profile::ChipState::default())
+                .configure_chip(&catalog_chip(), ChipState::default())
                 .is_err()
         );
-        assert_eq!(writes.borrow().last().unwrap()[0], CMD_CHIPPROFILE);
+        assert_eq!(sent(&requests).last(), Some(&CHIP));
     }
 
     #[test]
-    fn log_stop_and_drain_collects_multiple_polls_until_empty() {
-        let mut expected_chunk1 = vec![0x42u8; 253];
-        expected_chunk1.push(LOG_POLL_TERMINATOR);
-        expected_chunk1.push(LOG_POLL_ESCAPE);
-        let expected_chunk2 = vec![LOG_CMD, 0x03, LOG_ADDR, 0, 0, 0x10, 0x00];
-
-        let mut reads = vec![1u8]; // ACK for CMD_LOGCTL(stop)
-        // Poll 1: 255 raw bytes (with 0xA0 and 0xA5 escaped on wire) + terminator
-        reads.extend_from_slice(&[0x42u8; 253]);
-        reads.extend_from_slice(&[LOG_POLL_ESCAPE, 0x00, LOG_POLL_ESCAPE, 0x05]);
-        reads.push(LOG_POLL_TERMINATOR);
-        // Poll 2: remaining 7 bytes + terminator
-        reads.extend_from_slice(&expected_chunk2);
-        reads.push(LOG_POLL_TERMINATOR);
-        // Poll 3: empty terminator
-        reads.push(LOG_POLL_TERMINATOR);
-
-        let (transport, writes) = MockTransport::new(reads);
-        let mut device =
-            FlashDevice::new(transport, ConnectionKind::Ft245, Some(PROTOCOL_VERSION)).unwrap();
-
-        let drained = device.log_stop_and_drain().unwrap();
-        let mut expected = expected_chunk1;
-        expected.extend_from_slice(&expected_chunk2);
-        assert_eq!(drained, expected);
-        assert_eq!(
-            &*writes.borrow(),
-            &[
-                ControlRequest::log(false).as_bytes().to_vec(),
-                vec![CMD_LOGPOLL],
-                vec![CMD_LOGPOLL],
-                vec![CMD_LOGPOLL],
-            ]
-        );
+    fn stopping_the_log_takes_what_was_buffered() {
+        let answers = [
+            Done,
+            Words([vec![7; 32]].concat()),
+            Words([vec![8; 5], vec![0; 27]].concat()),
+            Words(vec![0; 32]),
+        ];
+        let (mut device, _) = device(answers);
+        let records = device.log_stop_and_drain().unwrap();
+        assert_eq!(records, [vec![7; 32], vec![8; 5]].concat());
     }
 }

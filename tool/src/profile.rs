@@ -1,9 +1,10 @@
-//! Conventional SDR SPI NOR protocol hints for protocol 9.
+//! Conventional SDR SPI NOR protocol hints.
 //!
 //! Profiles describe transaction framing and erase geometry, not protection
 //! fidelity. Status writes are shadows; array mutations are always unprotected.
 use crate::chip::{Features, FlashChip, FlashChipExt};
-use anyhow::{Result, ensure};
+use crate::protocol::capacity_erase_bursts;
+use anyhow::{Context, Result, ensure};
 use rflasher_chips::Unlock;
 
 pub const PROFILE_SIZE: usize = 128;
@@ -46,6 +47,77 @@ impl ChipProfile {
         write_erasers(chip, &mut bytes)?;
         write_initial_state(chip.jedec_manufacturer, state, &mut bytes)?;
         Ok(Self { bytes })
+    }
+}
+
+/// The registers that describe the emulated NOR chip.
+pub struct NorConfig {
+    /// From `REG_ERASE`: the erase rows, then the SFDP table.
+    pub tables: [u64; 48],
+    /// From `REG_NOR_CHIP`; its last word commits the configuration.
+    pub chip: [u64; 7],
+}
+
+const SFDP_SIZE: usize = 128;
+const ROWS_PER_DESCRIPTOR: usize = 8;
+
+impl NorConfig {
+    /// Without a profile the chip gets the generic command set.
+    pub fn new(
+        jedec_id: [u8; 3],
+        total_size: u32,
+        supports_4byte: bool,
+        sfdp: &[u8],
+        profile: Option<&ChipProfile>,
+    ) -> Result<Self> {
+        let erase_bursts = capacity_erase_bursts(total_size)
+            .context("chip size must be a power of two between 8 bytes and 128 MiB")?;
+        ensure!(sfdp.len() <= SFDP_SIZE, "SFDP table exceeds 128 bytes");
+
+        let mut tables = [0; 48];
+        let (erase_rows, sfdp_words) = tables.split_at_mut(32);
+        // Bytes past the table read as erased flash.
+        let mut padded = [0xff; SFDP_SIZE];
+        padded[..sfdp.len()].copy_from_slice(sfdp);
+        for (word, bytes) in sfdp_words.iter_mut().zip(padded.as_chunks().0) {
+            *word = u64::from_le_bytes(*bytes);
+        }
+
+        let mut chip = [0; 7];
+        let [identity, hints @ .., erase_ops, commit] = &mut chip;
+        let [m, t, c] = jedec_id;
+        *identity = u64::from(u32::from_le_bytes([m, t, c, u8::from(supports_4byte)]))
+            | u64::from(erase_bursts) << 32;
+        if let Some(profile) = profile {
+            let (head, descriptors) = profile.bytes.split_at(32);
+            for (word, bytes) in hints.iter_mut().zip(head.as_chunks().0) {
+                *word = u64::from_le_bytes(*bytes);
+            }
+            *commit = 1 << 12;
+            for (index, (descriptor, rows)) in descriptors
+                .as_chunks::<24>()
+                .0
+                .iter()
+                .zip(erase_rows.as_chunks_mut::<ROWS_PER_DESCRIPTOR>().0)
+                .enumerate()
+            {
+                let [plain, native, count, _, regions @ ..] = descriptor;
+                *erase_ops |= u64::from(u16::from_le_bytes([*plain, *native])) << (16 * index);
+                *commit |= u64::from(*count) << (3 * index);
+                compile_erase_rows(&regions.as_chunks().0[..usize::from(*count)], rows);
+            }
+        }
+        Ok(Self { tables, chip })
+    }
+}
+
+/// One row per region: where it ends, and its block size as a burst mask.
+fn compile_erase_rows(regions: &[[u8; 4]], rows: &mut [u64]) {
+    let mut end = 0;
+    for (&[shift, count @ ..], row) in regions.iter().zip(rows) {
+        let [a, b, c] = count;
+        end += u64::from(u32::from_le_bytes([a, b, c, 0])) << shift;
+        *row = end << 24 | ((1 << shift) - 1) >> 3;
     }
 }
 
@@ -341,6 +413,106 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The configurations `tests/rflasher` runs the RTL with. After an
+    /// intended change, run this test with `UPDATE_NOR_CONFIGS=1`.
+    #[test]
+    fn compiled_configurations_match_the_ones_tested_on_the_rtl() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/rflasher/nor_configs.txt"
+        );
+        let mut compiled = String::new();
+        for name in [
+            "W25Q128.V",
+            "N25Q128",
+            "N25Q256",
+            "N25Q512",
+            "MX25L12833F",
+            "MX66L51235F",
+            "GD25Q128",
+            "GD25Q256D",
+            "IS25LP128",
+            "IS25LP512MG",
+            "S25FL128L",
+            "S25FL256L",
+            "EN25Q64",
+            "AT26DF041",
+            "AT25DF321",
+            "SST25VF016B",
+            "SST25VF032B",
+            "SST26VF016B(A)",
+            "SST26VF032B(A)",
+            "SST26VF064B(A)",
+            "MX25L25635F",
+            "W25Q256JV_Q",
+        ] {
+            let part = chip(name);
+            let state = ChipState {
+                uid: Some(*b"NORbert8"),
+                ..ChipState::default()
+            };
+            let profile = ChipProfile::build(&part, state).unwrap();
+            let config = NorConfig::new(
+                part.jedec_id_bytes(),
+                part.total_size,
+                part.supports_4byte(),
+                &[],
+                Some(&profile),
+            )
+            .unwrap();
+            compiled += name;
+            for word in config.tables.iter().chain(&config.chip) {
+                compiled += &format!(" {word:x}");
+            }
+            compiled.push('\n');
+        }
+        if std::env::var_os("UPDATE_NOR_CONFIGS").is_some() {
+            std::fs::write(path, &compiled).unwrap();
+        }
+        assert!(std::fs::read_to_string(path).unwrap() == compiled);
+    }
+
+    #[test]
+    fn profiles_compile_to_erase_rows_and_opcodes() {
+        // Nonuniform D8: 4 x 8K, 32K, n x 64K, 32K, 4 x 8K.
+        let part = chip("SST26VF016B(A)");
+        let profile = ChipProfile::build(&part, ChipState::default()).unwrap();
+        let config = NorConfig::new(
+            [0xbf, 0x26, 0x41],
+            part.total_size,
+            false,
+            &[1, 2],
+            Some(&profile),
+        )
+        .unwrap();
+        let rows: Vec<_> = config.tables[8..16]
+            .iter()
+            .map(|row| (row >> 24, (row & 0xff_ffff) * 8 + 8))
+            .collect();
+        assert_eq!(
+            rows[..5],
+            [
+                (0x8000, 0x2000),
+                (0x1_0000, 0x8000),
+                (0x1f_0000, 0x1_0000),
+                (0x1f_8000, 0x8000),
+                (0x20_0000, 0x2000)
+            ]
+        );
+        assert_eq!(config.tables[13..16], [0; 3]);
+        assert_eq!(config.tables[32], 0xffff_ffff_ffff_0201);
+        assert_eq!(config.chip[0], 0x0003_ffff_0041_26bf);
+        assert_eq!(config.chip[5], 0x00d8_0020);
+        assert_eq!(config.chip[6], 1 << 12 | 5 << 3 | 1);
+
+        // Generic chips have no erase table and no profile.
+        let generic = NorConfig::new([1, 2, 3], 1 << 27, true, &[], None).unwrap();
+        assert_eq!(generic.chip, [0x00ff_ffff_0103_0201, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(generic.tables[..32], [0; 32]);
+        assert!(NorConfig::new([0; 3], 384, false, &[], None).is_err());
+        assert!(NorConfig::new([0; 3], 1024, false, &[0; 129], None).is_err());
     }
 
     #[test]
@@ -714,7 +886,7 @@ mod tests {
         let mut part = original.clone();
         part.page_size = 512;
         assert!(ChipProfile::build(&part, ChipState::default()).is_err());
-        for size in [0, 128, 384, 128 * 1024 * 1024] {
+        for size in [0, 128, 384, 256 * 1024 * 1024] {
             part = original.clone();
             part.total_size = size;
             assert!(ChipProfile::build(&part, ChipState::default()).is_err());

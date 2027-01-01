@@ -9,7 +9,6 @@ module spi_flash_tb;
     reg [7:0] rx_data = 0;
     wire running, miso, miso_oe, tx_strobe;
     wire [7:0] tx_data;
-    reg check_early_start = 0, early_start_ack = 0;
     // Drive glue's prefetch fault inputs directly: the real flags come from
     // spi_prefetch inside spi_trx, and a genuine underrun needs a timing
     // corner the functional testbench does not reach.
@@ -29,11 +28,11 @@ module spi_flash_tb;
     wire [63:0] write_buffer;
     reg [63:0] read_buffer = 0;
     reg busy = 0, accept = 0;
-    // Holds off SDRAM ownership for the program engine (as a refresh or a
-    // host access would) without affecting the model.
+    // Holds off acceptance, as a refresh would.
     reg stall = 0;
     integer busy_cycles = 0;
     integer model_reads = 0;
+    integer accepted = 0;
     integer outside_model = 0;
     // 8 KiB of model: one SDRAM row of four banks, which is what the
     // existing page-program and AAI tests stay within.
@@ -51,18 +50,18 @@ module spi_flash_tb;
     wire ft_rx_pop, ft_tx_strobe;
     wire [7:0] ft_tx_data;
     integer ft_replies = 0;
-    reg [7:0] ft_reply [0:3];
+    reg [7:0] ft_reply [0:15];
 
     spi_trx spi (
         .clk(clk), .spi_clk(sck), .spi_reset(spi_reset), .spi_csel(cs),
         .spi_io0_in(mosi), .spi_io1_in(1'b0), .spi_io2_in(1'b1), .spi_io3_in(1'b1),
         .spi_io1_out(miso), .spi_io1_oe(miso_oe),
-        .ram_read_buffer(read_buffer), .ram_read_busy(busy),
+        .ram_read_buffer(read_buffer),
         .write_cmd(write_cmd), .write_type(write_type), .write_addr(write_addr),
         .write_len(write_len), .write_partial(write_partial), .write_done(write_done),
         .write_buf_strobe(write_strobe), .write_buf_offset(write_offset),
         .write_buf_val(write_value), .cfg_jedec_id(24'h4125bf), .cfg_4byte(cfg_4byte),
-        .cfg_profile(460'b0), .cfg_profile_valid(1'b0), .cfg_profile_epoch(32'b0),
+        .cfg_profile(332'b0), .cfg_profile_valid(1'b0), .cfg_profile_epoch(32'b0),
         .cfg_erase_wren(1'b0), .cfg_erase_waddr(5'b0), .cfg_erase_wdata(52'b0),
         .cfg_chip_erase_bursts(cfg_chip_erase_bursts), .sfdp_raddr(sfdp_addr), .sfdp_rdata(sfdp_data)
     );
@@ -72,9 +71,8 @@ module spi_flash_tb;
         .ft_rx_data_available(ft_rx_available), .ft_rx_data(ft_rx_byte),
         .ft_rx_pop(ft_rx_pop), .ft_txd_ready(1'b1),
         .ft_txd_strobe(ft_tx_strobe), .ft_txd_data(ft_tx_data),
-        .sdram_access_cmd(access), .sdram_access_addr(access_addr), .sdram_cmd_busy(busy || stall),
-        .sdram_access_accept(accept),
-        .sdram_read_busy(1'b0), .sdram_read_buffer(read_buffer), .sdram_write_buffer(write_buffer),
+        .sdram_access_cmd(access), .sdram_access_addr(access_addr), .sdram_cmd_busy(busy),
+        .sdram_access_accept(accept), .sdram_read_busy(1'b0), .sdram_read_buffer(read_buffer), .sdram_write_buffer(write_buffer),
         .spi_reset(spi_reset), .spi_csel(cs), .spi_cmd_write(write_cmd),
         .spi_write_type(write_type), .spi_write_addr(write_addr), .spi_write_len(write_len),
         .spi_write_partial(write_partial),
@@ -82,17 +80,10 @@ module spi_flash_tb;
         .spi_write_buf_offset(write_offset), .spi_write_buf_val(write_value),
         .spi_clk(sck),
         .sfdp_raddr(sfdp_addr), .sfdp_rdata(sfdp_data), .spi_running(running),
-        .log_fifo_data_available(1'b0), .log_fifo_read_data(8'b0),
+        .log_record(36'b0), .sd_ram_req(1'b0), .sd_dma_busy(1'b0), .ft_bus_reset(1'b0),
         .log_addr_valid_sync(1'b0), .log_addr_sync(24'b0), .spi_active_sync(1'b0),
         .prefetch_underrun(prefetch_underrun), .prefetch_thin(prefetch_thin)
     );
-
-    always @(posedge clk) begin
-        if (check_early_start && tx_strobe) begin
-            if (!running || tx_data !== 8'h01) $fatal(1, "START acknowledged before SPI was ready");
-            early_start_ack <= 1;
-        end
-    end
 
     // Model only the glue-facing interface, not SDRAM electrical timings.
     // sdram_controller_tb separately exercises the real controller.
@@ -102,10 +93,10 @@ module spi_flash_tb;
             busy_cycles <= busy_cycles - 1;
             if (busy_cycles == 1) busy <= 0;
         end
-        if (access != 0 && !busy) begin
-            accept <= 1;
+        if (access != 0 && !busy && !stall) begin
+            accept <= 1; accepted = accepted + 1;
             busy <= 1;
-            busy_cycles <= access == 3 ? 3 : 10;
+            busy_cycles <= 10;
             // The model flattens (row 0, bank, column) into 8 KiB, so a
             // second row would alias onto the first. A truncated index would
             // make two addresses share a byte, so accesses outside the
@@ -126,28 +117,20 @@ module spi_flash_tb;
     end
 
     task host_byte(input [7:0] b);
-        integer waited;
-        reg await_start;
-        await_start = b == 8'h34 && dut.host_i.cmd_idle;
-        if (await_start) last_reply = 0;
         @(negedge clk); rx_data = b; rx_strobe = 1;
         @(negedge clk); rx_strobe = 0;
         repeat (10) @(negedge clk); // One byte per 12 system clocks
-        // STOP cancels/scrubs pending SPI page data; START may ACK later.
-        // Keep the explicit boot-time early-START timing check below.
-        if (await_start && !check_early_start) begin
-            waited = 0;
-            while (!last_reply && waited < 1024) begin @(negedge clk); waited++; end
-            if (!last_reply) $fatal(1, "START did not acknowledge page-buffer scrub");
-        end
     endtask
+    wire host_tx_strobe = tx_strobe;
+    wire [7:0] host_tx_data = tx_data;
+    `include "host_bus.svh"
 
     // FT245 receive FIFO model (declared above): pop advances the head,
     // and FT245-side replies are recorded apart from UART ones.
     always @(posedge clk) begin
         if (ft_rx_pop) ft_head <= ft_head + 1;
         if (ft_tx_strobe) begin
-            if (ft_replies < 4) ft_reply[ft_replies] <= ft_tx_data;
+            if (ft_replies < 16) ft_reply[ft_replies] <= ft_tx_data;
             ft_replies <= ft_replies + 1;
         end
     end
@@ -158,119 +141,50 @@ module spi_flash_tb;
         ft_tail = ft_tail + 1;
     endtask
 
-    // Record every host reply so a query task can inspect the byte that
-    // came back, and fail if the command produced none.
-    reg last_reply = 0;
-    reg [7:0] last_reply_byte = 8'hxx;
-    always @(posedge clk) begin
-        if (tx_strobe) begin
-            last_reply <= 1;
-            last_reply_byte <= tx_data;
-        end
-    end
-
-    // Send an argument-free host command and return its reply byte. Fails
-    // if nothing comes back, so a missing handler cannot pass silently.
-    task automatic host_query(input [7:0] opcode, output [7:0] reply);
-        last_reply = 0;
-        host_byte(opcode);
-        if (!last_reply) $fatal(1, "command %h produced no reply", opcode);
-        reply = last_reply_byte;
-    endtask
-
-    // A fault must be visible to the host after the transaction that raised
-    // it ended, and one read must both report and clear it.
+    // The real flags come from the SPI clock domain; check that they reach
+    // the register. host_bus_tb covers the latch itself.
     task automatic check_prefetch_faults;
-        reg [7:0] reply;
-        prefetch_underrun = 0; prefetch_thin = 0;
-        repeat (4) @(negedge clk);
-        host_query(8'h3b, reply);
-        if (reply !== 8'h80) $fatal(1, "clean prefetch reported %h", reply);
-
-        // Underrun only: bit 0.
         prefetch_underrun = 1;
         repeat (4) @(negedge clk);
-        host_query(8'h3b, reply);
-        if (reply !== 8'h81) $fatal(1, "underrun reported %h, expected 81", reply);
-        // The SPI flag stays high through the CS gap. A second host read
-        // must not mistake that same level for a new fault.
-        host_query(8'h3b, reply);
-        if (reply !== 8'h80) $fatal(1, "underrun reported twice: %h", reply);
-        prefetch_underrun = 0;
-        repeat (4) @(negedge clk);
-        prefetch_underrun = 1;
-        repeat (4) @(negedge clk);
-        host_query(8'h3b, reply);
-        if (reply !== 8'h81) $fatal(1, "new underrun not reported: %h", reply);
-        prefetch_underrun = 0;
-        host_query(8'h3b, reply);
-        if (reply !== 8'h80) $fatal(1, "new underrun not cleared: %h", reply);
-
-        // Both flags at once: bits 0 and 1.
-        prefetch_underrun = 1; prefetch_thin = 1;
-        repeat (4) @(negedge clk);
-        prefetch_underrun = 0; prefetch_thin = 0;
-        host_query(8'h3b, reply);
-        if (reply !== 8'h83) $fatal(1, "both faults reported %h, expected 83", reply);
-
-        // Thin alone: bit 1.
-        prefetch_thin = 1;
+        reg_expect(REG_FAULTS, 1);
+        reg_expect(REG_FAULTS, 0);
+        prefetch_underrun = 0; prefetch_thin = 1;
         repeat (4) @(negedge clk);
         prefetch_thin = 0;
-        host_query(8'h3b, reply);
-        if (reply !== 8'h82) $fatal(1, "thin reported %h, expected 82", reply);
-
-        // Reset must drop a latched fault, and the SPI flag still being
-        // high from before the reset is not a new fault.
-        prefetch_underrun = 1;
-        repeat (8) @(negedge clk);
-        reset = 1;
-        repeat (4) @(negedge clk);
-        reset = 0;
-        repeat (8) @(negedge clk);
-        host_query(8'h3b, reply);
-        if (reply !== 8'h80) $fatal(1, "reset left fault latched: %h", reply);
-        // A fault after the reset is still reported.
-        prefetch_underrun = 0;
-        repeat (4) @(negedge clk);
-        prefetch_underrun = 1;
-        repeat (4) @(negedge clk);
-        prefetch_underrun = 0;
-        host_query(8'h3b, reply);
-        if (reply !== 8'h81) $fatal(1, "fault after reset reported %h, expected 81", reply);
+        reg_expect(REG_FAULTS, 2);
     endtask
 
-    // PREFETCH is argument-free and must be answered over FT245 while the
-    // target holds CS low, without leaving anything in the RX FIFO that
-    // would block the next always-safe command.
-    task automatic check_prefetch_ft245_while_selected;
+    // Registers must answer over FT245 while the target holds CS low.
+    task automatic check_ft245_while_selected;
         integer waited;
+        reg [63:0] header;
+        header = {REG_BASE + 32'(REG_STATUS), 16'd1, 8'h77, BUS_READ};
         ft_replies = 0;
         select_spi;
-        repeat (4) @(negedge clk);
-        ft_push(8'h3b);
-        ft_push(8'h36);
+        for (integer i = 0; i < 8; i++) ft_push(header[i*8 +: 8]);
         waited = 0;
-        while (ft_replies < 2 && waited < 200) begin
-            @(negedge clk);
-            waited++;
-        end
-        if (ft_replies != 2)
-            $fatal(1, "FT245 PREFETCH+STATUS with CS low got %0d replies", ft_replies);
-        if (ft_reply[0] !== 8'h80) $fatal(1, "FT245 PREFETCH reported %h", ft_reply[0]);
-        if (ft_reply[1] !== 8'h01) $fatal(1, "FT245 STATUS reported %h", ft_reply[1]);
-        if (ft_head != ft_tail) $fatal(1, "FT245 RX FIFO not drained with CS low");
+        while (ft_replies < 16 && waited < 400) begin @(negedge clk); waited++; end
+        if (ft_replies != 16 || ft_reply[0] !== 8'h07 || ft_reply[8] !== BUS_STATUS ||
+            ft_reply[9] !== 8'h77 || ft_reply[10] !== 0)
+            $fatal(1, "FT245 STATUS with CS low: %0d bytes, status %h", ft_replies, ft_reply[0]);
         deselect_spi;
     endtask
 
-    task configure_sfdp(input integer length, input [7:0] seed,
-                        input integer payload_count = -1);
-        host_byte(8'h33);
-        host_byte(8'hbf); host_byte(8'h25); host_byte(8'h41);
-        host_byte(0); host_byte(0); host_byte(8'hff); host_byte(8'hff);
-        host_byte(8'(length));
-        for (integer i = 0; i < (payload_count < 0 ? length : payload_count); i++)
-            host_byte(8'(i) ^ seed);
+    // Stop, load an SFDP table padded to 128 bytes, and commit.
+    task automatic configure_sfdp(input integer length, input [7:0] seed);
+        reg [63:0] w;
+        bit refused;
+        host_stop;
+        host_header(BUS_WRITE, REG_BASE + 32'(REG_SFDP), 16);
+        for (integer i = 0; i < 16; i++) begin
+            for (integer b = 0; b < 8; b++)
+                w[b*8 +: 8] = i*8+b < length ? 8'(i*8+b) ^ seed : 8'hff;
+            host_word(w);
+        end
+        host_status(refused);
+        if (refused) $fatal(1, "SFDP write refused");
+        reg_write(REG_NOR_COMMIT, 0);
+        reg_write(REG_RUN, 1);
     endtask
 
     task spi_byte(input [7:0] b, output [7:0] result);
@@ -438,14 +352,17 @@ module spi_flash_tb;
     // started polling WIP. The command must survive those transactions.
     task automatic check_delayed_program_start;
         reg [7:0] status;
+        integer accepted_before;
         command(8'h06);
         select_spi; send(8'h02); address('h1f4); send(8'h5a);
-        stall = 1;
+        stall = 1; accepted_before = accepted;
         deselect_spi;
         repeat (3) begin
             read_status(status);
             if (!status[0]) $fatal(1, "WIP clear while the program could not start");
         end
+        if (access == 0 || accepted != accepted_before)
+            $fatal(1, "program did not wait for a stalled SDRAM");
         stall = 0;
         poll_done;
         expected['h1f4] &= 8'h5a;
@@ -562,91 +479,24 @@ module spi_flash_tb;
         deselect_spi;
     endtask
 
-    // Four real erase descriptors covering the configured 512 KiB, with
-    // an optional opcode collision in the final descriptor only. Keep
-    // its geometry valid so the opcode validator must catch the error.
-    task automatic check_profile_reply(input bit bad_fourth, input bit stall_tx);
-        integer waited;
-        host_byte(8'h3c);
-        for (integer i = 0; i < 127; i++) begin
-            case (i)
-                0: host_byte(2);    // Format 2
-                28: host_byte(8);   // Page shift
-                32: host_byte(8'h20);
-                56: host_byte(8'h52);
-                80: host_byte(8'hd8);
-                104: host_byte(8'h81);
-                105: host_byte(bad_fourth ? 8'h20 : 8'h00);
-                34, 37, 58, 61, 82, 85, 106, 109: host_byte(1);
-                36, 60, 84, 108: host_byte(19); // 1 x 512 KiB per descriptor
-                default: host_byte(0);
-            endcase
-        end
-        @(negedge clk);
-        last_reply = 0;
-        tx_ready = !stall_tx;
-        rx_data = 0;
-        rx_strobe = 1;
-        @(negedge clk); rx_strobe = 0;
-        if (stall_tx) begin
-            repeat (32) @(negedge clk);
-            if (last_reply) $fatal(1, "CHIPPROFILE ACK ignored TX backpressure");
-            tx_ready = 1;
-        end
-        waited = 0;
-        while (!last_reply && waited < 32) begin @(negedge clk); waited++; end
-        if (!last_reply || last_reply_byte !== (bad_fourth ? 8'h02 : 8'h01))
-            $fatal(1, "wrong CHIPPROFILE reply: invalid=%b stalled=%b byte=%h", bad_fourth, stall_tx, last_reply_byte);
-        // Match the reply latency both from the final RX byte (including the
-        // 1-cycle shared reply_pending stage) and from TX-ready after a stall.
-        if (waited != (stall_tx ? 3 : 17))
-            $fatal(1, "CHIPPROFILE ACK latency changed: stalled=%b cycles=%0d", stall_tx, waited);
-        host_byte(8'h34);
-        if (running == bad_fourth || last_reply_byte !== (bad_fourth ? 8'h02 : 8'h01))
-            $fatal(1, "START did not reflect profile validation: invalid=%b stalled=%b", bad_fourth, stall_tx);
-        if (!bad_fourth) host_byte(8'h35);
-    endtask
-
     initial begin
         for (integer i = 0; i < 1024; i++) memory[i] = '1;
         for (integer i = 0; i < 8192; i++) expected[i] = '1;
         repeat (4) @(negedge clk); reset = 0;
 
-        // Prefetch diagnostics first: the reply must be correct before any
-        // SPI traffic can raise a real flag.
+        repeat (300) @(negedge clk);
         check_prefetch_faults;
 
-        // Deliberately configure before a 128-cycle RAM scrub could finish.
-        configure_sfdp(1, 8'ha5);
-        check_early_start = 1;
-        host_byte(8'h34);
-        if (running) $fatal(1, "Early START enabled SPI before page-buffer initialization");
-        wait (early_start_ack); check_early_start = 0;
-        read_sfdp(0, 260, 1, 8'ha5);
-        check_prefetch_ft245_while_selected;
-
-        host_byte(8'h35); configure_sfdp(128, 8'ha5); host_byte(8'h34);
-        for (integer start = 0; start < 128; start++) read_sfdp(start, 260, 128, 8'ha5);
-        // Reconfiguration must not expose a previous longer table.
-        host_byte(8'h35); configure_sfdp(3, 8'h39); host_byte(8'h34);
-        read_sfdp(0, 130, 3, 8'h39);
-        host_byte(8'h35); configure_sfdp(0, 0); host_byte(8'h34);
+        // SFDP reads as erased until a table is committed.
+        reg_write(REG_RUN, 1);
         read_sfdp(0, 130, 0, 0);
-        host_byte(8'h35); configure_sfdp(128, 8'h84, 2);
-        repeat (4200000) @(negedge clk); // Incomplete payload command times out (2^22 cycles)
-        host_byte(8'h34);
-        if (running || last_reply_byte !== 8'h02) $fatal(1, "START accepted partial CHIPCONFIG");
-        configure_sfdp(2, 8'h84); host_byte(8'h34);
+        check_ft245_while_selected;
+        configure_sfdp(128, 8'ha5);
+        for (integer start = 0; start < 128; start++) read_sfdp(start, 260, 128, 8'ha5);
+        configure_sfdp(3, 8'h39);
+        read_sfdp(0, 130, 3, 8'h39);
+        configure_sfdp(2, 8'h84);
         read_sfdp(0, 130, 2, 8'h84);
-        host_byte(8'h35); host_byte(8'h3c); host_byte(1);
-        repeat (4200000) @(negedge clk);
-        host_byte(8'h34);
-        if (running || last_reply_byte !== 8'h02) $fatal(1, "START accepted partial CHIPPROFILE");
-        check_profile_reply(1'b1, 1'b0);
-        check_profile_reply(1'b0, 1'b0);
-        check_profile_reply(1'b1, 1'b1);
-        check_profile_reply(1'b0, 1'b1);
-        configure_sfdp(2, 8'h84); host_byte(8'h34);
 
         page_program('h1ff, 2, 8'ha5);  // Partial page wrapping at byte 255
         page_program('h106, 1, 8'h55);  // Preserve untouched bytes; NOR AND
@@ -722,21 +572,19 @@ module spi_flash_tb;
         check_memory;
         // Five erases above execute outside the 8 KiB model: three 4 KiB
         // sectors (512 bursts each) plus the 32 KiB (4096) and 64 KiB
-        // (8192) forms. Each burst costs two SDRAM accesses (activate +
-        // write), so the count is exact: a decode bug that strays outside
-        // the model can no longer hide behind the long erases.
-        $display("      %0d SDRAM accesses fell outside the modelled row (the long erases)",
-                 outside_model);
-        if (outside_model !== 2*(512+512+4096+8192+512))
-            $fatal(1, "out-of-model accesses %0d, expected 27648", outside_model);
+        // (8192) forms. The count is exact: a decode bug that strays
+        // outside the model cannot hide behind the long erases.
+        if (outside_model !== 512+512+4096+8192+512)
+            $fatal(1, "out-of-model accesses %0d, expected 13824", outside_model);
 
         // Reset invalidates SFDP, even though the BSRAM itself retains data.
-        host_byte(8'h35); configure_sfdp(128, 8'h72);
+        configure_sfdp(128, 8'h72);
         @(negedge clk); reset = 1;
         repeat (4) @(negedge clk); reset = 0;
-        host_byte(8'h34); wait (running);
+        repeat (300) @(negedge clk);
+        reg_write(REG_RUN, 1);
         read_sfdp(0, 130, 0, 0);
-        $display("PASS SPI: prefetch fault latch incl. FT245 with CS low, SFDP/startup/reconfigure/reset, PP/wrap/AND, AAI/alignment/bounds/cleanup, 4-byte address decode and mode commands");
+        $display("PASS SPI: prefetch faults, FT245 with CS low, SFDP/reconfigure/reset, PP/wrap/AND, AAI/alignment/bounds/cleanup, 4-byte address decode and mode commands");
         $finish;
     end
 

@@ -103,11 +103,16 @@ fn open_device(cli: &Cli) -> Result<FlashDevice> {
 
 fn cmd_version(cli: &Cli) -> Result<()> {
     let mut device = open_device(cli)?;
-    let version = device.get_version()?;
-    println!("Protocol version: {version}");
-    if version != PROTOCOL_VERSION {
-        eprintln!("Note: connected to compatible protocol version {version}");
-    }
+    let identity = device.identify()?;
+    println!("Protocol version: {}", identity.version);
+    println!(
+        "Backing store: {} MiB",
+        identity.dram_bytes() / (1024 * 1024)
+    );
+    println!(
+        "Emulates: SPI NOR{}",
+        if identity.sd_card() { ", SD card" } else { "" }
+    );
     Ok(())
 }
 
@@ -334,8 +339,6 @@ fn cmd_configure(
         );
     }
 
-    // Send to FPGA.  Must be stopped while CHIPCONFIG is processed,
-    // otherwise spi_trx could read inconsistent cfg_* values mid-transfer.
     let mut device = open_device(cli)?;
     device.configure_chip(chip, state)?;
 
@@ -377,15 +380,15 @@ fn cmd_toctou(cli: &Cli, action: &ToctouAction) -> Result<()> {
             eprintln!("Use 'toctou arm {}' to activate.", index);
         }
         ToctouAction::Arm { index } => {
-            device.toctou_arm(*index)?;
+            device.toctou_control(*index, TrapControl::Arm)?;
             eprintln!("Trap {} armed.", index);
         }
         ToctouAction::Disarm { index } => {
-            device.toctou_disarm(*index)?;
+            device.toctou_control(*index, TrapControl::Disarm)?;
             eprintln!("Trap {} disarmed.", index);
         }
         ToctouAction::Reset { index } => {
-            device.toctou_reset(*index)?;
+            device.toctou_control(*index, TrapControl::Reset)?;
             eprintln!("Trap {} reset (triggered flag cleared).", index);
         }
         ToctouAction::ResetAll => {
@@ -474,9 +477,12 @@ fn cmd_mode(cli: &Cli, mode: Option<CliMode>) -> Result<()> {
     let mut device = open_device(cli)?;
     let active = match mode {
         None => device.get_mode()?,
-        Some(CliMode::Nor) => device.set_mode(EmulationMode::Nor)?,
-        Some(CliMode::Sd) => device.set_mode(EmulationMode::Sd)?,
+        Some(CliMode::Nor) => EmulationMode::Nor,
+        Some(CliMode::Sd) => EmulationMode::Sd,
     };
+    if mode.is_some() {
+        device.set_mode(active)?;
+    }
     println!(
         "Emulation mode: {}",
         match active {

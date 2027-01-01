@@ -1,9 +1,9 @@
 # SPI-NOR controller compatibility
 
-Protocol 9 separates JEDEC identity and transaction framing from chip internals.
+Chip profiles separate JEDEC identity and transaction framing from chip internals.
 The CLI and browser share `ChipProfile::build`; there is no protection-policy
 whitelist. Conventional SDR SPI-NOR definitions are accepted when their geometry
-fits 64 MiB SDRAM, power-of-two pages of 1–256 bytes, four addressed erase
+fits the board's DRAM (at most 128 MiB), power-of-two pages of 1–256 bytes, four addressed erase
 commands and five contiguous regions per command. Invalid definitions fail
 before any transport I/O.
 
@@ -76,15 +76,15 @@ QER is zero because reads are not QE-gated, and QPI/DTR/octal are not advertised
 Micron default mode/dummy fields differ from generic ones and match the engine.
 Unsupported SFDP tables are blank, not fabricated. Profile reads past the
 bounded 128-byte table return FF rather than aliasing its header. Low-level
-CHIPCONFIG remains an explicit legacy/synthetic interface.
+`configure` without a profile remains an explicit synthetic interface.
 
 ## Wire format and implementation
 
-CHIPCONFIG `33` is unchanged. CHIPPROFILE `3C` accepts exactly 128 bytes while
-stopped, now with **format 2** and **protocol 9**. Old format 1 is rejected. ACK
-is `01` for success, `02` for invalid configuration; partial/timed-out/invalid
-configuration blocks START. The host validates before I/O, and FPGA independently
-validates structure/geometry before publishing, incrementing epoch or ACKing.
+`ChipProfile::build` validates a chip and produces the 128-byte format 2 image
+below. `NorConfig` compiles it into the registers of `src/host_protocol.vh`:
+bytes 0-31 as they are, the erase opcodes and region counts, and one table row
+per erase region. The FPGA does not check their contents. It refuses to run a
+configuration that was not completed with `REG_NOR_COMMIT`.
 
 | Byte | Format2 field |
 |---|---|
@@ -111,11 +111,10 @@ block count. Active regions must align globally and exactly cover capacity.
 
 A BRAM opcode ROM contains paired descriptors for the two possible final
 command bits. It is read synchronously on the penultimate bit, then selected
-without adding a master clock. Geometry is compiled through three arithmetic
-stages while stopped into 32×50-bit system-write/SCK-read RAM. SPI scans five
-region ends during the final address byte with one comparator. The retained
-460-bit internal port contains only 332 control bits and 128 constant zeros;
-there is no sector map. Small protocol shadows correctly remain registers.
+without adding a master clock. The host compiles erase geometry into a
+32×52-bit system-write/SCK-read RAM. SPI scans five region ends during the
+final address byte with one comparator. There is no sector map. Small protocol
+shadows remain registers.
 
 ## Verification
 

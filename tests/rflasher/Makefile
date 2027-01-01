@@ -2,7 +2,7 @@ NORBERT_RTL_ROOT ?= ../..
 RTL := $(abspath $(NORBERT_RTL_ROOT))
 HERE := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 BUILD ?= $(HERE)build
-SOURCES := $(addprefix $(RTL)/src/,spi_trx.v spi_prefetch.v glue.v spi_program.v host_protocol.v chip_profile_store.v sdram_client_mux.v)
+SOURCES := $(addprefix $(RTL)/src/,spi_trx.v spi_prefetch.v glue.v spi_program.v host_bus.v host_regs.v toctou.v dram_arb.v fifo.v)
 
 .PHONY: test-rflasher test-flashprog bridge clean
 bridge: $(BUILD)/Vwrapper

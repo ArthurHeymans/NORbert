@@ -14,7 +14,7 @@ NORbert uses a [Sipeed Tang Primer 25K](https://wiki.sipeed.com/hardware/en/tang
 - **Pipelined prefetch**: SDRAM reads are issued during SPI address/dummy phases so data is ready on the first clock edge
 - **2 Mbaud UART** interface for loading and dumping images from a host PC
 - **FT245 asynchronous FIFO** via FT2232H for faster bulk transfers (requires one-time EEPROM configuration)
-- **SPI bus logging**: real-time command/address/byte-count packets drained over either transport via a 512-byte ring FIFO (`monitor` subcommand)
+- **SPI bus logging**: real-time command, address and byte-count records drained over either transport from a 512-entry ring (`monitor` subcommand)
 - **TOCTOU traps**: four independent address-match entries that transparently redirect reads to a different SDRAM location on the second access, for exercising verify-then-use flows
 - **Target flash #HOLD control**: drive IO3 low to silence a real flash chip sharing the SPI bus
 
@@ -66,13 +66,13 @@ the released `CMD` line.
 SD and NOR share the same DDR3. Loading an SD image at address zero replaces
 NOR data in that range. Save any NOR data you need before loading the SD image.
 
-Switch modes and configure geometry while emulation is stopped (protocol v10):
+Switch modes and configure geometry while emulation is stopped:
 
 ```sh
 spi-flash-tool --usb stop
 spi-flash-tool --usb mode sd
 spi-flash-tool --usb sd-config           # full 128 MiB, read-write, 25 MHz Default Speed
-spi-flash-tool --usb load sdcard.img     # loads up to 128 MiB over --usb (UART is capped at 64 MiB)
+spi-flash-tool --usb load sdcard.img     # up to 128 MiB
 spi-flash-tool --usb start
 spi-flash-tool --usb monitor             # logs SD CMD/ACMD traffic in real time
 ```
@@ -192,15 +192,16 @@ Per-change mapped LUT counts are in [RTL utilization](docs/rtl-utilization.md).
 
 ```sh
 make lint                   # Yosys synthesis checks and Verilator lint
-make test                   # SPI, host protocol, SDRAM, TOCTOU, FIFO, logger, UART, FT245
+make test                   # SPI, host bus, SDRAM, TOCTOU, FIFO, logger, UART, FT245
 make test-gate              # the same benches on the Yosys GW5A netlist
 ```
 
 Run the SymbiYosys checks with `nix develop .#formal --command make test-formal`.
 The DDR3 bridge proof checks that neither SPI buffer publishes data from a
 cancelled read; cover traces exercise late lower and full responses and a
-successful read afterwards. The host protocol proof checks that a posted DRAM
-request is held until acceptance and that USB reset drops old replies. These
+successful read afterwards. The host session proof checks that a posted DRAM
+request and its payload hold until the controller is done with them, and that
+nothing of a lost USB session reaches the next one. These
 checks verify digital interfaces, not DDR timing or CDC sign-off. Logs and
 traces are written under `impl/formal/`.
 
@@ -214,9 +215,9 @@ three- versus four-byte addressing: every four-byte read command at all start
 offsets, the 0xB7/0xE9 address-mode pair, the four-byte program and erase
 forms, and a chip that ignores the mode commands entirely.
 The transport and buffer blocks are covered by their own benches: the FIFO
-against a queue model (`tests/fifo_tb.sv`), the logger's byte stream against
-the format the host decoder expects (`tests/logger_tb.sv`), the UART over all
-256 byte values in both transmitter configurations (`tests/uart_tb.sv`), and
+against a queue model (`tests/fifo_tb.sv`), the logger's records and loss
+accounting (`tests/logger_tb.sv`), the UART over all 256 byte values, including
+from a sender with its own clock (`tests/uart_tb.sv`), and
 the FT245 handshake against a time-accurate FT2232H model (`tests/ft245_tb.sv`).
 They use a burst-level memory model or a clock-only PLL stub; they do not replace
 Gowin timing analysis or hardware validation of SDRAM pin timing.
@@ -229,7 +230,7 @@ make tool
 
 This builds `spi-flash-tool` at `tool/target/release/spi-flash-tool`.
 
-Chip selection requires protocol 9 and configures controller-facing SPI-NOR
+Chip selection configures controller-facing SPI-NOR
 framing, erase geometry and addressing—not just the JEDEC ID. The CLI and
 browser share a permissive builder, without a protection-policy whitelist.
 Emulation starts unprotected; BP/WP/lock writes do not block array operations.
@@ -382,18 +383,12 @@ TXN#   COMMAND            ADDRESS    INFO
        end: 4097 bytes from 0x001000
 ```
 
-The monitor also tracks double-reads of the same (opcode, address) pair and flags them as TOCTOU candidates. Press Ctrl+C to stop. The underlying protocol is a poll-based ring-buffer drain (`CMD_LOGPOLL` = 0x3A); packet types are `0xA1` (command), `0xA2` (address), `0xA3` (end + byte count), `0xA4` (TOCTOU trap fired), and `0xA6` (dropped event count), with `0xA0` as the per-poll terminator. Log bytes equal to `0xA0` or `0xA5` are sent as `0xA5 0x00` and `0xA5 0x05`.
+The monitor also tracks double-reads of the same (opcode, address) pair and flags them as TOCTOU candidates. Press Ctrl+C to stop.
 
-The byte ring holds 503 bytes, backed by six queued capture frames and one
-frame being emitted. Each frame holds all events seen on one system edge;
-frames are served in capture order, with CMD, ADDR, TRAP, END order for ties.
-When the frame queue fills, new events are dropped without overwriting old
-payloads. A `0xA6` packet reports the gap with a two-byte big-endian count
-(saturated at 65535) before later accepted events. The monitor displays
-`LOG GAP` and discards the previous transaction association. A transaction
-can still lose some packets and keep others, but surviving packets stay
-whole and chronological. `tests/logger_tb.sv` checks cross-type ordering
-behind a full ring and accounts for every retained or dropped event.
+The FPGA buffers 512 records in capture order, with CMD, ADDR, TRAP, END order
+for events of the same clock. When the buffer is full, new events are dropped
+without touching older ones, and a record with their number marks the gap
+before the next event that was kept.
 
 ### TOCTOU traps
 
@@ -551,17 +546,18 @@ src/
   spi_prefetch.v  SDRAM burst requests, ping-pong buffer selection and the prefetch fault flags
   sdram.v      Dual-chip SDRAM controller, byte-serial bursts, ping-pong prefetch
   spi_flash_cmds.vh  Emulated SPI flash opcodes and read wait states
-  host_protocol.vh   Host serial protocol opcodes and log packet types
-  glue.v       Composition of independent host and SPI program clients
-  host_protocol.v  UART/FT245 protocol, configuration, TOCTOU, LOGPOLL, fault latch and LEDs
-  chip_profile_store.v  Streamed profile validation and compiled erase geometry
+  host_protocol.vh   Host bus framing, register map and log records
+  glue.v       Host bus, registers, traps, program engine and DRAM clients
+  host_bus.v   Framed 64-bit read/write bus over UART and FT245/USB
+  host_regs.v  Run control, target configuration, status and prefetch faults
+  toctou.v     TOCTOU trap comparison and redirect
   spi_program.v    Page-buffer BSRAM, NOR program/erase/RMW and completion
-  sdram_client_mux.v  Stable client ownership and acceptance routing
-  logger.v     Ordered capture-frame queue, loss accounting and 512-byte output FIFO
+  dram_arb.v   One DRAM request at a time from the host, program engine and SD card
+  logger.v     Activity records in a 512-entry ring, with loss accounting
   uart.v       UART TX/RX (2 Mbaud)
   ft245.v      FT2232H async 245 FIFO interface
   fifo.v       Synchronous FIFO (first-word-fall-through)
-  util.v       Clock divider, PWM, synchronizers
+  util.v       Clock divider
   pll.v        PLL: 50MHz -> 120MHz with phase-shifted outputs
 tool/
   src/main.rs  Host-side CLI (Rust) for loading/dumping/monitoring/TOCTOU over UART or FT245
@@ -569,63 +565,39 @@ tool/
   src/sfdp.rs  SFDP/BFPT table generation from chip definitions
 ```
 
-## Serial protocol
+## Host protocol
 
-`src/host_protocol.vh` defines these values for the FPGA; `cargo test` checks
-that `tool/src/protocol.rs` matches it.
+The host reads and writes 64-bit little-endian words on one address space:
+DRAM bursts from zero, registers from `0x10000000`.
+[`src/host_protocol.vh`](src/host_protocol.vh) documents every register and
+field; `cargo test` checks that `tool/src/protocol.rs` matches it.
 
-All opcodes reply with a single `0x01` ACK unless otherwise noted. The FPGA
-accepts command bytes from whichever port (UART or FT245) first delivers one
-while the parser is idle, and routes the response back to the same port.
-Each port has a receive FIFO; while a command is in progress, bytes from the
-other port wait there until it completes. A parser left mid-command returns
-to idle after ~546 us without a byte, or ~35 ms inside a RAMWRITE payload, so
-a USB stall within a data block is not mistaken for an abandoned command.
+A request is a header word, followed by the data words of a write:
 
-`VERSION` reports protocol 9. The host tool talks to versions 3 through its
-own version and enables commands by capability, but refuses newer bitstreams
-rather than guessing their protocol. Catalog chip compatibility needs both a
-protocol 9 bitstream and a matching tool; raw legacy configuration remains
-available on older supported versions.
+| Bits | Field |
+|---|---|
+| 7:0 | `0xB0` read, `0xB1` write |
+| 15:8 | Tag, echoed in the reply |
+| 31:16 | Length in words, 1 to 65535 |
+| 63:32 | Word address, incremented per word |
 
-| Opcode | Name       | Args                                                | Reply                            |
-|--------|------------|-----------------------------------------------------|----------------------------------|
-| `0x30` | VERSION    | none                                                | 1 byte (current: `0x09`)         |
-| `0x31` | RAMREAD    | 3-byte burst addr + 2-byte burst count              | `count*8` data bytes             |
-| `0x32` | RAMWRITE   | 3-byte burst addr + 2-byte burst count + data       | `0x01`                           |
-| `0x33` | CHIPCONFIG | JEDEC(3) + flags + erase_bursts(3) + sfdp_len + sfdp| `0x01`                           |
-| `0x34` | START      | none -- enable SPI emulation                        | `0x01`                           |
-| `0x35` | STOP       | none -- hold spi_trx in reset                       | `0x01`                           |
-| `0x36` | STATUS     | none                                                | `0x01` running / `0x02` stopped  |
-| `0x37` | HOLDCTL    | 1 byte: `0x01` assert, `0x00` release               | `0x01`                           |
-| `0x38` | LOGCTL     | 1 byte: `0x01` start capture, `0x00` stop capture   | `0x01`                           |
-| `0x39` | TOCTOU     | sub-command + args (see below)                      | `0x01`                           |
-| `0x3A` | LOGPOLL    | none                                                | log bytes terminated by `0xA0`   |
-| `0x3B` | PREFETCH   | none                                                | 1 byte: `0x80` valid + `0x01` underrun + `0x02` thin |
-| `0x3C` | CHIPPROFILE | 128-byte format 2 compatibility packet, while stopped | `0x01` accepted / `0x02` invalid |
+The reply is the data words of a read, then one status word: `0xB2`, the tag,
+and bit 16 set if any word was refused. Refused writes change nothing and
+refused reads return zero.
 
-A clean PREFETCH reply is `0x80` (not `0x00`, which the host discards as
-transport noise); `0x81`, `0x82` and `0x83` report faults. PREFETCH is a
-single byte with no argument, like STATUS. It is safe to issue in any
-emulation state, and reading it clears the flags it reports, so a fault is
-reported to exactly one reader.
+Registers answer in every state, on either port. DRAM and the target
+configuration are refused unless emulation is stopped and drained: write 0 to
+`REG_RUN`, then poll `REG_STATUS` until `BUSY` clears. Writing any NOR
+configuration register blocks starting until `REG_NOR_COMMIT` is written, so a
+half-written configuration never runs.
 
-TOCTOU sub-commands (all prefixed with opcode `0x39`):
+A port owns the bus from its header to the end of the reply; the other port's
+bytes wait. Bytes that cannot start a header are skipped. A frame that stalls
+for about 40 ms is dropped, as is everything a USB reset interrupts, but a
+request already handed to DRAM still completes.
 
-| Sub    | Name      | Args                                                 |
-|--------|-----------|------------------------------------------------------|
-| `0x01` | SET       | index + start(3) + mask(3) + replace(3), all big-endian |
-| `0x02` | ARM       | index                                                |
-| `0x03` | DISARM    | index                                                |
-| `0x04` | RESET     | index -- clear triggered flag                        |
-| `0x05` | RESET_ALL | none -- disarm + clear all four                      |
-
-RAMREAD/RAMWRITE/CHIPCONFIG/CHIPPROFILE require stopped emulation. STOP is a
-drain barrier: it cancels uncommitted mutations and ACKs only after accepted
-array work drains and page flags are scrubbed. START returns `0x02` for an
-incomplete/invalid configuration. SDRAM-owning command bytes wait on either
-port while SPI or accepted program work owns RAM. Always-safe commands,
-including HOLDCTL, LOGCTL and TOCTOU arguments, bypass that gate.
+The tool and the bitstream must speak the same protocol version. Bitstreams
+before version 11 used one-byte opcodes; the tool recognises them and says so.
 
 ## Acknowledgments
 

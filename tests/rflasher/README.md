@@ -16,9 +16,9 @@ Cargo artifacts stay in ignored `tests/rflasher/target` by default.
 ## Real engines, modeled memory
 
 `wrapper.v` instantiates real `spi_trx`, `spi_prefetch`, `glue`, `spi_program`,
-`host_protocol` and `sdram_client_mux`. Configuration uses UART **byte-interface**
-commands VERSION (protocol **9**), STOP, CHIPCONFIG, CHIPPROFILE (format **2**),
-and START. There are no internal configuration pokes, mock SPI commands or
+`host_bus`, `host_regs` and `dram_arb`. Configuration goes through the UART
+**byte interface** as host bus frames, compiled here independently of the host
+tool. There are no internal configuration pokes, mock SPI commands or
 replacement protection implementations. Each test owns a separate bridge
 process; tests run serially.
 
@@ -74,7 +74,7 @@ Both require zero bus faults.
 
 ## Compatibility coverage
 
-Fifteen focused tests cover:
+Fourteen focused tests cover:
 
 * Actual JEDEC/SFDP driver probing and erase/program/readback/NOR RMW for
   Micron N25Q128/256/512, Macronix MX25L12833F/MX66L51235F, GigaDevice
@@ -100,10 +100,8 @@ Fifteen focused tests cover:
   without changing the byte-oriented bridge.
 * `66/99` reset, incomplete PP address/data frames and page-wrap boundaries.
 * STOP cancellation of unterminated PP/erase commands and stale page data;
-  accepted programming drains before STOP ACK permits host RAM loading.
-* Complete malformed profiles (including format, page size, geometry, opcode
-  collision, polling-bit mask and final-byte rejection), partial-profile
-  timeout and recovery.
+  accepted programming drains before DRAM opens to the host.
+* A half-written configuration blocks START until it is committed.
 * Real parsing and byte-exact readback of an uploaded BFPT, with end-of-table
   FF padding and no high-address aliases.
 * Custom addressed `50` erasing all representative SST26 nonuniform regions,
@@ -124,15 +122,10 @@ DTR/octal, NAND and DataFlash engines are out of scope. Reads are not QE-gated,
 so a host that forgets QE still passes. No protection enforcement or
 restoration guarantee is provided.
 
-## Optional host profile cross-check
+## Host tool configurations
 
-Tests do not load stale format1 production profile fixtures. Set
-`NORBERT_PROFILE_FIXTURES=/absolute/path` to independently generated **format2**
-128-byte binary profiles named `<catalog-name>.bin` for every `configured()`
-entry above plus S25FL256L, W25Q128.V, AT25DF321, SST25VF016B/032B and
-SST26VF016B(A)/032B(A)/064B(A). The tests compare version, register alias,
-BP/error hints, programming/ID framing, chip erase, unprotected initial flags,
-page size and all geometry bytes, then configure RTL with the production packet.
-Fixtures must request UID `NORbert8`. Unused capability/shadow defaults are not
-compared. The W25Q128 BFPT fixture is used separately for SFDP parsing, never
-as a profile-format shortcut.
+`nor_configs.txt` holds the register words the host tool compiles for every
+catalog entry used by `configured()`. A test in `tool/src/profile.rs` fails when
+the tool compiles something else; `UPDATE_NOR_CONFIGS=1 cargo test` in `tool/`
+rewrites the file. The tests here compare it with an independent encoder
+(capability and shadow defaults excepted), then configure the RTL with it.

@@ -2,12 +2,12 @@
  * NORbert 20K — SPI NOR Flash & 4-bit Native SD Card Emulator for Sipeed Tang Primer 20K (GW2A-18C)
  *
  * Architecture:
- *   - 128 MB DDR3-800 backing store (128 MB addressable via NORbert Protocol 10)
+ *   - 128 MB DDR3-800 backing store (128 MB addressable via NORbert the host bus)
  *     using split ACTIVATE/READ_OPEN + 128-bit BL8 read cache for 40 MHz 0x03.
  *   - USB 2.0 High-Speed (480 Mbps) Vendor Bulk (EP1 IN/OUT, 512B) via onboard
  *     Microchip USB3317 ULPI PHY, bridged to 100 MHz system domain via async FIFOs.
  *   - Onboard Dock USB-UART (2 Mbaud @ 99.56 MHz) also wired as secondary transport.
- *   - Full NORbert Protocol 10 SPI NOR core: 1-1-1, 1-1-2, 1-2-2, 1-1-4, 1-4-4,
+ *   - Full NORbert SPI NOR core: 1-1-1, 1-1-2, 1-2-2, 1-1-4, 1-4-4,
  *     XIP continuous read, 3B/4B addressing, runtime chip profiles + SFDP,
  *     page program/erase, SPI bus logger, TOCTOU traps, #HOLD control.
  *   - Full 4-bit native SD (SDHC/SDXC) memory card emulator on Dock PMOD J14 (3.3V Bank 3).
@@ -222,7 +222,7 @@ module top #(
     wire        ram_read_busy;
     wire [1:0]  ram_access_cmd;
     wire [25:0] ram_access_addr;
-    wire        ram_inhibit_refresh, ram_cmd_busy, ram_access_accept;
+    wire        ram_cmd_busy, ram_access_accept;
 
     // -------------------------------------------------------------------------
     // 3b. 4-bit Native SD Card Target I/O & Emulator Core
@@ -242,10 +242,9 @@ module top #(
 
     wire [23:0] cfg_sd_sectors;
     wire        cfg_sd_readonly, cfg_sd_hs_enable, cfg_sd_fall_launch;
-    wire        sd_dma_busy, sd_ram_inhibit, sd_ram_accept;
-    wire [1:0]  sd_ram_cmd;
-    wire [25:0] sd_ram_addr;
-    wire [63:0] sd_ram_data;
+    wire        sd_dma_busy, sd_ram_req, sd_ram_write, sd_ram_ready, sd_ram_rsp_valid;
+    wire [23:0] sd_ram_addr;
+    wire [63:0] sd_ram_wdata;
 
     // Native SD drives CMD push-pull in all states; sd_card gates OE with sd_enable_r.
     assign sd_cmd_pin    = (sd_enable && sd_cmd_oe) ? sd_cmd_out : 1'bz;
@@ -269,14 +268,13 @@ module top #(
                 .cfg_readonly(cfg_sd_readonly),
                 .cfg_hs_enable(cfg_sd_hs_enable),
                 .cfg_fall_launch(cfg_sd_fall_launch),
-                .ram_access_cmd(sd_ram_cmd),
-                .ram_access_addr(sd_ram_addr),
-                .ram_write_data(sd_ram_data),
-                .ram_inhibit_refresh(sd_ram_inhibit),
-                .ram_cmd_busy(ram_cmd_busy),
-                .ram_access_accept(sd_ram_accept),
-                .ram_read_busy(ram_read_busy),
-                .ram_read_buffer(ram_read_buffer),
+                .ram_req(sd_ram_req),
+                .ram_write(sd_ram_write),
+                .ram_addr(sd_ram_addr),
+                .ram_wdata(sd_ram_wdata),
+                .ram_ready(sd_ram_ready),
+                .ram_rsp_valid(sd_ram_rsp_valid),
+                .ram_rdata(ram_read_buffer),
                 .sd_dma_busy(sd_dma_busy),
                 .sd_clk(sd_clk_in),
                 .sd_cmd_in(sd_cmd_in),
@@ -304,10 +302,10 @@ module top #(
             assign sd_log_cmd_idx    = 6'd0;
             assign sd_log_cmd_arg    = 32'd0;
             assign sd_dma_busy       = 1'b0;
-            assign sd_ram_cmd        = 2'b00;
-            assign sd_ram_addr       = 26'd0;
-            assign sd_ram_data       = 64'd0;
-            assign sd_ram_inhibit    = 1'b0;
+            assign sd_ram_req        = 1'b0;
+            assign sd_ram_write      = 1'b0;
+            assign sd_ram_addr       = 24'd0;
+            assign sd_ram_wdata      = 64'd0;
         end
     endgenerate
 
@@ -335,7 +333,7 @@ module top #(
     wire [23:0]  cfg_jedec_id;
     wire         cfg_4byte, cfg_erase_wren, cfg_profile_valid;
     wire [23:0]  cfg_chip_erase_bursts;
-    wire [459:0] cfg_profile;
+    wire [331:0] cfg_profile;
     wire [4:0]   cfg_erase_waddr;
     wire [51:0]  cfg_erase_wdata;
     wire [31:0]  cfg_profile_epoch;
@@ -369,7 +367,6 @@ module top #(
         .ram_read_valid_b(ram_read_valid_b),
         .ram_read_beats_a(ram_read_beats_a),
         .ram_read_beats_b(ram_read_beats_b),
-        .ram_read_busy(ram_read_busy),
         .prefetch_underrun(prefetch_underrun),
         .prefetch_thin(prefetch_thin),
 
@@ -471,7 +468,7 @@ module top #(
 
         .access_cmd(ram_access_cmd),
         .access_addr(ram_access_addr),
-        .inhibit_refresh(ram_inhibit_refresh),
+        .inhibit_refresh(1'b0),
         .cmd_busy(ram_cmd_busy),
         .access_accept(ram_access_accept),
 
@@ -613,8 +610,8 @@ module top #(
     wire        log_active, trap_notify_strobe;
     wire [1:0]  trap_notify_index;
     wire [23:0] trap_notify_addr;
-    wire        log_fifo_data_available, log_fifo_read_strobe;
-    wire [7:0]  log_fifo_read_data;
+    wire [35:0] log_record;
+    wire        log_pop;
 
     logger logger_i (
         .clk(clk),
@@ -635,20 +632,16 @@ module top #(
         .sd_log_crc_err(sd_log_crc_err),
         .sd_log_cmd_idx(sd_log_cmd_idx),
         .sd_log_cmd_arg(sd_log_cmd_arg),
-        .out_data_available(log_fifo_data_available),
-        .out_read_data(log_fifo_read_data),
-        .out_read_strobe(log_fifo_read_strobe)
+        .out_record(log_record),
+        .out_pop(log_pop)
     );
 
     // -------------------------------------------------------------------------
-    // 10. NORbert Glue (Protocol 9 + SPI Program/Erase Engine)
+    // 10. Host bus, registers and SPI program/erase engine
     // -------------------------------------------------------------------------
-    wire [7:0] glue_led;
-
     glue #(
-        .MAX_BURST_BITS(24),
-        .SD_SUPPORTED(ENABLE_SD != 0),
-        .SD_MAX_SECTORS(24'd262144)
+        .DRAM_MIB(128),
+        .SD_SUPPORTED(ENABLE_SD)
     ) glue_i (
         .clk(clk),
         .reset(reset),
@@ -672,7 +665,6 @@ module top #(
 
         .sdram_access_cmd(ram_access_cmd),
         .sdram_access_addr(ram_access_addr),
-        .sdram_inhibit_refresh(ram_inhibit_refresh),
         .sdram_cmd_busy(ram_cmd_busy),
         .sdram_access_accept(ram_access_accept),
         .sdram_read_buffer(ram_read_buffer),
@@ -706,9 +698,8 @@ module top #(
         .spi_running(spi_running),
         .hold_out(hold_out),
         .log_active(log_active),
-        .log_fifo_data_available(log_fifo_data_available),
-        .log_fifo_read_data(log_fifo_read_data),
-        .log_fifo_read_strobe(log_fifo_read_strobe),
+        .log_record(log_record),
+        .log_pop(log_pop),
         .log_addr_valid_sync(log_addr_valid_pulse_sys),
         .log_addr_sync(log_addr_out[23:0]),
         .spi_active_sync(spi_active_sys[1]),
@@ -728,30 +719,32 @@ module top #(
         .cfg_sd_hs_enable(cfg_sd_hs_enable),
         .cfg_sd_fall_launch(cfg_sd_fall_launch),
         .sd_dma_busy(sd_dma_busy),
-        .sd_ram_cmd(sd_ram_cmd),
+        .sd_ram_req(sd_ram_req),
+        .sd_ram_write(sd_ram_write),
         .sd_ram_addr(sd_ram_addr),
-        .sd_ram_data(sd_ram_data),
-        .sd_ram_inhibit(sd_ram_inhibit),
-        .sd_ram_accept(sd_ram_accept),
-        .led(glue_led)
+        .sd_ram_wdata(sd_ram_wdata),
+        .sd_ram_ready(sd_ram_ready),
+        .sd_ram_rsp_valid(sd_ram_rsp_valid)
     );
 
     // -------------------------------------------------------------------------
     // 11. Status LEDs (active-low on Tang Primer 20K Dock)
     //     [0] DDR3 calibrated   [1] USB HS mode    [2] USB configured
-    //     [3] Emulation running [4] Target active  [5] SD mode / glue activity
+    //     [3] Emulation running [4] Target active  [5] SD mode / heartbeat
     // -------------------------------------------------------------------------
     reg [1:0] usb_hs_s    = 2'b00;
     reg [1:0] usb_cfg_s   = 2'b00;
     reg [1:0] sd_active_s = 2'b00;
+    reg [25:0] heartbeat  = 26'd0;
     always @(posedge clk) begin
+        heartbeat   <= heartbeat + 26'd1;
         usb_hs_s    <= {usb_hs_s[0],    usb_hs_mode};
         usb_cfg_s   <= {usb_cfg_s[0],   usb_configured};
         sd_active_s <= {sd_active_s[0], sd_active};
     end
 
     assign led = ~{
-        emulation_mode ? 1'b1 : glue_led[0],
+        emulation_mode ? 1'b1 : heartbeat[25],
         spi_active_sys[1] || sd_active_s[1],
         spi_running,
         usb_cfg_s[1],

@@ -10,7 +10,7 @@ module refresh_tb;
     wire [7:0] tx_data;
     wire [1:0] access;
     wire [25:0] address;
-    wire busy, read_busy, inhibit, accept;
+    wire busy, read_busy, accept;
     wire [63:0] read_buffer, write_buffer;
     reg spi_active = 0, spi_inhibit = 0, spi_activate = 0, spi_read = 0;
     reg spi_activity_toggle = 0;
@@ -25,20 +25,20 @@ module refresh_tb;
         .ft_rx_data_available(1'b0), .ft_rx_data(8'b0), .ft_txd_ready(1'b0),
         .sdram_access_cmd(access), .sdram_access_addr(address), .sdram_cmd_busy(busy),
         .sdram_access_accept(accept),
-        .sdram_read_busy(read_busy), .sdram_inhibit_refresh(inhibit),
+        .sdram_read_busy(read_busy),
         .sdram_read_buffer(read_buffer), .sdram_write_buffer(write_buffer),
         .spi_reset(1'b1), .spi_csel(1'b1), .spi_cmd_write(1'b0), .spi_write_type(2'b0),
         .spi_write_addr(24'b0), .spi_write_len(24'b0), .spi_write_partial(1'b0), .spi_write_buf_strobe(1'b0),
         .spi_write_buf_offset(8'b0), .spi_write_buf_val(8'b0),
-        .spi_clk(clk), .sfdp_raddr(7'b0), .log_fifo_data_available(1'b0),
-        .log_fifo_read_data(8'b0), .log_addr_valid_sync(1'b0), .log_addr_sync(24'b0),
+        .spi_clk(clk), .sfdp_raddr(7'b0), .log_record(36'b0),
+        .sd_ram_req(1'b0), .sd_dma_busy(1'b0), .ft_bus_reset(1'b0), .log_addr_valid_sync(1'b0), .log_addr_sync(24'b0),
         .spi_active_sync(1'b0), .prefetch_underrun(1'b0), .prefetch_thin(1'b0));
     sdram #(.CLK_FREQ_MHZ(120)) ram(.clk(clk), .aux_clk(clk), .reset(reset), .dq_io(dq),
         .spi_active(spi_active), .spi_activity_toggle(spi_activity_toggle), .spi_inhibit_refresh(spi_inhibit),
         .spi_cmd_activate(spi_activate), .spi_cmd_read(spi_read),
         .spi_cmd_post_toggle(1'b0), .spi_addr(23'h001234),
         .spi_cmd_pair(1'b0), .spi_addr2(23'h0),
-        .access_cmd(access), .access_addr(address[24:0]), .inhibit_refresh(inhibit),
+        .access_cmd(access), .access_addr(address[24:0]), .inhibit_refresh(1'b0),
         .cmd_busy(busy), .access_accept(accept), .read_buffer(read_buffer), .read_busy(read_busy),
         .write_buffer(write_buffer), .ras_o(ras), .cas_o(cas), .we_o(we),
         .cs_o(chip), .ba_o(bank), .a_o(addr_bus));
@@ -84,8 +84,8 @@ module refresh_tb;
         end
     end
     always @(posedge clk) if (tx_strobe) begin
-        if (tx_data !== (replies % 2 == 0 ? 8'h5a : 8'ha5))
-            $fatal(1, "RAMREAD changed across refresh: %h", tx_data);
+        if (replies < 16 && tx_data !== (replies % 2 == 0 ? 8'h5a : 8'ha5))
+            $fatal(1, "DRAM read changed across refresh: %h", tx_data);
         replies++;
     end
     task tick(input integer n); repeat(n) @(negedge clk); endtask
@@ -93,6 +93,9 @@ module refresh_tb;
         @(negedge clk); rx_data = b; rx_strobe = 1;
         @(negedge clk); rx_strobe = 0; tick(10);
     endtask
+    wire host_tx_strobe = tx_strobe;
+    wire [7:0] host_tx_data = tx_data;
+    `include "host_bus.svh"
     initial begin
         for (integer c=0; c<2; c++) begin
             last_refresh[c] = 0;
@@ -100,11 +103,11 @@ module refresh_tb;
         end
         tick(4); reset = 0; tick(14000);
         last_refresh[0] = cycles; last_refresh[1] = cycles; checking = 1;
-        host_byte(8'h31); host_byte(0); host_byte(0); host_byte(0); host_byte(0); host_byte(2);
+        host_header(BUS_READ, 0, 2);
         tick(50000); // >400us of TX backpressure, with a burst held for TX
         if (replies != 0 || refreshes < 100) $fatal(1, "stalled host test failed");
         tx_ready = 1; tick(500);
-        if (replies != 16) $fatal(1, "RAMREAD failed to resume: %0d bytes", replies);
+        if (replies != 24) $fatal(1, "DRAM read failed to resume: %0d bytes", replies);
         refresh_before = refreshes;
         spi_active = 1; spi_inhibit = 1; tick(20000); // SCK stopped before ACTIVATE
         // Deferral is bounded, but the 32ms nominal refresh schedule must

@@ -1,7 +1,7 @@
 // SPI Flash Transceiver Module
 // Emulates a configurable SPI NOR flash chip.
 // Chip identity (JEDEC ID, size, SFDP) is configured at runtime
-// via the serial CHIPCONFIG command through glue.v.
+// by the host through host_regs.v.
 //
 // Ported for Tang Primer 25K with 64MB SDRAM (23-bit burst addresses)
 
@@ -45,7 +45,6 @@ module spi_trx(
     input wire ram_read_valid_b,
     input wire [3:0] ram_read_beats_a,
     input wire [3:0] ram_read_beats_b,
-    input wire ram_read_busy,
     // Sticky per-transaction diagnostics: an output sample used an unready
     // beat (underrun), or the upcoming first beat was not ready at a burst
     // boundary (thin margin, data may still be correct).
@@ -69,12 +68,12 @@ module spi_trx(
     output reg [7:0] write_buf_offset,
     output reg [7:0] write_buf_val,
     
-    // Configuration inputs (from glue, updated via serial CHIPCONFIG command).
+    // Configuration inputs (from host_regs.v).
     // These are stable during SPI transactions (config only applied when CS high).
     input wire [23:0] cfg_jedec_id,
     input wire cfg_4byte,
     input wire [23:0] cfg_chip_erase_bursts,
-    input wire [459:0] cfg_profile,
+    input wire [331:0] cfg_profile,
     input wire cfg_erase_wren,
     input wire [4:0] cfg_erase_waddr,
     input wire [51:0] cfg_erase_wdata,
@@ -155,7 +154,7 @@ module spi_trx(
     reg sample_missing = 0;
     
     // JEDEC ID and 4-byte addressing are driven by cfg_jedec_id and cfg_4byte
-    // from glue.v (configured at runtime via serial CHIPCONFIG command).
+    // from host_regs.v.
     //
     // The cfg_* inputs are held system-domain registers, stable during a
     // transaction. Runtime logic never reads them directly: the first SCK

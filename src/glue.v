@@ -1,17 +1,20 @@
-// Composition of independent host protocol and SPI program/RMW clients.
-// SDRAM client ownership and acceptance routing live in sdram_client_mux.
+// Everything between the host byte streams, the target emulators and DRAM on
+// the system clock: the host bus and what it addresses, the SPI program
+// engine, and the DRAM clients.
 `default_nettype none
 module glue #(
-    parameter integer MAX_BURST_BITS = 23,
-    parameter integer SD_SUPPORTED   = 0,
-    parameter [23:0]  SD_MAX_SECTORS = 24'd262144
+    parameter integer DRAM_MIB     = 64,
+    parameter integer SD_SUPPORTED = 0
 ) (
     input wire clk, reset,
+
+    // Port 0: UART, no flow control
     input wire rxd_strobe,
     input wire [7:0] rxd_data,
     input wire txd_ready,
     output wire txd_strobe,
     output wire [7:0] txd_data,
+    // Port 1: FT245 or USB bulk, first-word fall-through receive FIFO
     input wire ft_bus_reset,
     input wire ft_rx_data_available,
     input wire [7:0] ft_rx_data,
@@ -19,13 +22,16 @@ module glue #(
     input wire ft_txd_ready,
     output wire ft_txd_strobe,
     output wire [7:0] ft_txd_data,
+
+    // DRAM controller
     output wire [1:0] sdram_access_cmd,
     output wire [25:0] sdram_access_addr,
-    output wire sdram_inhibit_refresh,
     input wire sdram_cmd_busy, sdram_access_accept,
     input wire [63:0] sdram_read_buffer,
     input wire sdram_read_busy,
     output wire [63:0] sdram_write_buffer,
+
+    // SPI flash engine
     input wire spi_reset, spi_csel, spi_cmd_write,
     input wire [1:0] spi_write_type,
     input wire [23:0] spi_write_addr, spi_write_len,
@@ -36,7 +42,7 @@ module glue #(
     output wire [23:0] cfg_jedec_id,
     output wire cfg_4byte,
     output wire [23:0] cfg_chip_erase_bursts,
-    output wire [459:0] cfg_profile,
+    output wire [331:0] cfg_profile,
     output wire cfg_erase_wren,
     output wire [4:0] cfg_erase_waddr,
     output wire [51:0] cfg_erase_wdata,
@@ -45,41 +51,147 @@ module glue #(
     input wire spi_clk,
     input wire [6:0] sfdp_raddr,
     output wire [7:0] sfdp_rdata,
-    output wire spi_running, hold_out, log_active,
-    input wire log_fifo_data_available,
-    input wire [7:0] log_fifo_read_data,
-    output wire log_fifo_read_strobe,
-    input wire log_addr_valid_sync,
+    output wire spi_running, hold_out,
+    input wire prefetch_underrun, prefetch_thin,
+
+    // Traps
+    input wire log_addr_valid_sync,     // One clock per array read address
     input wire [23:0] log_addr_sync,
-    input wire spi_active_sync, prefetch_underrun, prefetch_thin,
+    input wire spi_active_sync,
     output wire redirect_active, trap_check_pending,
     output wire [23:0] redirect_mask, redirect_base,
     output wire trap_notify_strobe,
     output wire [1:0] trap_notify_index,
     output wire [23:0] trap_notify_addr,
-    // SD card mode & DMA client interface
+
+    // Activity log
+    output wire log_active,
+    input wire [35:0] log_record,
+    output wire log_pop,
+
+    // SD card
     output wire emulation_mode,
     output wire [23:0] cfg_sd_sectors,
     output wire cfg_sd_readonly,
     output wire cfg_sd_hs_enable,
     output wire cfg_sd_fall_launch,
     input wire sd_dma_busy,
-    input wire [1:0] sd_ram_cmd,
-    input wire [25:0] sd_ram_addr,
-    input wire [63:0] sd_ram_data,
-    input wire sd_ram_inhibit,
-    output wire sd_ram_accept,
-    output wire [7:0] led
+    input wire sd_ram_req, sd_ram_write,
+    input wire [23:0] sd_ram_addr,
+    input wire [63:0] sd_ram_wdata,
+    output wire sd_ram_ready, sd_ram_rsp_valid
 );
-    wire spi_writing, pp_init_done, pp_init_finishing, program_allowed;
-    // STOP cancels commands that have not crossed CS. Already accepted
-    // array work drains first; serial_gate excludes it from host ownership.
-    // Re-arm only after observing the producer's command low, so a stale
-    // SPI-domain level cannot be replayed when START releases reset.
-    reg stop_seen, cancel_pending, program_armed;
-    reg [1:0] program_command_sync;
-    wire cancel_program = ((spi_reset && !stop_seen) || cancel_pending) && !spi_writing;
+    // -----------------------------------------------------------------
+    // Host bus
+    // -----------------------------------------------------------------
+    wire uart_rx_available, uart_rx_space;
+    wire [7:0] uart_rx_data;
+    wire [1:0] rx_ready, tx_valid;
+    wire [7:0] tx_data;
+    // The UART cannot be told to wait. Room for any register write behind a
+    // frame of the other port; longer frames can lose bytes and then time out.
+    fifo #(.WIDTH(8), .NUM(64), .FREESPACE(1)) uart_rx_fifo(
+        .clk(clk), .reset(reset),
+        .write_data(rxd_data), .write_strobe(rxd_strobe && uart_rx_space),
+        .space_available(uart_rx_space),
+        .data_available(uart_rx_available), .more_available(),
+        .read_data(uart_rx_data), .read_strobe(uart_rx_available && rx_ready[0]));
+    assign ft_rx_pop     = ft_rx_data_available && rx_ready[1];
+    assign txd_strobe    = tx_valid[0] && txd_ready;
+    assign ft_txd_strobe = tx_valid[1] && ft_txd_ready;
+    assign txd_data      = tx_data;
+    assign ft_txd_data   = tx_data;
+
+    wire host_valid, host_write;
+    wire [31:0] host_addr;
+    wire [63:0] host_wdata, reg_rdata;
+    wire reg_refused;
+
+    wire program_ready, program_rsp, host_ram_ready, host_ram_rsp;
+    wire program_writing, init_done, run;
+
+    // A request is decoded on its first clock and carried out after that, which
+    // keeps the address decode out of the write enables. Refused requests
+    // complete at once; refused reads answer zero.
+    `include "host_protocol.vh"
+    // STOP cancels a pending program, which takes the engine through its
+    // initialization again. That has to be over as well.
+    reg  stop_seen, cancel_pending;
+    wire drained = spi_reset && stop_seen && !cancel_pending && !program_writing &&
+                   init_done && !sd_dma_busy;
+    reg  decoded, host_is_reg, ram_open;
+    // START waits for the last posted DRAM request, so the target sees all the
+    // host wrote. Everything else, STOP included, never waits for DRAM.
+    wire dram_idle;
+    reg  is_start;
+    wire reg_select = decoded && host_is_reg && (!is_start || dram_idle);
+    wire host_ready = decoded && (host_is_reg ? !is_start || dram_idle :
+                                  !ram_open || host_ram_ready);
+    wire host_error = host_is_reg ? reg_refused : !ram_open;
+    reg  reg_rsp, reg_rsp_zero;
     always @(posedge clk) begin
+        decoded      <= !reset && host_valid && !host_ready;
+        host_is_reg  <= host_addr[31:8] == REG_BASE[31:8];
+        is_start     <= host_write && host_addr[7:0] == REG_RUN && host_wdata[0];
+        ram_open     <= host_addr < DRAM_MIB * 32'd131072 && !run && drained;
+        reg_rsp      <= !reset && host_ready && !host_write && !ram_open;
+        reg_rsp_zero <= !host_is_reg;
+    end
+
+    host_bus bus_i(
+        .clk(clk), .reset(reset), .abort({ft_bus_reset, 1'b0}),
+        .rx_valid({ft_rx_data_available, uart_rx_available}), .rx_ready(rx_ready),
+        .rx_data0(uart_rx_data), .rx_data1(ft_rx_data),
+        .tx_valid(tx_valid), .tx_ready({ft_txd_ready, txd_ready}), .tx_data(tx_data),
+        .req_valid(host_valid), .req_ready(host_ready),
+        .req_error(host_error), .req_write(host_write), .req_addr(host_addr),
+        .req_wdata(host_wdata), .rsp_valid(host_ram_rsp || reg_rsp),
+        .rsp_data(host_ram_rsp ? sdram_read_buffer : reg_rsp_zero ? 64'b0 : reg_rdata));
+
+    // -----------------------------------------------------------------
+    // Registers, traps
+    // -----------------------------------------------------------------
+    wire trap_write, trap_ctl_write;
+    assign spi_running = run && init_done;
+    host_regs #(.DRAM_MIB(DRAM_MIB), .SD_SUPPORTED(SD_SUPPORTED)) regs_i(
+        .clk(clk), .reset(reset),
+        .select(reg_select), .write(host_write), .addr(host_addr[7:0]),
+        .wdata(host_wdata), .refused(reg_refused), .rdata(reg_rdata),
+        .run(run), .running(spi_running), .drained(drained), .dram_idle(dram_idle),
+        .hold(hold_out), .log_enable(log_active), .mode_sd(emulation_mode),
+        .cfg_jedec_id(cfg_jedec_id), .cfg_4byte(cfg_4byte),
+        .cfg_chip_erase_bursts(cfg_chip_erase_bursts),
+        .cfg_profile(cfg_profile), .cfg_profile_valid(cfg_profile_valid),
+        .cfg_profile_epoch(cfg_profile_epoch), .cfg_erase_wren(cfg_erase_wren),
+        .cfg_erase_waddr(cfg_erase_waddr), .cfg_erase_wdata(cfg_erase_wdata),
+        .cfg_sd_sectors(cfg_sd_sectors), .cfg_sd_readonly(cfg_sd_readonly),
+        .cfg_sd_hs_enable(cfg_sd_hs_enable), .cfg_sd_fall_launch(cfg_sd_fall_launch),
+        .spi_clk(spi_clk), .sfdp_raddr(sfdp_raddr), .sfdp_rdata(sfdp_rdata),
+        .prefetch_underrun(prefetch_underrun), .prefetch_thin(prefetch_thin),
+        .trap_write(trap_write), .trap_ctl_write(trap_ctl_write),
+        .log_record(log_record), .log_pop(log_pop));
+    toctou toctou_i(
+        .clk(clk), .reset(reset),
+        .trap_write(trap_write), .ctl_write(trap_ctl_write), .trap_word(host_addr[2:0]),
+        .wdata(host_wdata),
+        .addr_event(log_addr_valid_sync), .addr(log_addr_sync), .active(spi_active_sync),
+        .pending(trap_check_pending), .redirect(redirect_active),
+        .redirect_mask(redirect_mask), .redirect_base(redirect_base),
+        .notify(trap_notify_strobe), .notify_index(trap_notify_index),
+        .notify_addr(trap_notify_addr));
+
+    // -----------------------------------------------------------------
+    // SPI program engine
+    // -----------------------------------------------------------------
+    // STOP cancels commands that have not crossed CS; accepted array work
+    // drains first. Re-arm only after observing the producer's command low,
+    // so a stale SPI-domain level is not replayed when START releases reset.
+    reg program_armed;
+    reg [1:0] program_command_sync, csel_sync;
+    wire cancel_program = ((spi_reset && !stop_seen) || cancel_pending) && !program_writing;
+    wire program_open   = program_armed && !spi_reset && !cancel_pending;
+    always @(posedge clk) begin
+        csel_sync <= {csel_sync[0], spi_csel};
         if (reset) begin
             stop_seen <= 1; cancel_pending <= 0; program_armed <= 0;
             program_command_sync <= 0;
@@ -92,73 +204,37 @@ module glue #(
             else if (!program_command_sync[1] && !spi_cmd_write) program_armed <= 1;
         end
     end
-    wire [3:0] trap_triggered; // Observable TOCTOU state for integration benches
-    wire [1:0] host_cmd, program_cmd;
-    wire [25:0] host_addr, program_addr;
-    wire [63:0] host_data, program_data;
-    wire host_inhibit, program_inhibit, host_accept, program_accept;
-    wire busy = sdram_access_cmd != 0 || sdram_cmd_busy || sdram_read_busy;
 
-    host_protocol #(
-        .MAX_BURST_BITS(MAX_BURST_BITS),
-        .SD_SUPPORTED(SD_SUPPORTED),
-        .SD_MAX_SECTORS(SD_MAX_SECTORS)
-    ) host_i(
-        .clk(clk), .reset(reset), .rxd_strobe(rxd_strobe), .rxd_data(rxd_data),
-        .txd_ready(txd_ready), .txd_strobe(txd_strobe), .txd_data(txd_data),
-        .ft_bus_reset(ft_bus_reset),
-        .ft_rx_data_available(ft_rx_data_available), .ft_rx_data(ft_rx_data),
-        .ft_rx_pop(ft_rx_pop), .ft_txd_ready(ft_txd_ready),
-        .ft_txd_strobe(ft_txd_strobe), .ft_txd_data(ft_txd_data),
-        .sdram_access_cmd(host_cmd), .sdram_access_addr(host_addr),
-        .sdram_write_buffer(host_data), .sdram_inhibit_refresh(host_inhibit),
-        .sdram_access_accept(host_accept), .sdram_cmd_busy(sdram_cmd_busy),
-        .sdram_read_busy(sdram_read_busy), .sdram_read_buffer(sdram_read_buffer),
-        .spi_reset(spi_reset), .spi_csel(spi_csel),
-        .spi_writing(emulation_mode ? sd_dma_busy : spi_writing),
-        .pp_init_done(pp_init_done), .pp_init_finishing(pp_init_finishing),
-        .program_allowed(program_allowed), .trap_triggered(trap_triggered),
-        .cfg_jedec_id(cfg_jedec_id), .cfg_4byte(cfg_4byte),
-        .cfg_chip_erase_bursts(cfg_chip_erase_bursts), .spi_clk(spi_clk),
-        .cfg_profile(cfg_profile), .cfg_profile_valid(cfg_profile_valid),
-        .cfg_profile_epoch(cfg_profile_epoch),
-        .cfg_erase_wren(cfg_erase_wren), .cfg_erase_waddr(cfg_erase_waddr),
-        .cfg_erase_wdata(cfg_erase_wdata),
-        .sfdp_raddr(sfdp_raddr), .sfdp_rdata(sfdp_rdata), .spi_running(spi_running),
-        .hold_out(hold_out), .log_active(log_active),
-        .log_fifo_data_available(log_fifo_data_available), .log_fifo_read_data(log_fifo_read_data),
-        .log_fifo_read_strobe(log_fifo_read_strobe), .log_addr_valid_sync(log_addr_valid_sync),
-        .log_addr_sync(log_addr_sync), .spi_active_sync(spi_active_sync),
-        .prefetch_underrun(prefetch_underrun), .prefetch_thin(prefetch_thin),
-        .redirect_active(redirect_active), .trap_check_pending(trap_check_pending),
-        .redirect_mask(redirect_mask), .redirect_base(redirect_base),
-        .trap_notify_strobe(trap_notify_strobe), .trap_notify_index(trap_notify_index),
-        .trap_notify_addr(trap_notify_addr),
-        .emulation_mode(emulation_mode),
-        .cfg_sd_sectors(cfg_sd_sectors), .cfg_sd_readonly(cfg_sd_readonly),
-        .cfg_sd_hs_enable(cfg_sd_hs_enable),
-        .cfg_sd_fall_launch(cfg_sd_fall_launch), .led(led));
+    wire program_req, program_req_write;
+    wire [23:0] program_addr;
+    wire [63:0] program_data;
     spi_program program_i(
-        .clk(clk), .reset(reset || cancel_program), .deselected(program_allowed),
-        .command(spi_cmd_write && program_armed && !spi_reset && !cancel_pending), .command_type(spi_write_type),
+        .clk(clk), .reset(reset || cancel_program), .deselected(csel_sync[1]),
+        .command(spi_cmd_write && program_open), .command_type(spi_write_type),
         .command_addr(spi_write_addr), .command_len(spi_write_len),
         .command_partial(spi_write_partial),
-        .byte_strobe(spi_write_buf_strobe && program_armed && !spi_reset && !cancel_pending), .byte_offset(spi_write_buf_offset),
-        .byte_value(spi_write_buf_val), .busy(busy), .accept(program_accept && !emulation_mode),
-        .read_data(sdram_read_buffer), .writing(spi_writing), .done(spi_write_done),
-        .init_done(pp_init_done), .init_finishing(pp_init_finishing),
-        .inhibit(program_inhibit), .access_cmd(program_cmd),
-        .access_addr(program_addr), .write_data(program_data));
-    assign sd_ram_accept = program_accept && emulation_mode;
-    sdram_client_mux mux_i(
-        .program_owner(emulation_mode ? sd_dma_busy : spi_writing), .accept(sdram_access_accept),
-        .host_cmd(host_cmd), .host_addr(host_addr), .host_data(host_data),
-        .program_cmd(emulation_mode ? sd_ram_cmd : program_cmd),
-        .program_addr(emulation_mode ? sd_ram_addr : program_addr),
-        .program_data(emulation_mode ? sd_ram_data : program_data),
-        .host_inhibit(host_inhibit),
-        .program_inhibit(emulation_mode ? sd_ram_inhibit : program_inhibit),
-        .access_cmd(sdram_access_cmd), .access_addr(sdram_access_addr),
-        .write_data(sdram_write_buffer), .inhibit(sdram_inhibit_refresh),
-        .host_accept(host_accept), .program_accept(program_accept));
+        .byte_strobe(spi_write_buf_strobe && program_open),
+        .byte_offset(spi_write_buf_offset), .byte_value(spi_write_buf_val),
+        .req(program_req), .req_write(program_req_write), .addr(program_addr),
+        .data(program_data), .ready(program_ready), .rsp_valid(program_rsp),
+        .dram_idle(dram_idle), .rsp_data(sdram_read_buffer),
+        .writing(program_writing), .done(spi_write_done), .init_done(init_done));
+
+    // -----------------------------------------------------------------
+    // DRAM clients
+    // -----------------------------------------------------------------
+    wire [23:0] ram_addr;
+    assign sdram_access_addr = {ram_addr, 2'b00};
+    dram_arb arb_i(
+        .clk(clk), .reset(reset),
+        .req({decoded && ram_open, program_req, sd_ram_req}),
+        .write({host_write, program_req_write, sd_ram_write}),
+        .addr({host_addr[23:0], program_addr, sd_ram_addr}),
+        .wdata({host_wdata, program_data, sd_ram_wdata}),
+        .ready({host_ram_ready, program_ready, sd_ram_ready}),
+        .rsp_valid({host_ram_rsp, program_rsp, sd_ram_rsp_valid}),
+        .idle(dram_idle),
+        .mem_cmd(sdram_access_cmd), .mem_addr(ram_addr), .mem_wdata(sdram_write_buffer),
+        .mem_accept(sdram_access_accept), .mem_busy(sdram_cmd_busy),
+        .mem_read_busy(sdram_read_busy));
 endmodule
