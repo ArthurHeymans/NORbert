@@ -3,7 +3,7 @@
  *
  * Architecture:
  *   - 128 MB DDR3-800 backing store (128 MB addressable via NORbert the host bus)
- *     using split ACTIVATE/READ_OPEN + 128-bit BL8 read cache for 40 MHz 0x03.
+ *     using split ACTIVATE/READ_OPEN for 0x03 without dummy clocks (24 MHz).
  *   - USB 2.0 High-Speed (480 Mbps) Vendor Bulk (EP1 IN/OUT, 512B) via onboard
  *     Microchip USB3317 ULPI PHY, bridged to 100 MHz system domain via async FIFOs.
  *   - Onboard Dock USB-UART (2 Mbaud @ 99.56 MHz) also wired as secondary transport.

@@ -4,7 +4,7 @@
 // (1Gb = 128MB, x16, 8 banks x 8192 rows x 1024 cols), extended for NORbert:
 //   - Split ACTIVATE / READ_OPEN / PRECHARGE (with tRAS enforcement) to hide
 //     tRCD during SPI address reception.
-//   - 64-bit BL8 reads (2x 32-bit back-to-back with early data_ready_lo for
+//   - 64-bit reads (the first 32 bits of two BL8 READs, early data_ready_lo for
 //     progressive SPI beat publish) and single-shot 64-bit BC4 writes (din64).
 //   - Per-lane write leveling, read-gate calibration (READ_CALIB),
 //     fail-closed write-phase auto-training (WRITE_TRAIN), and boot-time
@@ -173,9 +173,16 @@ module ddr3_controller #(
     reg [ROW_WIDTH-1:0] A    [0:3];
     reg [2:0]           BA   [0:3];
 
-    // 64-bit BL8 read output:
+    // 64 bits are the first 32 of two bursts. Only those can be read safely: they
+    // are on dq_in[1:0] eight clocks after READ and stay there until the FIFO's
+    // read pointer moves on, 1 to 5 fclk later. The rest pass at one word pair per
+    // fclk, and when the pointer moves differs between byte lanes and bitstreams
+    // and drifts at run time. Two clocks are just enough for the latest of those;
+    // a lane that is always later fails READ_EYE_CAL. A third clock would leave
+    // room, but 0x03 at 24 MHz has no time for it.
     //   - On data_ready_lo (early lower-32b strobe): {dq_in[1], dq_in[0]} holds lower 32 bits
     //   - On data_ready (full 64-bit strobe):        {dq_in[1], dq_in[0], dout64_lo} holds all 64 bits
+    localparam [4:0] READ_GAP = 5'd2;   // Clocks between the two READs
     reg [31:0] dout64_lo = 32'd0;
     assign dout64 = {dq_in[1], dq_in[0], data_ready_lo ? {dq_in[1], dq_in[0]} : dout64_lo};
 
@@ -564,13 +571,13 @@ module ddr3_controller #(
                 end
 
                 // ---------------------------------------------------------
-                // READ_OPEN: back-to-back lower-32b (c0) + upper-32b (c8)
-                //            returns full 64 bits in 15 pclk (50+ MB/s)
+                // READ_OPEN: lower-32b READ on c0, upper-32b READ on c2;
+                //            data on c8 and c10
                 // ---------------------------------------------------------
                 READ_OPEN: begin
                     if (ras_cnt != 3'd4)
                         ras_cnt <= ras_cnt + 3'd1;
-                    if (cycle == 5'd1 || cycle == 5'd9) begin
+                    if (cycle == 5'd1) begin
                         dqs_hold <= 1'b1;
                     end
                     if (cycle == 5'd7) begin
@@ -578,15 +585,16 @@ module ddr3_controller #(
                     end
                     if (cycle == 5'd8) begin
                         dout64_lo <= {dq_in[1], dq_in[0]};
+                    end
+                    if (cycle == READ_GAP) begin
                         {nRAS[2], nCAS[2], nWE[2]} <= CMD_Read;
                         BA[0] <= open_bank; BA[1] <= open_bank; BA[2] <= open_bank; BA[3] <= open_bank;
                         A[0]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
                         A[1]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
                         A[2]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
                         A[3]  <= {1'b1, 1'b0, rd_open_auto_pre, addr_q[COL_WIDTH-1:2], 2'b10};
-                        dqs_hold <= 1'b1;
                     end
-                    if (cycle == 5'd15) begin
+                    if (cycle == 5'd7 + READ_GAP) begin
                         data_ready <= 1'b1;
                         busy       <= 1'b0;
                         state      <= rd_open_auto_pre ? IDLE : ROW_OPEN;
@@ -603,7 +611,7 @@ module ddr3_controller #(
 
                 // ---------------------------------------------------------
                 // Full READ (ACTIVATE on c0.s2 + lower-32b READ on c2.s2 +
-                //            upper-32b READ+AP on c10.s2 when wtrain_done)
+                //            upper-32b READ+AP on c4.s2 when wtrain_done)
                 // ---------------------------------------------------------
                 READ: begin
                     if (cycle == 5'(RCD/4 + 1)) begin // cycle 2 (8 nCK after ACTIVATE)
@@ -617,22 +625,22 @@ module ddr3_controller #(
                         A[2]  <= {1'b1, 1'b0, !wtrain_done, addr_q[COL_WIDTH-1:0]};
                         A[3]  <= {1'b1, 1'b0, !wtrain_done, addr_q[COL_WIDTH-1:0]};
                         dqs_hold <= 1'b1;
+                    end else if (cycle == 5'(RCD/4 + 1) + READ_GAP && wtrain_done) begin
+                        {nRAS[RCD%4], nCAS[RCD%4], nWE[RCD%4]} <= CMD_Read;
+                        BA[0] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                        BA[1] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                        BA[2] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                        BA[3] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                        A[0]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
+                        A[1]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
+                        A[2]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
+                        A[3]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
                     end else if (cycle == 5'((RCD + CAS + SERDES)/4 + 2)) begin // cycle 9
                         if (wtrain_done && eye_cal_done)
                             data_ready_lo <= 1'b1;
                     end else if (cycle == 5'((RCD + CAS + SERDES)/4 + 3)) begin // cycle 10
                         if (wtrain_done) begin
                             dout64_lo <= {dq_in[1], dq_in[0]};
-                            {nRAS[RCD%4], nCAS[RCD%4], nWE[RCD%4]} <= CMD_Read;
-                            BA[0] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
-                            BA[1] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
-                            BA[2] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
-                            BA[3] <= addr_q[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
-                            A[0]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
-                            A[1]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
-                            A[2]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
-                            A[3]  <= {1'b1, 1'b0, 1'b1, addr_q[COL_WIDTH-1:2], 2'b10};
-                            dqs_hold <= 1'b1;
                         end else begin
                             if (wtrain_step == 3'd4) begin
                                 wtrain_pass0[0] <= (dq_in[0][7:0]  == (8'h11 ^ {wtrain_tries[2:0], 5'b0}) &&
@@ -649,16 +657,12 @@ module ddr3_controller #(
                             cycle       <= 5'd0;
                             state       <= WRITE_TRAIN;
                         end
-                    end else if (cycle == 5'd11 && wtrain_done) begin
-                        dqs_hold <= 1'b1;
-                    end else if (cycle == 5'd17 && wtrain_done && eye_cal_done) begin
+                    end else if (cycle == 5'd9 + READ_GAP && wtrain_done && eye_cal_done) begin
                         data_ready <= 1'b1;
                         busy       <= 1'b0;
                         state      <= IDLE;
-                    end else if (cycle == 5'd18 && wtrain_done && !eye_cal_done) begin
-                        // Upper 32b read issued at c10 arrives on dq_in at c18 (+8 pclk,
-                        // matching dout64_lo capture at c10 after c2 read and bridge capture
-                        // one cycle after data_ready <= 1 at c17).
+                    end else if (cycle == 5'd10 + READ_GAP && wtrain_done && !eye_cal_done) begin
+                        // The upper 32b are on dq_in now, a clock after data_ready would be set
                         eye_pass0 <= eye_pass0 & eye_lane0_ok;
                         eye_pass1 <= eye_pass1 & eye_lane1_ok;
                         if (eye_pat == 2'd3) begin
@@ -1471,25 +1475,20 @@ module ddr3_controller #(
         end
     end
 
-    // DQS READ gate pulses (per-lane aligned for READ [c2 & c10], READ_OPEN [c0 & c8], READ_CALIB [c2])
+    // DQS READ gate, from where READ_CALIB found the strobes. That is the first
+    // position that sees any, up to two strobes early, so a gate as long as the
+    // burst can miss its end and leave the FIFO pointers apart. A pair of READs
+    // needs them back together in between: keep the gate open a clock longer than
+    // both bursts and the gap take.
+    wire [4:0] gate_start = (state == READ_OPEN) ? 5'd1 : 5'(RCD/4 + 2);
+    wire [4:0] gate_age0  = cycle - gate_start - {3'b0, rclkpos0};
+    wire [4:0] gate_age1  = cycle - gate_start - {3'b0, rclkpos1};
+    wire       gate_pair  = (state == READ_OPEN) || (state == READ && wtrain_done);
+    wire [4:0] gate_len   = gate_pair ? 5'd2 + READ_GAP : 5'd1;
+    wire       gate_on    = gate_pair || (state == READ) || (state == READ_CALIB);
     always @(posedge pclk) begin
-        dqs_read0 <= 4'b0;
-        dqs_read1 <= 4'b0;
-        if (state == READ && (cycle == 5'(rclkpos0 + RCD/4 + 2) ||
-                              (wtrain_done && cycle == 5'(rclkpos0 + RCD/4 + 10))))
-            dqs_read0 <= 4'b1111;
-        else if (state == READ_CALIB && cycle == 5'(rclkpos0 + RCD/4 + 2))
-            dqs_read0 <= 4'b1111;
-        else if (state == READ_OPEN && (cycle == 5'(rclkpos0 + 1) || cycle == 5'(rclkpos0 + 9)))
-            dqs_read0 <= 4'b1111;
-
-        if (state == READ && (cycle == 5'(rclkpos1 + RCD/4 + 2) ||
-                              (wtrain_done && cycle == 5'(rclkpos1 + RCD/4 + 10))))
-            dqs_read1 <= 4'b1111;
-        else if (state == READ_CALIB && cycle == 5'(rclkpos1 + RCD/4 + 2))
-            dqs_read1 <= 4'b1111;
-        else if (state == READ_OPEN && (cycle == 5'(rclkpos1 + 1) || cycle == 5'(rclkpos1 + 9)))
-            dqs_read1 <= 4'b1111;
+        dqs_read0 <= {4{gate_on && gate_age0 < gate_len}};
+        dqs_read1 <= {4{gate_on && gate_age1 < gate_len}};
     end
 
     // -------------------------------------------------------------------------

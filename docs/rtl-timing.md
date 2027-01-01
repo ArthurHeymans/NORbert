@@ -32,7 +32,7 @@ The external SPI clock is unrelated and may stop indefinitely. It is
 constrained at 70 MHz, the fastest documented read mode in simulation, so
 place-and-route closes the SPI domain for it; Gowin's timing-driven flow
 stops at the constraint, so a lower one would leave it to chance. The
-per-command limits (40 MHz for 0x03) come from the first-burst budget, not
+per-command limits (40 MHz for 0x03, 24 MHz on the 20K) come from the first-burst budget, not
 this clock domain. Profile-selected waits change that budget and need their
 own per-mode margins; configured framing checks are not a blanket guarantee
 for every latency setting. Faster modes in the fast-read bench are

@@ -80,6 +80,14 @@ module DQS #(
         end
     end
 
+    // Clocks the latest gate was open
+    integer gate_len = 0;
+    reg     gate_was = 1'b0;
+    always @(posedge PCLK) begin
+        gate_was <= READ == 4'b1111;
+        if (READ == 4'b1111) gate_len <= gate_was ? gate_len + 1 : 1;
+    end
+
     // Driven by testbench to inject per-lane RBURST passing windows
     reg rburst_en = 1'b0;
     always @(posedge PCLK) begin
@@ -205,7 +213,11 @@ module ddr3_calib_tb;
     // Model writes & reads into/out of mem[] with realistic 8-pclk read pipeline latency
     reg [5:0]  rd_pipe [0:3];
     reg [3:0]  rd_valid_pipe = 4'd0;
-    reg [5:0]  rd_col = 6'd0;
+    reg [5:0]  rd_col = 6'd0, rd_col_before = 6'd0;
+    integer    rd_age = 8, rd_age_before = 8;   // Clocks since each arrived
+    // Extra fclks each lane's FIFO holds the first pair of a burst
+    integer    move_on [0:1];
+    initial begin move_on[0] = 0; move_on[1] = 0; end
     reg [15:0] q0_drv, q1_drv;
     integer    eye_ref_count = 0;
 
@@ -237,14 +249,37 @@ module ddr3_calib_tb;
         rd_pipe[3] <= rd_pipe[2];
         rd_valid_pipe <= {rd_valid_pipe[2:0],
                           (DDR3_nRAS === 1'b1 && DDR3_nCAS === 1'b0 && DDR3_nWE === 1'b1)};
-        if (rd_valid_pipe[3])
-            rd_col <= rd_pipe[3];
+        rd_age        <= rd_age + 1;
+        rd_age_before <= rd_age_before + 1;
+        if (rd_valid_pipe[3]) begin
+            rd_col        <= rd_pipe[3];
+            rd_age        <= 0;
+            rd_col_before <= rd_col;
+            rd_age_before <= rd_age + 1;
+        end
     end
 
-    // Drive IDES8_MEM Q0/Q1 from mem[rd_col], injecting Q0+Q1 errors outside each lane's eye
+    // Drive IDES8_MEM Q0/Q1, the first fclk of each pclk: the first pair of a
+    // burst until the FIFO moves on, then the others for one fclk each. A burst
+    // shows once the one before has passed. Q0+Q1 errors outside each lane's eye.
+    integer    lane, pair, pair_before;
+    reg [5:0]  col;
+    reg [15:0] even, odd;
     always @(*) begin
-        q0_drv = mem[rd_col];
-        q1_drv = mem[rd_col + 6'd1];
+        for (lane = 0; lane < 2; lane = lane + 1) begin
+            pair        = rd_age * 4 - move_on[lane];
+            pair_before = rd_age_before * 4 - move_on[lane];
+            col         = rd_col;
+            if (pair_before <= 3) begin
+                pair = pair_before;
+                col  = rd_col_before;
+            end
+            if (pair < 0) pair = 0;
+            even = pair > 3 ? 16'hDEAD : mem[{col[5:3], col[2:0] ^ 3'(2*pair)}];
+            odd  = pair > 3 ? 16'hBEEF : mem[{col[5:3], col[2:0] ^ 3'(2*pair + 1)}];
+            q0_drv[lane*8 +: 8] = even[lane*8 +: 8];
+            q1_drv[lane*8 +: 8] = odd[lane*8 +: 8];
+        end
         if (!eye0_good) begin
             q0_drv[4] = ~q0_drv[4];
             q1_drv[3] = ~q1_drv[3];
@@ -275,6 +310,7 @@ module ddr3_calib_tb;
     end
 
     reg [63:0] got;
+    integer    m, latency;
 
     initial begin
         // --- Scenario 0: interior eyes + decoy islands + refresh + normal r/w ---
@@ -322,6 +358,25 @@ module ddr3_calib_tb;
         got = dout64;
         if (got !== 64'hCAFE_BABE_1234_5678)
             $fatal(1, "FAIL S0 READ_OPEN got=%h", got);
+
+        // Any lane may move on at any time, and at another one by the next read
+        while (busy) @(posedge pclk);
+        addr <= 26'd16; act <= 1'b1;
+        @(posedge pclk); act <= 1'b0;
+        while (!row_open) @(posedge pclk);
+        for (m = 0; m < 25; m = m + 1) begin
+            while (busy) @(posedge pclk);
+            move_on[0] = m % 5; move_on[1] = m / 5;
+            addr <= 26'd16; rd_open <= 1'b1; auto_pre <= 1'b0;
+            @(posedge pclk); rd_open <= 1'b0; latency = 0;
+            while (!data_ready) begin @(posedge pclk); latency = latency + 1; end
+            if (dout64 !== 64'hCAFE_BABE_1234_5678)
+                $fatal(1, "FAIL S0 lanes move on after %0d/%0d: got=%h", m % 5, m / 5, dout64);
+            if (latency != 10)
+                $fatal(1, "FAIL S0 64 bits after %0d clocks, expected 10", latency);
+            if (dut.gen_dqs_controller[0].u_dqs.gate_len != 4 || dut.gen_dqs_controller[1].u_dqs.gate_len != 4)
+                $fatal(1, "FAIL S0 gate does not cover both bursts");
+        end
         if (!hold_seen_rd || !hold_seen_rd_open)
             $fatal(1, "FAIL S0 DQS.HOLD missing (rd=%b rd_open=%b)", hold_seen_rd, hold_seen_rd_open);
 
