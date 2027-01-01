@@ -246,6 +246,27 @@ module sdram_protocol_tb;
             end join
             spi_idle;
         end
+
+        // 9. READ is only seen after CS has risen, and only for a clock. It
+        //    must not count as the first READ of the next transaction, whose
+        //    pair would then go first and swap the two buffers.
+        quiet;
+        spi_addr = {1'b0, 13'h0bbb, 2'd2, 7'h21};
+        spi_addr2 = 23'(spi_addr + 1);
+        last_spi_activate = -1; last_spi_read = -1;
+        spi_select; spi_inhibit = 1; spi_activate = 1;
+        while (last_spi_activate < 0) @(negedge clk);
+        tick(8); spi_active = 0; tick(1);
+        ram.spi_cmd_read_buf[0] = 1; tick(30);
+        if (last_spi_read >= 0) $fatal(1, "SPI READ started after CS rose");
+        spi_idle;
+        last_pair_read = -1;
+        spi_select; spi_inhibit = 1; spi_activate = 1; spi_pair = 1; tick(16);
+        if (last_pair_read >= 0) $fatal(1, "pair READ went before the first READ");
+        spi_read = 1; tick(30);
+        if (last_spi_read < 0 || last_pair_read <= last_spi_read)
+            $fatal(1, "first READ and pair READ out of order");
+        spi_idle;
 `endif
 
         $display("PASS SDRAM PROTOCOL: withdrawn rows closed, SPI/serial interlock, burst pairs (%0d ACT, %0d PRE, %0d REF)",

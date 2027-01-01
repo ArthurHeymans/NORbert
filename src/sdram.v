@@ -326,7 +326,10 @@ module sdram(
     // lookups are current whenever dispatch evaluates.
     reg spi_row_hit, spi_bank_open;
     reg [1:0] spi_redirect_settle;
-    wire spi_act_post = spi_cmd_activate_buf[2] && spi_cmd_activate_buf[1];
+    // Chip select has its own synchronizer: a level that drops later must not
+    // start anything for a transaction whose deselect was already handled.
+    wire spi_act_post  = spi_cmd_activate_buf[2] && spi_cmd_activate_buf[1] && spi_active_buf[1];
+    wire spi_read_post = spi_cmd_read_buf[1] && spi_active_buf[1];
     wire [3:0] refresh_open = refresh_chip ? open_valid[7:4] : open_valid[3:0];
     // Burst pair. Posting the second burst from the SPI side costs a
     // second synchronized handshake, and for a read starting at byte 7
@@ -1107,7 +1110,7 @@ module sdram(
                     ba_o <= spi_post_addr[8:7];
                     a_o <= spi_post_addr[21:9];
                 end
-                else if (spi_cmd_read_buf[1] && !spi_cmd_read_ack && spi_activate_done && spi_read_armed &&
+                else if (spi_read_post && !spi_cmd_read_ack && spi_activate_done && spi_read_armed &&
                          !serial_row_open && !auto_opened &&
                          (!rd_inflight || last_read_chip == spi_chip_sel)) begin
                     // SPI fast-path read. Same-chip READs stream BURST_LEN
