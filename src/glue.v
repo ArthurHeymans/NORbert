@@ -184,24 +184,25 @@ module glue #(
     // SPI program engine
     // -----------------------------------------------------------------
     // STOP cancels commands that have not crossed CS; accepted array work
-    // drains first. Re-arm only after observing the producer's command low,
-    // so a stale SPI-domain level is not replayed when START releases reset.
+    // drains first. Re-arm only after observing the producer's command and
+    // byte strobe low: with SCK stopped both can still be high from before,
+    // and must not be replayed when START releases reset.
     reg program_armed;
-    reg [1:0] program_command_sync, csel_sync;
+    reg [1:0] program_stale_sync, csel_sync;
     wire cancel_program = ((spi_reset && !stop_seen) || cancel_pending) && !program_writing;
     wire program_open   = program_armed && !spi_reset && !cancel_pending;
     always @(posedge clk) begin
         csel_sync <= {csel_sync[0], spi_csel};
         if (reset) begin
             stop_seen <= 1; cancel_pending <= 0; program_armed <= 0;
-            program_command_sync <= 0;
+            program_stale_sync <= 2'b11;
         end else begin
             stop_seen <= spi_reset;
-            program_command_sync <= {program_command_sync[0], spi_cmd_write};
+            program_stale_sync <= {program_stale_sync[0], spi_cmd_write || spi_write_buf_strobe};
             if (spi_reset && !stop_seen) cancel_pending <= 1;
             if (cancel_program) cancel_pending <= 0;
             if (spi_reset || cancel_pending || cancel_program) program_armed <= 0;
-            else if (!program_command_sync[1] && !spi_cmd_write) program_armed <= 1;
+            else if (program_stale_sync == 2'b00) program_armed <= 1;
         end
     end
 

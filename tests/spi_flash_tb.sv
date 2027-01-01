@@ -348,6 +348,20 @@ module spi_flash_tb;
         cfg_chip_erase_bursts = 24'h7fffff;
     endtask
 
+    // The strobe of the last program byte stays high while SCK is stopped. A
+    // restart must not take it for a byte of the next program.
+    task automatic check_no_byte_replay_after_restart;
+        command(8'h06);
+        select_spi; send(8'h02); address('h200); send(8'h00); deselect_spi;
+        repeat (3000) @(negedge clk);
+        // Another device's clocks deliver the completion, not a poll.
+        repeat (8) begin #20; sck = 1; #20; sck = 0; end
+        expected['h200] = 0;
+        host_stop;
+        reg_write(REG_RUN, 1);
+        page_program('h301, 1, 8'h55);
+    endtask
+
     // The engine may only get SDRAM ownership after the master has already
     // started polling WIP. The command must survive those transactions.
     task automatic check_delayed_program_start;
@@ -518,6 +532,7 @@ module spi_flash_tb;
         page_program('ha00, 0, 0);    // Empty PP must also preserve all bytes
         check_partial_commands;
         check_delayed_program_start;
+        check_no_byte_replay_after_restart;
         check_busy_commands;
 
         // ---- four-byte addressing -------------------------------------
