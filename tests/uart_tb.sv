@@ -2,8 +2,8 @@
 
 // uart.v: the byte-level contract both transports rely on, exercised
 // end to end -- all 256 byte values through the transmitter and receiver
-// in both configurations, back-to-back reception, the receiver's 4x
-// oversampling, and the transmitter FIFO's ordering and back-pressure.
+// in both configurations, back-to-back reception, a sender with its own
+// clock, and the transmitter FIFO's ordering and back-pressure.
 //
 // DIVISOR is small so a byte takes about a microsecond instead of the
 // 50 us of the real 2 Mbaud setting. The framing under test is the same
@@ -13,7 +13,6 @@
 // the two halves see each other on the real board (one BL616 on the other
 // end of the wire).
 module uart_tb;
-    // Must be divisible by 4: uart_rx is instantiated with DIVISOR/4.
     localparam DIVISOR = 12;
     // ns per bit at 120 MHz. DIVISOR=12 makes this exactly 100 ns, so the
     // parameter stays an integer and every delay below is exact.
@@ -54,6 +53,38 @@ module uart_tb;
         .rxd(rxd_b), .rxd_strobe(rxd_strobe_b),
         .txd(txd_b), .txd_strobe(txd_strobe_b), .txd_ready(txd_ready_b)
     );
+
+    // ---- instance C: Tang Primer 20K clock and divisor, foreign sender ----
+    reg clk_c = 0;
+    always #5.022 clk_c = ~clk_c; // 99.5625 MHz
+    reg line_c = 1;
+    wire [7:0] rxd_c;
+    wire rxd_strobe_c;
+    integer received_c = 0;
+    uart #(.DIVISOR(50)) dut_c (
+        .clk(clk_c), .reset(reset), .serial_rxd(line_c), .serial_txd(),
+        .rxd(rxd_c), .rxd_strobe(rxd_strobe_c),
+        .txd(8'h00), .txd_strobe(1'b0), .txd_ready()
+    );
+    always @(posedge clk_c) if (rxd_strobe_c) begin
+        #1 if (rxd_c !== 8'(received_c * 37)) $fatal(1, "foreign byte %0d is %h", received_c, rxd_c);
+        received_c = received_c + 1;
+    end
+    // 256 bytes at 2 Mbaud, off by `ppm`, stop bits touching start bits.
+    task automatic foreign_sender(input integer ppm);
+        real bit_ns;
+        reg [9:0] frame;
+        bit_ns = 500.0 * (1.0 + ppm / 1.0e6);
+        received_c = 0;
+        for (integer i = 0; i < 256; i++) begin
+            frame = {1'b1, 8'(i * 37), 1'b0};
+            /* verilator lint_off ZERODLY */
+            for (integer b = 0; b < 10; b++) begin line_c = frame[b]; #(bit_ns); end
+            /* verilator lint_on ZERODLY */
+        end
+        #2000;
+        if (received_c != 256) $fatal(1, "%0d of 256 bytes at %0d ppm", received_c, ppm);
+    endtask
 
     integer waited;
     integer accepted;
@@ -188,7 +219,11 @@ module uart_tb;
         if (!txd_ready_b) $fatal(1, "txd_ready still low with the queue empty");
         send(1'b1, 8'h5a, 400 * BIT_NS);
 
-        $display("PASS UART: all 256 byte values, back-to-back, 4x oversampling, FIFO=0 and FIFO=16, back-pressure accepted %0d of 24 in order",
+        foreign_sender(0);
+        foreign_sender(20000);
+        foreign_sender(-20000);
+
+        $display("PASS UART: all 256 byte values, back-to-back, +-2%% foreign sender, FIFO=0 and FIFO=16, back-pressure accepted %0d of 24 in order",
                  accepted);
         $finish;
     end
