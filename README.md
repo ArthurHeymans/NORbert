@@ -189,6 +189,7 @@ Per-change mapped LUT counts are in [RTL utilization](docs/rtl-utilization.md).
 make lint                   # Yosys synthesis checks and Verilator lint
 make test                   # SPI, host bus, SDRAM, TOCTOU, FIFO, logger, UART, FT245
 make test-gate              # the same benches on the Yosys GW5A netlist
+make test-soc test-soc-net  # the 20K's firmware: packet by packet, and on a virtual network
 ```
 
 Run the SymbiYosys checks with `nix develop .#formal --command make test-formal`.
@@ -199,6 +200,14 @@ request and its payload hold until the controller is done with them, and that
 nothing of a lost USB session reaches the next one. These
 checks verify digital interfaces, not DDR timing or CDC sign-off. Logs and
 traces are written under `impl/formal/`.
+
+`test-soc-net` puts the simulated 20K on a virtual network, where it gets its
+address by DHCP and has to work with `ping`, `curl`, a WebSocket client and
+`spi-flash-tool`, also when frames are lost, repeated or reordered. It needs
+Linux with user namespaces and `/dev/net/tun`, but no root. Without Nix it also
+needs Rust's `riscv32im-unknown-none-elf` target and sources (`rust-src`),
+`llvm-objcopy`, `python3`, `unshare`, `ip`, `ping`, `dnsmasq`, `curl` and
+`websocat`.
 
 `test-gate` catches RTL that Yosys maps differently from Gowin synthesis,
 such as a tristate it does not recognise. It runs every bench except the

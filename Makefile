@@ -233,9 +233,9 @@ test-20k:
 		src/sd_card.v src/sd_cmd_rx.v tests/sd_card_tb.sv; \
 	vvp "$$build/sd_card_tb"
 
-.PHONY: fw-build fw-flash webui-bundle-20k webui-flash-20k test-soc
+.PHONY: fw-build fw-flash webui-bundle-20k webui-flash-20k test-soc test-soc-net
 fw-build:
-	cd fw && RUSTC_BOOTSTRAP=1 cargo build --release -Z build-std=core
+	cd fw && RUSTC_BOOTSTRAP=1 cargo build --release -Z build-std=core --target-dir target
 	llvm-objcopy -O binary fw/target/riscv32im-unknown-none-elf/release/norbert20k-fw fw/target/norbert20k-fw.bin
 
 fw-flash: fw-build
@@ -243,7 +243,7 @@ fw-flash: fw-build
 
 webui-bundle-20k: webui
 	mkdir -p $(BUILD_20K_DIR)
-	python3 -c 'import gzip, os, re, struct, sys; ct = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "application/javascript", ".wasm": "application/wasm"}; files = sorted(os.path.relpath(os.path.join(r, f), "dist").replace(os.sep, "/") for r, _, fs in os.walk("dist") for f in fs); assert 0 < len(files) <= 64, f"bundle file count {len(files)} exceeds 64"; off = 16 + len(files) * 96; blobs = []; entries = []; [((p := ("/" + f).encode()), (assert_ok := (len(p) < 48 or sys.exit(f"path too long: {f}"))), (gz := gzip.compress(open(os.path.join("dist", f), "rb").read(), 9)), (imm := 1 if re.search(r"-[0-9a-f]{16}(?:_bg)?\.(?:js|css|wasm)$$", f) else 0), entries.append(p.ljust(48, b"\0") + ct.get(os.path.splitext(f)[1], "application/octet-stream").encode()[:31].ljust(32, b"\0") + struct.pack("<IIII", 1, imm, off, len(gz))), blobs.append(gz), (off := off + len(gz)), (pad := (4 - off % 4) % 4), blobs.append(b"\0" * pad), (off := off + pad)) for f in files]; assert off <= 4 * 1024 * 1024, f"bundle size {off} exceeds 4 MiB"; out = b"NRBW" + struct.pack("<III", 1, len(files), off) + b"".join(entries) + b"".join(blobs); open("$(BUILD_20K_DIR)/webui.nrbw", "wb").write(out); print(f"Packed {len(files)} files into $(BUILD_20K_DIR)/webui.nrbw ({len(out)} bytes)")'
+	python3 web/pack.py dist $(BUILD_20K_DIR)/webui.nrbw
 
 webui-flash-20k: webui-bundle-20k
 	openFPGALoader -b tangprimer20k $(if $(BUSDEV_20K),--busdev-num $(BUSDEV_20K)) --external-flash -o 0x400000 $(BUILD_20K_DIR)/webui.nrbw
@@ -255,9 +255,13 @@ test-soc: fw-build
 		-Wno-CASEINCOMPLETE -Wno-PINMISSING -Wno-TIMESCALEMOD \
 		--Mdir "$$build/rv32_soc_tb" \
 		src/rv32_cpu.v src/spi_xip_icache.v src/rmii_nic.v src/eth_p9_bridge.v src/soc_top.v \
-		src/host_bus.v src/uart.v src/fifo.v src/util.v tests/rv32_soc_tb.sv >"$$build/rv32_soc_tb.log" 2>&1 \
+		src/host_bus.v src/uart.v src/fifo.v src/util.v tests/soc_models.sv tests/rv32_soc_tb.sv >"$$build/rv32_soc_tb.log" 2>&1 \
 		|| { cat "$$build/rv32_soc_tb.log"; exit 1; }; \
 	"$$build/rv32_soc_tb/Vrv32_soc_tb"
+
+# The same firmware on a virtual network, with real programs at the other end.
+test-soc-net: fw-build
+	tests/net/run.sh
 
 clean:
 	rm -rf impl

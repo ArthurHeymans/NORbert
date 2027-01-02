@@ -212,6 +212,13 @@
           wasmBindgenCli
           pkg-config
           udev
+          # make test-soc-net
+          curl
+          dnsmasq
+          iproute2
+          iputils
+          util-linux
+          websocat
         ];
       in
       {
