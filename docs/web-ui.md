@@ -6,6 +6,8 @@
 2. **Web Serial (UART)** — 2 Mbaud UART on Tang Primer 25K (Chromium, HTTPS/localhost).
 3. **Ethernet WebSocket (`/ws`)** — Direct LAN connection to Tang Primer 20K (works in any modern browser over plain HTTP on the local network).
 
+On the Tang Primer 20K, **Save to TF card** keeps the selected chip and file for the next power-on (see [Emulate at power-on](../README.md#emulate-at-power-on-tang-primer-20k)).
+
 ## Development Server (Host-Served)
 
 From the Nix shell (`nix develop .#oss`):
