@@ -78,7 +78,7 @@
         </article>
     </section>
 
-    <link data-trunk rel="rust" href="../tool/Cargo.toml" data-bin="norbert-web" data-cargo-no-default-features data-cargo-features="wasm" data-wasm-opt="s">
+    <link data-trunk rel="rust" href="../tool/Cargo.toml" data-bin="norbert-web" data-cargo-no-default-features data-cargo-features="wasm" data-cargo-profile="wasm-release" data-wasm-opt="s" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int">
 
     <script>
         window.addEventListener("TrunkApplicationStarted", function () {

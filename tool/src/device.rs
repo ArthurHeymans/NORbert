@@ -28,6 +28,10 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 // UART reads must complete inside the SDRAM refresh window. At 2 Mbaud a
 // 4 KiB read takes about 20 ms, leaving adequate margin.
 const UART_READ_BLOCK_SIZE: usize = 4_096;
+#[cfg(feature = "wasm")]
+const WEBSOCKET_READ_BLOCK_SIZE: usize = 2_048;
+#[cfg(feature = "wasm")]
+const WEBSOCKET_WRITE_BLOCK_SIZE: usize = 1_024;
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
 /// What fits in one UDP datagram on a 1500 byte MTU, framing included.
 #[cfg(feature = "cli")]
@@ -52,6 +56,8 @@ pub(crate) enum ConnectionKind {
     UsbBulk,
     #[cfg(feature = "cli")]
     Ethernet,
+    #[cfg(feature = "wasm")]
+    WebSocket,
     Uart,
 }
 
@@ -64,6 +70,8 @@ impl ConnectionKind {
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
             #[cfg(feature = "cli")]
             Self::Ethernet => ETHERNET_BLOCK_SIZE,
+            #[cfg(feature = "wasm")]
+            Self::WebSocket => WEBSOCKET_READ_BLOCK_SIZE,
             Self::Uart => UART_READ_BLOCK_SIZE,
         }
     }
@@ -74,6 +82,8 @@ impl ConnectionKind {
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
             #[cfg(feature = "cli")]
             Self::Ethernet => ETHERNET_BLOCK_SIZE,
+            #[cfg(feature = "wasm")]
+            Self::WebSocket => WEBSOCKET_WRITE_BLOCK_SIZE,
             _ => MAX_WRITE_BLOCK_SIZE,
         }
     }

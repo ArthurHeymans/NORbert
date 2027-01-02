@@ -580,7 +580,9 @@ impl UdpTransport {
                 data.len(),
                 request.reply_bytes
             ),
-            Envelope::BAD_REQUEST => bail!("the board rejected the request"),
+            Envelope::BAD_REQUEST => {
+                bail!("the board rejected the request; a browser may be connected to it")
+            }
             status => bail!("unknown answer from the board (status {status})"),
         }
         Ok(())
