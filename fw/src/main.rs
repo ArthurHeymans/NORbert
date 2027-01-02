@@ -8,9 +8,9 @@ use core::ptr::{read_volatile, write_volatile};
 
 use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::socket::{Socket, dhcpv4, tcp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 
 mod http;
 
@@ -274,8 +274,104 @@ struct FastXipReady {
     peer_port: u16,
     base_seq: u32,
     peer_ack: u32,
+    peer_win_shift: u8,
     xip_base: usize,
     xip_len: usize,
+}
+
+/// A connection request to the web server.
+#[derive(Clone, Copy)]
+struct Syn {
+    ip: [u8; 4],
+    port: u16,
+    sequence: [u8; 4],
+    /// Window scale (RFC 7323). smoltcp keeps it to itself, and
+    /// `run_xip_tcp_stream` needs it.
+    win_shift: u8,
+}
+
+impl Syn {
+    /// From a received frame, or None if it is something else.
+    fn from_frame(frame: &[u8]) -> Option<Self> {
+        if frame.get(12..15)? != [0x08, 0x00, 0x45] || *frame.get(23)? != 6 {
+            return None;
+        }
+        let tcp = frame.get(34..)?;
+        if tcp.get(2..4)? != 80u16.to_be_bytes() || tcp.get(13)? & 0x12 != 0x02 {
+            return None;
+        }
+        let mut options = tcp.get(20..usize::from(tcp[12] >> 4) * 4)?;
+        let win_shift = loop {
+            match *options {
+                [1, ..] => options = &options[1..],
+                [3, 3, shift, ..] => break shift.min(14),
+                [kind, len, ..] if kind != 0 && len >= 2 => options = options.get(len.into()..)?,
+                _ => break 0,
+            }
+        };
+        Some(Self {
+            ip: frame[26..30].try_into().ok()?,
+            port: u16::from_be_bytes([tcp[0], tcp[1]]),
+            sequence: tcp[4..8].try_into().ok()?,
+            win_shift,
+        })
+    }
+}
+
+/// The requests behind the connections that exist, and those of the poll in progress.
+struct Syns([Option<Syn>; 8]);
+
+impl Syns {
+    fn find(&self, ip: [u8; 4], port: u16) -> Option<&Syn> {
+        self.0.iter().flatten().find(|syn| syn.ip == ip && syn.port == port)
+    }
+
+    /// Returns false for a repeated request. smoltcp would give that one to the next
+    /// listening socket, which then resets the connection that the first one opened. It
+    /// repeats its own answer without being asked.
+    fn insert(&mut self, new: Syn) -> bool {
+        let same = |syn: &Option<Syn>| syn.is_some_and(|syn| syn.ip == new.ip && syn.port == new.port);
+        let at = self.0.iter().position(same);
+        if at.is_some_and(|at| self.0[at].is_some_and(|syn| syn.sequence == new.sequence)) {
+            return false;
+        }
+        let free = || self.0.iter().position(Option::is_none);
+        let replaced = at.or_else(free).unwrap_or(self.0.len() - 1);
+        self.0[..=replaced].rotate_right(1);
+        self.0[0] = Some(new);
+        true
+    }
+
+    /// Forget the requests that were refused or whose connection is over. The same one may
+    /// come again.
+    fn retain(&mut self, connected: impl Fn(&Syn) -> bool) {
+        for syn in &mut self.0 {
+            *syn = syn.filter(&connected);
+        }
+    }
+}
+
+/// Whether one of the sockets has the connection that a request asked for.
+fn connected(sockets: &SocketSet, syn: &Syn) -> bool {
+    let peer = IpEndpoint::new(Ipv4Address::from_octets(syn.ip).into(), syn.port);
+    sockets
+        .iter()
+        .any(|(_, socket)| matches!(socket, Socket::Tcp(tcp) if tcp.remote_endpoint() == Some(peer)))
+}
+
+/// The cable, as far as we looked.
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Unknown,
+    Down,
+    Up,
+}
+
+/// What `drain_p9_fast` left in the receive ring.
+enum Drained {
+    Empty,
+    /// The next frame is not for the host bus.
+    Other { handled_any: bool },
 }
 
 struct RmiiNic {
@@ -294,6 +390,7 @@ struct RmiiNic {
     tx_buf_has_once: bool,
     fast_arm: Option<http::FastXipArm>,
     fast_ready: Option<FastXipReady>,
+    syns: Syns,
     suppress_rst: Option<([u8; 4], u16)>,
     ws_active: bool,
     tx_buf: [u8; 1536],
@@ -317,6 +414,7 @@ impl RmiiNic {
             tx_buf_has_once: false,
             fast_arm: None,
             fast_ready: None,
+            syns: Syns([None; 8]),
             suppress_rst: None,
             ws_active: false,
             tx_buf: [0; 1536],
@@ -329,7 +427,7 @@ impl RmiiNic {
     /// Intercepts UDP :5346 frames before smoltcp ever sees them.
     #[unsafe(link_section = ".text.hot")]
     #[inline(never)]
-    fn drain_p9_fast(&mut self) -> bool {
+    fn drain_p9_fast(&mut self) -> Drained {
         let mut handled_any = false;
         let our_ip_le = u32::from_le_bytes(self.ip);
         let our_ip_hi = u16::from_be_bytes([self.ip[0], self.ip[1]]) as u32;
@@ -343,7 +441,7 @@ impl RmiiNic {
             while (read_volatile(NIC_STATUS) & 2) != 0 {
                 let frame_len = read_volatile(NIC_RX_LEN) as usize;
                 if frame_len < P9_HDR_OFF {
-                    break;
+                    return Drained::Other { handled_any };
                 }
 
                 let w0 = read_volatile(NIC_RXBUF32.add(0));
@@ -367,12 +465,12 @@ impl RmiiNic {
                     || (w9 & 0xFFFF) != 0xE214
                     || ((w10 >> 16) & 0xFF) != (P9_MAGIC_VER as u32)
                 {
-                    break;
+                    return Drained::Other { handled_any };
                 }
 
                 let dst_ip_le = (w7 >> 16) | (w8 << 16);
                 if dst_ip_le != our_ip_le {
-                    break;
+                    return Drained::Other { handled_any };
                 }
 
                 handled_any = true;
@@ -527,7 +625,7 @@ impl RmiiNic {
                 }
             }
         }
-        handled_any
+        Drained::Empty
     }
 
     fn send_p9_header_only(&mut self, rx_hdr: &[u8; 52], flags: u8, seq: u16, status: u16) {
@@ -646,8 +744,9 @@ impl RmiiNic {
                 }
                 let rem_win = win_limit.saturating_sub(sent.saturating_sub(acked));
                 let mut chunk = if is_fin { 0 } else { (xip_len - sent).min(1460).min(rem_win) };
-                // Keep non-final chunks 4-byte aligned so `sent` stays word-aligned for XIP u32 reads
-                if !is_fin && sent + chunk < xip_len && chunk > 4 {
+                // `sent` has to stay word-aligned for the u32 reads from flash. What is left of
+                // the window may be less than a word: wait for more then.
+                if !is_fin && sent + chunk < xip_len {
                     chunk &= !3;
                 }
                 if !is_fin && chunk == 0 {
@@ -772,7 +871,8 @@ impl RmiiNic {
                                 (w11 >> 8) as u8,
                             ]);
                             let tcp_flags = (w11 >> 24) as u8;
-                            let peer_win = u16::from_be_bytes([(w12 & 0xFF) as u8, (w12 >> 8) as u8]) as usize;
+                            let peer_win = (u16::from_be_bytes([(w12 & 0xFF) as u8, (w12 >> 8) as u8]) as usize)
+                                << st.peer_win_shift;
                             write_volatile(NIC_RX_LEN, 1);
                             self.rx_frames = self.rx_frames.wrapping_add(1);
 
@@ -791,7 +891,7 @@ impl RmiiNic {
                             continue;
                         }
                     } else if rx_len >= 50 && is_ipv4 && proto == 17 {
-                        if self.drain_p9_fast() {
+                        if !matches!(self.drain_p9_fast(), Drained::Other { handled_any: false }) {
                             continue;
                         }
                     }
@@ -841,6 +941,7 @@ struct RmiiTxToken<'a> {
     tx_buf_has_once: &'a mut bool,
     fast_arm: &'a mut Option<http::FastXipArm>,
     fast_ready: &'a mut Option<FastXipReady>,
+    syns: &'a Syns,
     suppress_rst: &'a mut Option<([u8; 4], u16)>,
 }
 
@@ -931,6 +1032,7 @@ impl<'a> TxToken for RmiiTxToken<'a> {
                             peer_port: arm.peer_port,
                             base_seq: seq.wrapping_add(payload_len as u32),
                             peer_ack: ack,
+                            peer_win_shift: self.syns.find(arm.peer_ip, arm.peer_port).map_or(0, |syn| syn.win_shift),
                             xip_base: arm.xip_base,
                             xip_len: arm.xip_len,
                         });
@@ -948,29 +1050,34 @@ impl Device for RmiiNic {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         // Intercept any UDP :5346 host bus frames before smoltcp can consume/drop them.
-        // Check rx_ready first so a frame arriving mid-call cannot bypass drain_p9_fast().
-        unsafe {
-            if (read_volatile(NIC_STATUS) & 2) == 0 {
+        let len = loop {
+            // Only a frame that drain_p9_fast() has looked at goes further: one that arrives
+            // after it has emptied the ring may be one of those.
+            if matches!(self.drain_p9_fast(), Drained::Empty) {
                 return None;
             }
-            let _ = self.drain_p9_fast();
-            if (read_volatile(NIC_STATUS) & 2) == 0 {
-                return None;
+            unsafe {
+                let len = (read_volatile(NIC_RX_LEN) as usize).min(1536);
+                let frame = core::slice::from_raw_parts(NIC_RXBUF, len);
+                if Syn::from_frame(frame).is_none_or(|syn| self.syns.insert(syn)) {
+                    break len;
+                }
+                write_volatile(NIC_RX_LEN, 1);
             }
-            let len = (read_volatile(NIC_RX_LEN) as usize).min(1536);
-            self.rx_frames = self.rx_frames.wrapping_add(1);
-            Some((
-                RmiiRxToken { len },
-                RmiiTxToken {
-                    buf: &mut self.tx_buf,
-                    tx_frames: &mut self.tx_frames,
-                    tx_buf_has_once: &mut self.tx_buf_has_once,
-                    fast_arm: &mut self.fast_arm,
-                    fast_ready: &mut self.fast_ready,
-                    suppress_rst: &mut self.suppress_rst,
-                },
-            ))
-        }
+        };
+        self.rx_frames = self.rx_frames.wrapping_add(1);
+        Some((
+            RmiiRxToken { len },
+            RmiiTxToken {
+                buf: &mut self.tx_buf,
+                tx_frames: &mut self.tx_frames,
+                tx_buf_has_once: &mut self.tx_buf_has_once,
+                fast_arm: &mut self.fast_arm,
+                fast_ready: &mut self.fast_ready,
+                syns: &self.syns,
+                suppress_rst: &mut self.suppress_rst,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -980,6 +1087,7 @@ impl Device for RmiiNic {
             tx_buf_has_once: &mut self.tx_buf_has_once,
             fast_arm: &mut self.fast_arm,
             fast_ready: &mut self.fast_ready,
+            syns: &self.syns,
             suppress_rst: &mut self.suppress_rst,
         })
     }
@@ -1116,7 +1224,7 @@ pub extern "C" fn rust_main() -> ! {
     };
 
     let mut last_poll = cycles();
-    let mut link_up = false;
+    let mut link = Link::Unknown;
     let mut heartbeat = 0u32;
     let mut http_reqs = 0u32;
     let mut ws_owner: Option<usize> = None;
@@ -1139,6 +1247,7 @@ pub extern "C" fn rust_main() -> ! {
         let now_cyc = cycles();
         let now_ms = Instant::from_millis((now_cyc.saturating_mul(1000) / hz) as i64);
         iface.poll(now_ms, nic, &mut sockets);
+        nic.syns.retain(|syn| connected(&sockets, syn));
 
         // 2b. Once the peer has ACKed smoltcp's HTTP 200 header (`send_queue() == 0`),
         //     stream the large XIP asset in `.text.hot` (~1.2 MiB/s), then free the socket.
@@ -1159,6 +1268,7 @@ pub extern "C" fn rust_main() -> ! {
                 slots[st.slot_idx].reset();
                 // Flush suppressed RST (if clean) or real RST (if aborted) and re-listen
                 iface.poll(now_ms, nic, &mut sockets);
+                nic.syns.retain(|syn| connected(&sockets, syn));
                 nic.suppress_rst = None;
                 let sock = sockets.get_mut::<tcp::Socket>(tcp_handles[st.slot_idx]);
                 let _ = sock.listen(http::HTTP_PORT);
@@ -1228,7 +1338,7 @@ pub extern "C" fn rust_main() -> ! {
                     ip: nic.ip,
                     mac: OUR_MAC,
                     dhcp_bound: nic.dhcp_bound,
-                    link_up,
+                    link_up: link == Link::Up,
                     ddr_stat,
                     rx_frames: nic.rx_frames,
                     tx_frames: nic.tx_frames,
@@ -1251,7 +1361,7 @@ pub extern "C" fn rust_main() -> ! {
         // 5. Poll UART debug commands
         if let Some(ch) = Uart::try_get_byte() {
             match ch {
-                b's' | b'S' => print_status(nic, http_reqs, phy_addr, link_up),
+                b's' | b'S' => print_status(nic, http_reqs, phy_addr, link == Link::Up),
                 b'p' | b'P' => {
                     if phy_addr.is_none() {
                         if let Some((addr, id1, id2)) = probe_phy() {
@@ -1273,7 +1383,7 @@ pub extern "C" fn rust_main() -> ! {
                 b'f' | b'F' => {
                     unsafe { core::arch::asm!("fence.i") };
                     uprintln!("[XIP] I-Cache flushed");
-                    print_status(nic, http_reqs, phy_addr, link_up);
+                    print_status(nic, http_reqs, phy_addr, link == Link::Up);
                 }
                 b'h' | b'H' | b'?' => {
                     uprintln!("Commands: s=status, p=phy, d=dhcp, f=flush-icache, h=help");
@@ -1288,20 +1398,27 @@ pub extern "C" fn rust_main() -> ! {
             heartbeat ^= 1;
 
             if let Some(phy) = phy_addr {
-                let _ = mdio_read(phy, 1);
-                let bmsr = mdio_read(phy, 1);
-                let new_link = (bmsr & 0x0004) != 0;
-                if new_link != link_up {
-                    link_up = new_link;
-                    uprintln!("[PHY] link {}", if link_up { "UP" } else { "DOWN" });
-                    if link_up {
-                        print_phy_regs(phy);
+                // The PHY keeps the link bit low until it is read, so the first read tells
+                // whether the link was lost since the last time.
+                const LINK: u16 = 1 << 2;
+                let was_lost = mdio_read(phy, 1) & LINK == 0;
+                let is_up = mdio_read(phy, 1) & LINK != 0;
+                let replugged = link == Link::Down || (link == Link::Up && was_lost);
+                if is_up && (link != Link::Up || replugged) {
+                    uprintln!("[PHY] link UP");
+                    print_phy_regs(phy);
+                    // It may be another network, or the requests so far went nowhere. But
+                    // keep an address that we got before we first looked at the link.
+                    if replugged || !nic.dhcp_bound {
                         sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).reset();
                     }
+                } else if !is_up && link != Link::Down {
+                    uprintln!("[PHY] link DOWN");
                 }
+                link = if is_up { Link::Up } else { Link::Down };
             }
 
-            set_led((heartbeat & 1) | ((link_up as u32) << 1));
+            set_led((heartbeat & 1) | (((link == Link::Up) as u32) << 1));
         }
     }
 }

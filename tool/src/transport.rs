@@ -431,8 +431,10 @@ const UDP_PORT: u16 = 5346;
 /// Requests in flight. The board has four receive buffers.
 const UDP_WINDOW: usize = 4;
 const UDP_ATTEMPTS: u32 = 8;
-/// Longer than the board waits for an answer of its own bus.
+/// Longer than the board waits for an answer of its own bus. Doubles with every
+/// attempt, for links or boards that are slower than that.
 const UDP_TIMEOUT: Duration = Duration::from_millis(65);
+const UDP_MAX_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Precedes the one bus frame in every datagram, in both directions.
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
@@ -590,7 +592,8 @@ impl UdpTransport {
 
     fn repeat_late(&self, window: &mut VecDeque<InFlight>) -> Result<()> {
         for request in window.iter_mut().filter(|request| request.reply.is_none()) {
-            if request.sent.elapsed() < UDP_TIMEOUT {
+            let timeout = UDP_TIMEOUT * (1 << (request.attempts - 1));
+            if request.sent.elapsed() < timeout.min(UDP_MAX_TIMEOUT) {
                 continue;
             }
             if request.attempts == UDP_ATTEMPTS {
