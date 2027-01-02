@@ -1,3 +1,4 @@
+mod boot;
 mod chip;
 mod cli;
 mod commands;

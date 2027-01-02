@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
@@ -190,6 +190,54 @@ pub(crate) enum Commands {
         #[arg(long)]
         falling_launch: bool,
     },
+
+    /// What the Tang Primer 20K emulates at power-on, from its TF card
+    Boot {
+        #[command(subcommand)]
+        action: BootAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BootAction {
+    /// Write the file that the board plays back, for a card in this PC
+    ///
+    /// Copy it to the root directory of a FAT-formatted card.
+    Pack {
+        #[command(flatten)]
+        defaults: BootDefaults,
+
+        /// Output file
+        #[arg(short, long, default_value = crate::boot::FILE_NAME)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct BootDefaults {
+    /// Chip name to emulate (substring match, e.g. "W25Q128.V")
+    #[arg(short, long)]
+    pub(crate) chip: String,
+
+    /// Path to a chip database directory (containing .ron files)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) chip_db: Option<PathBuf>,
+
+    /// Eight UID bytes in SPI response order, as 16 hex digits
+    #[arg(long, value_parser = crate::profile::parse_uid)]
+    pub(crate) uid: Option<[u8; 8]>,
+
+    /// Flash contents from address 0; the rest of the chip is erased
+    #[arg(short, long)]
+    pub(crate) image: PathBuf,
+
+    /// Assert the target flash's #HOLD
+    #[arg(long)]
+    pub(crate) hold: bool,
+
+    /// Leave emulation stopped
+    #[arg(long)]
+    pub(crate) no_start: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
