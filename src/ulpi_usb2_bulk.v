@@ -52,18 +52,19 @@ module ulpi_usb2_bulk #(
     output wire        tx_ready       // Combinational FWFT pop strobe to upstream TX FIFO
 );
     // -------------------------------------------------------------------------
-    // 1. USB3317 RESETB pulse generator (sys_clk domain, 27 MHz)
-    //    Hold ulpi_rst=0 for ~2 ms (or 32 cycles in SIM_FAST) on startup.
+    // 1. USB3317 / RTL8201F shared RESETB pulse generator (sys_clk domain, 27 MHz)
+    //    Hold ulpi_rst=0 for ~12 ms (or 32 cycles in SIM_FAST) on startup so both
+    //    USB3317 and RTL8201F (>=10 ms PHYRSTB) receive a clean hardware reset.
     // -------------------------------------------------------------------------
-    localparam integer RST_HOLD_CYCLES = SIM_FAST ? 32 : 54000;
-    reg [15:0] phy_rst_cnt = 16'd0;
+    localparam integer RST_HOLD_CYCLES = SIM_FAST ? 32 : 324000;
+    reg [18:0] phy_rst_cnt = 19'd0;
 
     always @(posedge sys_clk) begin
         if (!sys_rst_n) begin
-            phy_rst_cnt <= 16'd0;
+            phy_rst_cnt <= 19'd0;
             ulpi_rst    <= 1'b0;
-        end else if (phy_rst_cnt < RST_HOLD_CYCLES[15:0]) begin
-            phy_rst_cnt <= phy_rst_cnt + 16'd1;
+        end else if (phy_rst_cnt < RST_HOLD_CYCLES[18:0]) begin
+            phy_rst_cnt <= phy_rst_cnt + 19'd1;
             ulpi_rst    <= 1'b0;
         end else begin
             ulpi_rst    <= 1'b1;

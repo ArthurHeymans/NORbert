@@ -3,22 +3,33 @@ use crate::device::{ConnectionKind, FlashDevice, Transport, UART_BAUD_RATE};
 use crate::device::{
     FT2232H_PID, FTDI_VID, NORBERT20K_EP_IN, NORBERT20K_EP_OUT, NORBERT20K_PID, NORBERT20K_VID,
 };
-use crate::protocol::FRAME_TIMEOUT_MS;
+use crate::protocol::{
+    BUS_READ, BUS_WRITE, FRAME_TIMEOUT_MS, Header, REG_BASE, REG_FAULTS, REG_LOG, WORD,
+};
 #[cfg(feature = "ftdi")]
 use anyhow::anyhow;
-#[cfg(feature = "ftdi")]
-use anyhow::bail;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serialport::SerialPort;
-use std::io::{Read, Write};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use zerocopy::little_endian::U16;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 impl FlashDevice {
     pub(crate) fn open_serial(port_name: &str) -> Result<Self> {
         Ok(Self::new(
             SerialTransport::open(port_name)?,
             ConnectionKind::Uart,
+        ))
+    }
+
+    pub(crate) fn open_ethernet(target: &str) -> Result<Self> {
+        Ok(Self::new(
+            UdpTransport::open(target)?,
+            ConnectionKind::Ethernet,
         ))
     }
 
@@ -409,5 +420,265 @@ impl Transport for UsbBulkTransport {
 
     fn is_connected(&self) -> bool {
         true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP transport (the Tang Primer 20K's own network port)
+// ---------------------------------------------------------------------------
+
+const UDP_PORT: u16 = 5346;
+/// Requests in flight. The board has four receive buffers.
+const UDP_WINDOW: usize = 4;
+const UDP_ATTEMPTS: u32 = 8;
+/// Longer than the board waits for an answer of its own bus.
+const UDP_TIMEOUT: Duration = Duration::from_millis(65);
+
+/// Precedes the one bus frame in every datagram, in both directions.
+#[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+#[repr(C)]
+struct Envelope {
+    magic: u8,
+    flags: u8,
+    sequence: U16,
+    /// Bytes of reply, without this header
+    reply_bytes: U16,
+    status: U16,
+}
+
+impl Envelope {
+    const MAGIC: u8 = 0x4e;
+    /// The board answers a repeated request from its cache, if it still can.
+    const ONCE: u8 = 1 << 1;
+
+    const OK: u16 = 0;
+    const BUS_TIMEOUT: u16 = 1;
+    const REPLY_LOST: u16 = 2;
+    const BAD_REQUEST: u16 = 3;
+}
+
+/// A datagram that has been sent.
+struct InFlight {
+    datagram: Vec<u8>,
+    sequence: u16,
+    reply_bytes: usize,
+    once: bool,
+    attempts: u32,
+    sent: Instant,
+    reply: Option<Vec<u8>>,
+}
+
+pub(crate) struct UdpTransport {
+    socket: UdpSocket,
+    sequence: u16,
+    received: VecDeque<u8>,
+}
+
+impl UdpTransport {
+    pub(crate) fn open(target: &str) -> Result<Self> {
+        let address = match target.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, UDP_PORT),
+            Err(_) => target
+                .to_socket_addrs()
+                .or_else(|_| (target, UDP_PORT).to_socket_addrs())
+                .with_context(|| format!("cannot resolve {target}"))?
+                .next()
+                .with_context(|| format!("no address for {target}"))?,
+        };
+        let any: IpAddr = match address {
+            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let socket = UdpSocket::bind((any, 0)).context("failed to open a UDP socket")?;
+        socket
+            .connect(address)
+            .with_context(|| format!("cannot reach {address}"))?;
+        socket.set_read_timeout(Some(Duration::from_millis(5)))?;
+        // The board remembers the last sequence number of each port.
+        let seed = UNIX_EPOCH.elapsed().map_or(0, |time| time.subsec_micros());
+        Ok(Self {
+            socket,
+            sequence: seed as u16,
+            received: VecDeque::new(),
+        })
+    }
+
+    fn transmit(&self, datagram: &[u8]) -> Result<()> {
+        match self.socket.send(datagram) {
+            // Reports an earlier datagram, see `receive`. This one was not
+            // sent, which the next attempt makes up for.
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => Ok(()),
+            result => result.map(|_| ()).context("UDP send failed"),
+        }
+    }
+
+    fn send(&mut self, frame: &[u8]) -> Result<InFlight> {
+        let (reply_bytes, once) = describe(frame)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        let envelope = Envelope {
+            magic: Envelope::MAGIC,
+            flags: if once { Envelope::ONCE } else { 0 },
+            sequence: self.sequence.into(),
+            reply_bytes: u16::try_from(reply_bytes)
+                .context("reply does not fit in a datagram")?
+                .into(),
+            status: Envelope::OK.into(),
+        };
+        let datagram = [envelope.as_bytes(), frame].concat();
+        self.transmit(&datagram)?;
+        Ok(InFlight {
+            datagram,
+            sequence: self.sequence,
+            reply_bytes,
+            once,
+            attempts: 1,
+            sent: Instant::now(),
+            reply: None,
+        })
+    }
+
+    /// Wait for one datagram, and note what it answers.
+    fn receive(&self, window: &mut VecDeque<InFlight>) -> Result<()> {
+        let mut buffer = [0; 2048];
+        let count = match self.socket.recv(&mut buffer) {
+            Ok(count) => count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    // Nothing listens there yet, or the board is restarting.
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error).context("UDP receive failed"),
+        };
+        let Ok((envelope, data)) = Envelope::read_from_prefix(&buffer[..count]) else {
+            return Ok(());
+        };
+        let Some(request) = window.iter_mut().find(|request| {
+            envelope.magic == Envelope::MAGIC
+                && request.sequence == envelope.sequence.get()
+                && request.reply.is_none()
+        }) else {
+            return Ok(()); // Answers an attempt that was given up
+        };
+        match envelope.status.get() {
+            Envelope::OK if data.len() == request.reply_bytes => {
+                request.reply = Some(data.to_vec());
+            }
+            // Repeating it is all that is left, which the timeout does.
+            Envelope::BUS_TIMEOUT if !request.once => {}
+            Envelope::BUS_TIMEOUT => {
+                bail!(
+                    "the board's bus did not answer in time; the request may have been carried out"
+                )
+            }
+            Envelope::REPLY_LOST => bail!("the reply was lost, and the request cannot be repeated"),
+            Envelope::OK => bail!(
+                "reply of {} bytes instead of {}",
+                data.len(),
+                request.reply_bytes
+            ),
+            Envelope::BAD_REQUEST => bail!("the board rejected the request"),
+            status => bail!("unknown answer from the board (status {status})"),
+        }
+        Ok(())
+    }
+
+    fn repeat_late(&self, window: &mut VecDeque<InFlight>) -> Result<()> {
+        for request in window.iter_mut().filter(|request| request.reply.is_none()) {
+            if request.sent.elapsed() < UDP_TIMEOUT {
+                continue;
+            }
+            if request.attempts == UDP_ATTEMPTS {
+                bail!("no answer over the network after {UDP_ATTEMPTS} attempts");
+            }
+            request.attempts += 1;
+            request.sent = Instant::now();
+            self.transmit(&request.datagram)?;
+        }
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        requests: &mut dyn Iterator<Item = Vec<u8>>,
+        on_reply: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let mut window = VecDeque::with_capacity(UDP_WINDOW);
+        loop {
+            while window.len() < UDP_WINDOW
+                && let Some(frame) = requests.next()
+            {
+                window.push_back(self.send(&frame)?);
+            }
+            if window.is_empty() {
+                return Ok(());
+            }
+            self.receive(&mut window)?;
+            self.repeat_late(&mut window)?;
+            while let Some(reply) = window.front_mut().and_then(|request| request.reply.take()) {
+                window.pop_front();
+                on_reply(reply)?;
+            }
+        }
+    }
+}
+
+/// How many bytes answer a frame, and whether carrying it out twice would
+/// differ from once. DRAM and most registers only hold what was written last,
+/// but a repeat can arrive after a later write; reading the log or the fault
+/// flags also clears them.
+fn describe(frame: &[u8]) -> Result<(usize, bool)> {
+    let (header, _) = Header::read_from_prefix(frame)
+        .ok()
+        .context("not a bus frame")?;
+    let data = match header.op {
+        BUS_READ => usize::from(header.words.get()) * WORD,
+        BUS_WRITE => 0,
+        op => bail!("not a bus frame: {op:#04x}"),
+    };
+    let first = header.address.get();
+    let last = first.saturating_add(u32::from(header.words.get()).saturating_sub(1));
+    let clears = last >= REG_BASE + u32::from(REG_LOG)
+        || (first..=last).contains(&(REG_BASE + u32::from(REG_FAULTS)));
+    let once = first >= REG_BASE && (header.op == BUS_WRITE || clears);
+    Ok((data + WORD, once))
+}
+
+#[maybe_async::maybe_async(?Send)]
+impl Transport for UdpTransport {
+    async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        // Padding for byte streams, see `FlashDevice::identify`. A datagram
+        // always starts with a frame.
+        let frame = data.strip_prefix(&[0; WORD]).unwrap_or(data);
+        let mut replies = VecDeque::new();
+        self.run(&mut std::iter::once(frame.to_vec()), &mut |reply| {
+            replies.extend(reply);
+            Ok(())
+        })?;
+        self.received = replies;
+        Ok(())
+    }
+
+    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        Ok(self.received.read(buffer)?)
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    async fn exchange(
+        &mut self,
+        requests: &mut dyn Iterator<Item = Vec<u8>>,
+        on_reply: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    ) -> Option<Result<()>> {
+        Some(self.run(requests, on_reply))
     }
 }

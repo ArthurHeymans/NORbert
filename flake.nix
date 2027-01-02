@@ -201,6 +201,7 @@
           experimentalApicula
           siloom
           iverilog
+          llvm # llvm-objcopy for the firmware
           openfpgaloader
           verilator
           gtkwave

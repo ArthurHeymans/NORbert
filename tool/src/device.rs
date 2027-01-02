@@ -29,6 +29,9 @@ const USB_BULK_BLOCK_SIZE: usize = 262_144;
 // 4 KiB read takes about 20 ms, leaving adequate margin.
 const UART_READ_BLOCK_SIZE: usize = 4_096;
 const MAX_WRITE_BLOCK_SIZE: usize = 16_384;
+/// What fits in one UDP datagram on a 1500 byte MTU, framing included.
+#[cfg(feature = "cli")]
+const ETHERNET_BLOCK_SIZE: usize = 1_440;
 
 /// Tag of the identification request. Bitstreams before the framed bus read it
 /// as their VERSION opcode and answer with one byte, so they can be named.
@@ -47,6 +50,8 @@ pub(crate) enum ConnectionKind {
     Ft245,
     #[cfg(any(feature = "ftdi", feature = "wasm", test))]
     UsbBulk,
+    #[cfg(feature = "cli")]
+    Ethernet,
     Uart,
 }
 
@@ -57,6 +62,8 @@ impl ConnectionKind {
             Self::Ft245 => FT245_READ_BLOCK_SIZE,
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => ETHERNET_BLOCK_SIZE,
             Self::Uart => UART_READ_BLOCK_SIZE,
         }
     }
@@ -65,6 +72,8 @@ impl ConnectionKind {
         match self {
             #[cfg(any(feature = "ftdi", feature = "wasm", test))]
             Self::UsbBulk => USB_BULK_BLOCK_SIZE,
+            #[cfg(feature = "cli")]
+            Self::Ethernet => ETHERNET_BLOCK_SIZE,
             _ => MAX_WRITE_BLOCK_SIZE,
         }
     }
@@ -106,6 +115,24 @@ pub(crate) trait Transport {
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize>;
     async fn disconnect(&mut self) -> Result<()>;
     fn is_connected(&self) -> bool;
+
+    /// Carry out a series of DRAM requests with several in flight, and hand
+    /// over the replies in order. A transport whose round trips are long enough
+    /// to matter takes them all; the others return None without taking any.
+    async fn exchange(
+        &mut self,
+        _requests: &mut dyn Iterator<Item = Vec<u8>>,
+        _on_reply: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    ) -> Option<Result<()>> {
+        None
+    }
+}
+
+/// A DRAM transfer of whole words.
+#[derive(Clone, Copy)]
+enum Blocks<'a> {
+    Read(usize),
+    Write(&'a [u8]),
 }
 
 pub(crate) struct FlashDevice {
@@ -475,6 +502,16 @@ impl FlashDevice {
             remaining -= count;
         }
 
+        let aligned = remaining / 8 * 8;
+        let pipelined = self
+            .transfer(current, Blocks::Read(aligned), &mut on_chunk)
+            .await;
+        if let Some(result) = pipelined {
+            result?;
+            current += aligned as u32;
+            remaining -= aligned;
+        }
+
         while remaining >= 8 {
             let count = self.read_block_size.min(remaining / 8 * 8);
             let block = self.read_block(current, count).await?;
@@ -559,6 +596,18 @@ impl FlashDevice {
             remaining = &remaining[count..];
             progress(count)?;
             operation_number += 1;
+        }
+
+        let aligned = &remaining[..remaining.len() / 8 * 8];
+        let pipelined = self
+            .transfer(current_address, Blocks::Write(aligned), &mut |_, block| {
+                progress(block.len())
+            })
+            .await;
+        if let Some(result) = pipelined {
+            result?;
+            current_address += aligned.len() as u32;
+            remaining = &remaining[aligned.len()..];
         }
 
         while remaining.len() >= 8 {
@@ -756,6 +805,52 @@ impl FlashDevice {
 
     pub(crate) async fn toctou_reset_all(&mut self) -> Result<()> {
         self.write_registers(REG_TRAP_CTL, &[TrapControl::ALL_OFF], "TOCTOU reset-all")
+            .await
+    }
+
+    /// Move whole words in several requests at once, if the transport can.
+    /// `on_block` gets the address and the data of each block that is done.
+    async fn transfer(
+        &mut self,
+        address: u32,
+        blocks: Blocks<'_>,
+        on_block: &mut dyn FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        let (op, what, length, block) = match blocks {
+            Blocks::Read(length) => (BUS_READ, "read", length, self.read_block_size),
+            Blocks::Write(data) => (BUS_WRITE, "write", data.len(), self.write_block_size),
+        };
+        if length == 0 {
+            return None;
+        }
+        // Everything about a block follows from where it starts.
+        let range = |start: usize| start..length.min(start + block);
+        let header = |start: usize| {
+            let at = (address as usize + start) / WORD;
+            let words = range(start).len() / WORD;
+            Header::new(op, (start / block) as u8, at as u32, words as u16)
+        };
+        let mut requests = (0..length).step_by(block).map(|start| {
+            let mut request = header(start).as_bytes().to_vec();
+            if let Blocks::Write(data) = blocks {
+                request.extend_from_slice(&data[range(start)]);
+            }
+            request
+        });
+        let mut starts = (0..length).step_by(block);
+        self.transport
+            .exchange(&mut requests, &mut |reply| {
+                let start = starts.next().context("more replies than requests")?;
+                let (data, status) = reply
+                    .split_last_chunk::<WORD>()
+                    .context("reply without a status")?;
+                Self::check_status(&header(start), status, what)?;
+                let data = match blocks {
+                    Blocks::Read(_) => data,
+                    Blocks::Write(written) => &written[range(start)],
+                };
+                on_block(address + start as u32, data)
+            })
             .await
     }
 
