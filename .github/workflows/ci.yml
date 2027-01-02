@@ -96,5 +96,10 @@ jobs:
       - name: Run the Tang Primer 20K firmware against the simulated SoC
         run: nix develop .#oss --command make test-soc
 
+      - name: Run the Tang Primer 20K firmware on a virtual network
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          nix develop .#oss --command make test-soc-net
+
       - name: Open-source Tang Primer 20K place, route and pack (Siloom)
         run: nix develop .#oss --command make build-20k
