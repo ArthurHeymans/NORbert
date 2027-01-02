@@ -1,7 +1,8 @@
 //! Host side of the framed register/memory bus.
 //!
 //! `src/host_protocol.vh` documents the framing and every register; the
-//! `rtl_sync` tests keep the constants here in sync with it.
+//! `rtl_sync` tests keep the constants here in sync with it. The Tang Primer 20K's
+//! firmware includes this file too.
 
 use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -31,6 +32,7 @@ pub const REG_SD_CONFIG: u8 = 0x07;
 pub const REG_TRAP_CTL: u8 = 0x08;
 pub const REG_NOR_CHIP: u8 = 0x09;
 pub const REG_TRAPS: u8 = 0x10;
+pub const REG_CARD: u8 = 0x18;
 pub const REG_ERASE: u8 = 0x20;
 pub const REG_LOG: u8 = 0x80;
 /// Words in the `REG_LOG` window.
@@ -49,6 +51,100 @@ pub const LOG_TRAP: u8 = 4;
 pub const LOG_SD_CMD: u8 = 5;
 pub const LOG_SD_ARG: u8 = 6;
 pub const LOG_LOST: u8 = 7;
+
+/// `REG_CARD`: what the firmware is asked to do with the TF card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CardRequest {
+    Play,
+    /// Save this many sectors from DRAM address 0.
+    Save(u32),
+}
+
+impl CardRequest {
+    pub fn to_register(self) -> u64 {
+        match self {
+            Self::Play => 0,
+            Self::Save(sectors) => u64::from(sectors) << 8 | 1,
+        }
+    }
+}
+
+/// `REG_CARD`: how far the firmware is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CardState {
+    /// This board has no firmware.
+    None,
+    Idle,
+    Busy {
+        percent: u8,
+    },
+    Done,
+    /// A `CardError`, or a number this version does not know
+    Failed(u8),
+}
+
+impl CardState {
+    #[allow(dead_code)] // For the firmware
+    pub fn to_register(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Idle => 1,
+            Self::Busy { percent } => u32::from(percent) << 16 | 2,
+            Self::Done => 3,
+            Self::Failed(error) => u32::from(error) << 8 | 4,
+        }
+    }
+
+    pub fn from_register(value: u64) -> Option<Self> {
+        let [state, error, percent, ..] = value.to_le_bytes();
+        Some(match state {
+            0 => Self::None,
+            1 => Self::Idle,
+            2 => Self::Busy { percent },
+            3 => Self::Done,
+            4 => Self::Failed(error),
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum CardError {
+    NoCard = 1,
+    NoFile = 2,
+    Access = 3,
+    BadFile = 4,
+    Refused = 5,
+    Taken = 6,
+    NotReady = 7,
+}
+
+impl CardError {
+    pub const ALL: [Self; 7] = [
+        Self::NoCard,
+        Self::NoFile,
+        Self::Access,
+        Self::BadFile,
+        Self::Refused,
+        Self::Taken,
+        Self::NotReady,
+    ];
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoCard => "there is no TF card in the slot",
+            Self::NoFile => "nothing is saved on the TF card",
+            Self::Access => "the TF card cannot be used; it needs a FAT file system",
+            Self::BadFile => {
+                "what is saved on the TF card does not match this bitstream; save it again"
+            }
+            Self::Refused => "the board refused what is saved on the TF card",
+            Self::Taken => "interrupted, because emulation was started or stopped",
+            Self::NotReady => "the board's memory was not ready",
+        }
+    }
+}
 
 /// First word of every request.
 #[derive(Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq)]

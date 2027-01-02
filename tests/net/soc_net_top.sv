@@ -37,8 +37,29 @@ module soc_net_top #(
         load("webui", 32'(WEB_UI - FIRMWARE));
     end
 
+    // What the firmware has never used of its stack
+    localparam [7:0] UNUSED = 8'ha5;
+    initial for (integer i = 0; i < 4096; i++) soc_i.sram0[i] = UNUSED;
+    final begin
+        integer unused, most;
+        unused = 0;
+        most   = 0;
+        for (integer i = 0; i < 4096; i++) begin
+            unused = soc_i.sram0[i] == UNUSED ? unused + 4 : 0;
+            if (unused > most) most = unused;
+        end
+        $display("%0d bytes of stack were never used", most);
+        if (most < 1024) $fatal(1, "FAIL: that is too little");
+    end
+
     wire       rxd_abort, rxd_strobe, rxd_ready, txd_ready, txd_strobe;
     wire [7:0] rxd_data, txd_data;
+    wire        rxd_idle;
+    wire        card_request, card_save, card_taken, run_written, run_seen;
+    wire [23:0] card_sectors;
+    wire [31:0] card_status;
+    wire        tf_clk, tf_mosi, tf_miso, tf_cs_n, tf_det_n;
+    tf_card card_i (.*);
     soc_top #(.FLASH_BASE(FIRMWARE), .CLK_HZ(CLK_HZ), .UART_DIVISOR(UART_DIVISOR)) soc_i (
         .clk(clk), .reset(reset),
         .flash_cs_n(flash_cs_n), .flash_clk(flash_clk), .flash_mosi(flash_mosi), .flash_miso(flash_miso),
@@ -46,7 +67,10 @@ module soc_net_top #(
         .eth_ref_clk(eth_ref_clk), .eth_crs_dv(eth_crs_dv), .eth_rxd(eth_rxd), .eth_rx_er(1'b0),
         .eth_tx_en(eth_tx_en), .eth_txd(eth_txd), .eth_mdc(eth_mdc), .eth_mdio(eth_mdio),
         .p9_rxd_abort(rxd_abort), .p9_rxd_strobe(rxd_strobe), .p9_rxd_data(rxd_data), .p9_rxd_ready(rxd_ready),
-        .p9_txd_ready(txd_ready), .p9_txd_strobe(txd_strobe), .p9_txd_data(txd_data),
+        .p9_txd_ready(txd_ready), .p9_txd_strobe(txd_strobe), .p9_txd_data(txd_data), .p9_rxd_idle(rxd_idle),
+        .card_request(card_request), .card_save(card_save), .card_sectors(card_sectors),
+        .card_taken(card_taken), .card_status(card_status), .run_written(run_written), .run_seen(run_seen),
+        .tf_clk(tf_clk), .tf_mosi(tf_mosi), .tf_miso(tf_miso), .tf_cs_n(tf_cs_n), .tf_det_n(tf_det_n),
         .ddr_status(3'b111), .soc_led());
 
     localparam integer WORDS = DRAM_MIB << 17;
@@ -67,7 +91,9 @@ module soc_net_top #(
     glue #(.DRAM_MIB(DRAM_MIB), .SD_SUPPORTED(1)) glue_i (
         .clk(clk), .reset(reset),
         .rxd_abort(rxd_abort), .rxd_strobe(rxd_strobe), .rxd_data(rxd_data), .rxd_ready(rxd_ready),
-        .txd_ready(txd_ready), .txd_strobe(txd_strobe), .txd_data(txd_data),
+        .txd_ready(txd_ready), .txd_strobe(txd_strobe), .txd_data(txd_data), .rxd_idle(rxd_idle),
+        .card_request(card_request), .card_save(card_save), .card_sectors(card_sectors),
+        .card_taken(card_taken), .card_status(card_status), .run_written(run_written), .run_seen(run_seen),
         .ft_bus_reset(1'b0), .ft_rx_data_available(1'b0), .ft_rx_data(8'h0), .ft_txd_ready(1'b0),
         .sdram_access_cmd(ram_cmd), .sdram_access_addr(ram_addr), .sdram_cmd_busy(ram_busy),
         .sdram_access_accept(ram_accept), .sdram_read_buffer(ram_rdata), .sdram_read_busy(1'b0),

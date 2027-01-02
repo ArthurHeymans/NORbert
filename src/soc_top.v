@@ -16,8 +16,12 @@
  *       0x10 SYS_LED         (R/W: [3:0] debug LEDs)
  *       0x14 SYS_CLK_HZ      (R: system clock frequency in Hz)
  *       0x18 SYS_DDR_STAT    (R: [0]=init_done, [1]=wl_done, [2]=rc_done)
+ *       0x1C SYS_CARD        (R: what a host wrote to REG_CARD: [23:0]=sectors, [24]=save,
+ *                             [31]=pending; [30]=a host wrote REG_RUN. W: [31] and [30] clear those)
+ *       0x20 SYS_CARD_STAT   (W: what REG_CARD reads, 0 after reset)
  *   0x2000_0200 .. 0x2000_02FF : RMII NIC Control / Status / MDIO
  *   0x2000_0300 .. 0x2000_03FF : Zero-Copy Host Bus Hardware Streamer
+ *   0x2000_0400 .. 0x2000_04FF : TF card SPI master
  *   0x2000_1000 .. 0x2000_17FF : RMII NIC TX Packet Buffer (2048 B, W)
  *   0x2000_2000 .. 0x2000_27FF : RMII NIC RX Packet Buffer (2048 B, R)
  */
@@ -56,9 +60,22 @@ module soc_top #(
     output wire        p9_rxd_strobe,
     output wire [7:0]  p9_rxd_data,
     input  wire        p9_rxd_ready,
+    input  wire        p9_rxd_idle,
     output wire        p9_txd_ready,
     input  wire        p9_txd_strobe,
     input  wire [7:0]  p9_txd_data,
+
+    // Host registers for the TF card (glue)
+    input  wire        card_request, card_save,
+    input  wire [23:0] card_sectors,
+    output reg         card_taken,
+    output reg  [31:0] card_status,
+    input  wire        run_written,
+    output reg         run_seen,
+
+    // TF card slot on the Dock
+    output wire        tf_clk, tf_mosi, tf_cs_n,
+    input  wire        tf_miso, tf_det_n,
 
     // DDR3 status diagnostics (optional read-only inputs)
     input  wire [2:0]  ddr_status,
@@ -106,6 +123,7 @@ module soc_top #(
     wire sel_sys    = (dbus_addr[31:8]  == 24'h2000_01);            // 0x2000_0100 .. 0x2000_01FF
     wire sel_nic    = (dbus_addr[31:8]  == 24'h2000_02);            // 0x2000_0200 .. 0x2000_02FF
     wire sel_p9     = (dbus_addr[31:8]  == 24'h2000_03);            // 0x2000_0300 .. 0x2000_03FF
+    wire sel_tf     = (dbus_addr[31:8]  == 24'h2000_04);            // 0x2000_0400 .. 0x2000_04FF
     wire sel_txbuf  = (dbus_addr[31:11] == 21'h0400_02);            // 0x2000_1000 .. 0x2000_17FF
     wire sel_rxbuf  = (dbus_addr[31:11] == 21'h0400_04);            // 0x2000_2000 .. 0x2000_27FF
 
@@ -277,9 +295,26 @@ module soc_top #(
         .p9_rxd_strobe(p9_rxd_strobe),
         .p9_rxd_data(p9_rxd_data),
         .p9_rxd_ready(p9_rxd_ready),
+        .p9_rxd_idle(p9_rxd_idle),
         .p9_txd_ready(p9_txd_ready),
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data)
+    );
+
+    wire [31:0] tf_reg_rdata;
+    tf_spi tf_spi_i (
+        .clk(clk),
+        .reset(reset),
+        .reg_valid(dbus_valid && sel_tf && !dbus_ready && !bus_wait_cycle),
+        .reg_wstrb(dbus_wstrb),
+        .reg_addr(dbus_addr[3:0]),
+        .reg_wdata(dbus_wdata),
+        .reg_rdata(tf_reg_rdata),
+        .tf_clk(tf_clk),
+        .tf_mosi(tf_mosi),
+        .tf_miso(tf_miso),
+        .tf_cs_n(tf_cs_n),
+        .tf_det_n(tf_det_n)
     );
 
     // -------------------------------------------------------------------------
@@ -297,9 +332,12 @@ module soc_top #(
         uart_txd_strobe <= 1'b0;
         rx_fifo_pop     <= 1'b0;
         dbus_ready      <= 1'b0;
+        card_taken      <= 1'b0;
+        run_seen        <= 1'b0;
 
         if (reset) begin
             soc_led        <= 4'd0;
+            card_status    <= 32'd0;
             bus_wait_cycle <= 1'b0;
             uart_txd_data  <= 8'd0;
             dbus_rdata     <= 32'd0;
@@ -353,6 +391,15 @@ module soc_top #(
                     dbus_ready     <= 1'b1;
                     dbus_rdata     <= p9_reg_rdata;
                 end
+            end else if (sel_tf) begin
+                // 1-cycle registered read/write to TF card SPI registers
+                if (!bus_wait_cycle) begin
+                    bus_wait_cycle <= 1'b1;
+                end else begin
+                    bus_wait_cycle <= 1'b0;
+                    dbus_ready     <= 1'b1;
+                    dbus_rdata     <= tf_reg_rdata;
+                end
             end else if (sel_uart) begin
                 dbus_ready <= 1'b1;
                 if (dbus_is_write) begin
@@ -375,18 +422,23 @@ module soc_top #(
             end else if (sel_sys) begin
                 dbus_ready <= 1'b1;
                 if (dbus_is_write) begin
-                    if (dbus_addr[4:2] == 3'd4)
-                        soc_led <= dbus_wdata[3:0];
+                    case (dbus_addr[5:2])
+                        4'd4: soc_led <= dbus_wdata[3:0];
+                        4'd7: {card_taken, run_seen} <= dbus_wdata[31:30];
+                        4'd8: card_status <= dbus_wdata;
+                        default: ;
+                    endcase
                     dbus_rdata <= 32'd0;
                 end else begin
-                    case (dbus_addr[4:2])
-                        3'd0: dbus_rdata <= sys_cycles[31:0];
-                        3'd1: dbus_rdata <= sys_cycles[63:32];
-                        3'd2: dbus_rdata <= icache_hits;
-                        3'd3: dbus_rdata <= icache_misses;
-                        3'd4: dbus_rdata <= {28'd0, soc_led};
-                        3'd5: dbus_rdata <= CLK_HZ;
-                        3'd6: dbus_rdata <= {29'd0, ddr_status};
+                    case (dbus_addr[5:2])
+                        4'd0: dbus_rdata <= sys_cycles[31:0];
+                        4'd1: dbus_rdata <= sys_cycles[63:32];
+                        4'd2: dbus_rdata <= icache_hits;
+                        4'd3: dbus_rdata <= icache_misses;
+                        4'd4: dbus_rdata <= {28'd0, soc_led};
+                        4'd5: dbus_rdata <= CLK_HZ;
+                        4'd6: dbus_rdata <= {29'd0, ddr_status};
+                        4'd7: dbus_rdata <= {card_request, run_written, 5'd0, card_save, card_sectors};
                         default: dbus_rdata <= 32'd0;
                     endcase
                 end

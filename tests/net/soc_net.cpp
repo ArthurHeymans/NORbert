@@ -1,6 +1,6 @@
 // Runs soc_net_top with its RMII pins on a TAP device.
 //
-// usage: soc_net TAP FAULT_PERCENT +firmware=FILE +webui=FILE
+// usage: soc_net TAP FAULT_PERCENT +firmware=FILE +webui=FILE [+card=FILE]
 //
 // FAULT_PERCENT of the frames in each direction are lost, as many are sent
 // twice, and as many are overtaken by the next one. Unless it is 0, the board
@@ -88,7 +88,7 @@ public:
 };
 
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: %s TAP FAULT_PERCENT +firmware=FILE +webui=FILE\n", argv[0]); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: %s TAP FAULT_PERCENT +firmware=FILE +webui=FILE [+card=FILE]\n", argv[0]); return 2; }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     signal(SIGTERM, [](int) { stopped = 1; });
     Verilated::commandArgs(argc, argv);
@@ -180,5 +180,6 @@ int main(int argc, char **argv) {
     }
     auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
     printf("%.1f million clocks, %.1f per second\n", step / 1e6, step / 1e6 / seconds);
+    top.final();
     return bad_crc != 0;
 }

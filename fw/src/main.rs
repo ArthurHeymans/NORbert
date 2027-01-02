@@ -12,7 +12,6 @@ use smoltcp::socket::{Socket, dhcpv4, tcp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 
-mod http;
 
 // -----------------------------------------------------------------------------
 // Startup assembly (placed at 0x0000_0000 in SPI Flash XIP)
@@ -133,9 +132,17 @@ impl Write for Uart {
 
 macro_rules! uprintln {
     ($($arg:tt)*) => {{
-        let _ = writeln!(Uart, $($arg)*);
+        let _ = core::fmt::Write::write_fmt(&mut $crate::Uart, format_args!("{}\n", format_args!($($arg)*)));
     }};
 }
+
+mod bus;
+mod card;
+mod http;
+#[path = "../../tool/src/protocol.rs"]
+#[allow(dead_code)]
+mod protocol;
+mod tf;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -1148,6 +1155,21 @@ static mut HTTP_SLOTS: [http::HttpSlot; http::NUM_HTTP_SOCKETS] = [
     http::HttpSlot::new(),
 ];
 static mut NIC_STATE: RmiiNic = RmiiNic::new();
+static mut SOCKET_STORAGE: [SocketStorage<'static>; 5] = [SocketStorage::EMPTY; 5];
+static mut CARD: card::Card = card::Card::new();
+
+/// Not inlined, so that no socket stays in the frame of `rust_main`, which is there forever.
+#[inline(never)]
+fn add_tcp_socket(
+    sockets: &mut SocketSet<'static>,
+    rx: *mut [u8],
+    tx: *mut [u8],
+) -> smoltcp::iface::SocketHandle {
+    let (rx, tx) = unsafe { (&mut *rx, &mut *tx) };
+    let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
+    socket.set_timeout(Some(smoltcp::time::Duration::from_secs(30)));
+    sockets.add(socket)
+}
 
 // -----------------------------------------------------------------------------
 // Main Entry Point
@@ -1180,6 +1202,7 @@ pub extern "C" fn rust_main() -> ! {
     };
 
     let nic = unsafe { &mut *core::ptr::addr_of_mut!(NIC_STATE) };
+    let card = unsafe { &mut *core::ptr::addr_of_mut!(CARD) };
 
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(OUR_MAC)));
     cfg.random_seed = cycles();
@@ -1191,37 +1214,16 @@ pub extern "C" fn rust_main() -> ! {
         )));
     });
 
-    let mut sock_storage: [SocketStorage; 5] = Default::default();
-    let mut sockets = SocketSet::new(&mut sock_storage[..]);
+    let storage = unsafe { &mut *core::ptr::addr_of_mut!(SOCKET_STORAGE) };
+    let mut sockets = SocketSet::new(&mut storage[..]);
 
     let dhcp_handle = sockets.add(dhcpv4::Socket::new());
-    let tcp_handles = unsafe {
-        let mut s0 = tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_0) as &mut [u8]),
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_0) as &mut [u8]),
-        );
-        let mut s1 = tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_1) as &mut [u8]),
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_1) as &mut [u8]),
-        );
-        let mut s2 = tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_2) as &mut [u8]),
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_2) as &mut [u8]),
-        );
-        let mut s3 = tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_RX_3) as &mut [u8]),
-            tcp::SocketBuffer::new(&mut *core::ptr::addr_of_mut!(TCP_TX_3) as &mut [u8]),
-        );
-        for s in [&mut s0, &mut s1, &mut s2, &mut s3] {
-            s.set_timeout(Some(smoltcp::time::Duration::from_secs(30)));
-        }
-        [
-            sockets.add(s0),
-            sockets.add(s1),
-            sockets.add(s2),
-            sockets.add(s3),
-        ]
-    };
+    let tcp_handles = [
+        add_tcp_socket(&mut sockets, &raw mut TCP_RX_0, &raw mut TCP_TX_0),
+        add_tcp_socket(&mut sockets, &raw mut TCP_RX_1, &raw mut TCP_TX_1),
+        add_tcp_socket(&mut sockets, &raw mut TCP_RX_2, &raw mut TCP_TX_2),
+        add_tcp_socket(&mut sockets, &raw mut TCP_RX_3, &raw mut TCP_TX_3),
+    ];
 
     let mut last_poll = cycles();
     let mut link = Link::Unknown;
@@ -1358,7 +1360,10 @@ pub extern "C" fn rust_main() -> ! {
             }
         }
 
-        // 5. Poll UART debug commands
+        // 5. TF card: play back at power-on, and what hosts ask for
+        card.poll();
+
+        // 6. Poll UART debug commands
         if let Some(ch) = Uart::try_get_byte() {
             match ch {
                 b's' | b'S' => print_status(nic, http_reqs, phy_addr, link == Link::Up),
@@ -1392,7 +1397,7 @@ pub extern "C" fn rust_main() -> ! {
             }
         }
 
-        // 6. Periodic 1 Hz PHY link check & heartbeat LED
+        // 7. Periodic 1 Hz PHY link check & heartbeat LED
         if now_cyc.wrapping_sub(last_poll) >= hz {
             last_poll = now_cyc;
             heartbeat ^= 1;

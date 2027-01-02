@@ -87,6 +87,10 @@ module rv32_soc_tb;
         .p9_txd_ready(p9_txd_ready),
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data),
+        .p9_rxd_idle(1'b1),
+        // No TF card, and nobody asks for one
+        .card_request(1'b0), .card_save(1'b0), .card_sectors(24'd0), .run_written(1'b0),
+        .tf_miso(1'b1), .tf_det_n(1'b1),
         .ddr_status(3'b111),
         .soc_led(soc_led)
     );

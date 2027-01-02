@@ -27,6 +27,7 @@ module host_bus #(
     output wire [1:0]  tx_valid,
     input  wire [1:0]  tx_ready,
     output wire [7:0]  tx_data,
+    output wire        port0_busy,      // Received a frame that is not answered yet
 
     // Requests hold until req_ready. req_error is sampled with it; a target
     // that refuses does so at once. Each
@@ -72,6 +73,8 @@ module host_bus #(
     wire       rx_take   = |(rx_ready & rx_valid);
     wire [7:0] rx_byte   = port ? rx_data1 : rx_data0;
     wire       starts    = rx_shift[63:56] == BUS_READ || rx_shift[63:56] == BUS_WRITE;
+
+    assign port0_busy = (open || first) && !port;
 
     assign tx_valid = {tx_count != 0 && port, tx_count != 0 && !port} & ~abort;
     assign tx_data  = tx_shift[7:0];

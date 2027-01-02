@@ -20,7 +20,7 @@ use zerocopy::{FromBytes, IntoBytes};
 /// File name in the root directory of the card.
 #[cfg(feature = "cli")]
 pub(crate) const FILE_NAME: &str = "BOOT.NRB";
-const SECTOR: usize = 512;
+pub(crate) const SECTOR: usize = 512;
 /// The data that fits into a sector with its header.
 pub(crate) const BLOCK_SIZE: usize = SECTOR - WORD;
 

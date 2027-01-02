@@ -142,6 +142,25 @@ pub(crate) trait Transport {
     }
 }
 
+const CARD_POLL: Duration = Duration::from_millis(200);
+
+#[cfg(feature = "cli")]
+fn pause(time: Duration) {
+    std::thread::sleep(time);
+}
+
+#[cfg(feature = "wasm")]
+async fn pause(time: Duration) {
+    gloo_timers::future::TimeoutFuture::new(time.as_millis() as u32).await;
+}
+
+pub(crate) fn card_error(error: u8) -> String {
+    match CardError::ALL.iter().find(|known| **known as u8 == error) {
+        Some(known) => known.message().to_owned(),
+        None => format!("the board reports error {error} for the TF card"),
+    }
+}
+
 /// A DRAM transfer of whole words.
 #[derive(Clone, Copy)]
 enum Blocks<'a> {
@@ -820,6 +839,64 @@ impl FlashDevice {
     pub(crate) async fn toctou_reset_all(&mut self) -> Result<()> {
         self.write_registers(REG_TRAP_CTL, &[TrapControl::ALL_OFF], "TOCTOU reset-all")
             .await
+    }
+
+    pub(crate) async fn card_state(&mut self) -> Result<CardState> {
+        let value = self.read_register(REG_CARD, "TF card").await?;
+        CardState::from_register(value).with_context(|| format!("unknown card state {value:#x}"))
+    }
+
+    /// Put a recording on the board's TF card, and emulate what it says.
+    /// `progress` gets what is being done, and a percentage.
+    pub(crate) async fn save_to_card(
+        &mut self,
+        recording: &[u8],
+        mut progress: impl FnMut(&'static str, u8),
+    ) -> Result<()> {
+        if self.card_state().await? == CardState::None {
+            bail!("this board cannot use a TF card");
+        }
+        // Also ends what the firmware is doing with the card.
+        self.stop_emulation().await?;
+        let mut sent = 0;
+        self.write_raw_with_progress(0, recording, |bytes| {
+            sent += bytes;
+            progress(
+                "Sending",
+                (sent as u64 * 100 / recording.len() as u64) as u8,
+            );
+            Ok(())
+        })
+        .await?;
+        let sectors = (recording.len() / crate::boot::SECTOR) as u32;
+        self.use_card(CardRequest::Save(sectors), |percent| {
+            progress("Saving", percent)
+        })
+        .await?;
+        self.use_card(CardRequest::Play, |percent| progress("Loading", percent))
+            .await
+    }
+
+    /// Have the firmware do something with the TF card, and wait for it.
+    pub(crate) async fn use_card(
+        &mut self,
+        request: CardRequest,
+        mut progress: impl FnMut(u8),
+    ) -> Result<()> {
+        while let CardState::Busy { .. } = self.card_state().await? {
+            pause(CARD_POLL).await;
+        }
+        self.write_registers(REG_CARD, &[request.to_register()], "TF card")
+            .await?;
+        loop {
+            match self.card_state().await? {
+                CardState::Busy { percent } => progress(percent),
+                CardState::Done => return Ok(()),
+                CardState::Failed(error) => bail!(card_error(error)),
+                state => bail!("the board gave up on the TF card: {state:?}"),
+            }
+            pause(CARD_POLL).await;
+        }
     }
 
     /// Move whole words in several requests at once, if the transport can.

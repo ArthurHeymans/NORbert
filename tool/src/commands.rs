@@ -591,7 +591,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
             hs,
             falling_launch,
         } => cmd_sd_config(cli, *sectors, *readonly, *hs, *falling_launch),
-        Commands::Boot { action } => cmd_boot(action),
+        Commands::Boot { action } => cmd_boot(cli, action),
     }
 }
 

@@ -436,6 +436,23 @@ Nothing protects this port: keep the board on a network you trust.
 The board can also serve the web UI itself, see
 [Tang Primer 20K](docs/tang-primer-20k.md) and [web UI](docs/web-ui.md).
 
+### Emulate at power-on (Tang Primer 20K)
+
+The board can load a chip and an image from a TF card in the Dock's slot, without
+a host. The card needs a FAT file system; other files on it are left alone.
+
+```sh
+spi-flash-tool --usb boot save --chip W25Q128.V --image firmware.bin   # and start emulating it
+spi-flash-tool --usb boot status     # how far the board is, or what went wrong
+spi-flash-tool --usb boot play       # do again what happens at power-on
+spi-flash-tool boot pack --chip W25Q128.V --image firmware.bin         # BOOT.NRB for a card in this PC
+```
+
+A 16 MiB chip takes about 90 seconds to load at power-on, and several minutes to
+save. Emulation starts when all of it is there. Any command that starts or stops
+emulation, `load` for example, ends the loading. Save again after an update of
+the bitstream if `boot status` asks for it.
+
 ### FT245 transport (FT2232H)
 
 For much faster bulk transfers (~5 MB/s vs ~200 KB/s over UART), connect an FT2232H module and use `--ft245`:

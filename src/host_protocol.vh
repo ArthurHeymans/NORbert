@@ -46,6 +46,7 @@ localparam
     REG_NOR_OPS    = 8'h0E,  // Stopped. Erase opcodes, {native, plain} per descriptor
     REG_NOR_COMMIT = 8'h0F,  // Stopped. [11:0] regions per descriptor, [12] profile valid; writing it completes a configuration
     REG_TRAPS      = 8'h10,  // Two words per trap: [23:0] start and [47:24] mask, then [23:0] replacement; the second commits both
+    REG_CARD       = 8'h18,  // TF card, see CARD_*
     REG_ERASE      = 8'h20,  // Stopped. 32 rows {[51:24] region end, [23:0] burst mask}, eight per descriptor
     REG_SFDP       = 8'h40,  // Stopped. 16 words
     REG_LOG        = 8'h80;  // RO 128-word window; every word read pops one log record, 0 = empty
@@ -58,6 +59,33 @@ localparam
     STATUS_BUSY       = 1,  // Not stopped, or stopped with accepted work still draining
     STATUS_CONFIGURED = 2,  // No NOR configuration is half written
     STATUS_MODE_SD    = 3;
+
+// REG_CARD. At power-on, and when asked to, the Tang Primer 20K's firmware
+// stops emulation and plays back BOOT.NRB from its TF card: one BUS_WRITE frame
+// in every 512-byte sector, with VERSION as the tag, until the end of the file
+// or a header of zeros. Any other write to REG_RUN ends that, so that a host can
+// always take over.
+//
+// Write: [0] one of these, [31:8] sectors to save. Refused without a firmware
+// or while it is busy.
+localparam
+    CARD_PLAY = 0,
+    CARD_SAVE = 1;  // Make a file of DRAM, from address 0; stops emulation
+// Read: [7:0] one of these, [15:8] why it failed, [23:16] percentage done
+localparam
+    CARD_NONE   = 0,  // There is no firmware
+    CARD_IDLE   = 1,
+    CARD_BUSY   = 2,
+    CARD_DONE   = 3,
+    CARD_FAILED = 4;
+localparam
+    CARD_ERROR_NO_CARD   = 1,
+    CARD_ERROR_NO_FILE   = 2,
+    CARD_ERROR_ACCESS    = 3,  // The card, or its FAT file system
+    CARD_ERROR_BAD_FILE  = 4,  // Not a recording, or one for another VERSION
+    CARD_ERROR_REFUSED   = 5,  // By the bus
+    CARD_ERROR_TAKEN     = 6,  // A host started or stopped emulation
+    CARD_ERROR_NOT_READY = 7;  // DRAM, or the target's last operation
 
 // REG_FAULTS bits
 localparam

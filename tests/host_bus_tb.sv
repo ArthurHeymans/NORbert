@@ -105,7 +105,15 @@ module host_bus_tb;
         .cfg_sd_readonly(sd_config[24]), .cfg_sd_hs_enable(sd_config[25]),
         .cfg_sd_fall_launch(sd_config[26]), .sd_dma_busy(sd_dma_busy),
         .sd_ram_req(sd_req), .sd_ram_write(1'b1), .sd_ram_addr(24'h8),
-        .sd_ram_wdata(64'h0123456789abcdef), .sd_ram_ready(sd_ready));
+        .sd_ram_wdata(64'h0123456789abcdef), .sd_ram_ready(sd_ready),
+        .card_request(card_request), .card_save(card_save), .card_sectors(card_sectors),
+        .card_taken(card_taken), .card_status(card_status),
+        .run_written(run_written), .run_seen(run_seen));
+
+    wire        card_request, card_save, run_written;
+    wire [23:0] card_sectors;
+    reg         card_taken = 0, run_seen = 0;
+    reg  [31:0] card_status = 0;
 
     // Once a stop has drained it stays so, or a host that saw it would have
     // its next access refused.
@@ -304,6 +312,27 @@ module host_bus_tb;
             sfdp_raddr = 7'(i); tick(3);
             if (sfdp_rdata !== 8'(i)) $fatal(1, "SFDP byte %0d is %h", i, sfdp_rdata);
         end
+
+        // TF card: the firmware takes one request at a time.
+        put(1, REG_CARD, 0, 1, "TF card without a firmware");
+        card_status = CARD_IDLE;
+        check(1, REG_CARD, CARD_IDLE, "TF card");
+        put(1, REG_CARD, 64'h123456_01, 0, "TF card save");
+        if (!card_request || !card_save || card_sectors !== 24'h123456) $fatal(1, "TF card request");
+        check(0, REG_CARD, CARD_BUSY, "TF card, not taken yet");
+        put(0, REG_CARD, 0, 1, "TF card, not taken yet");
+        @(negedge clk); card_status = CARD_BUSY | 32'h2a0000; card_taken = 1; @(negedge clk); card_taken = 0;
+        if (card_request) $fatal(1, "TF card request stays");
+        check(0, REG_CARD, CARD_BUSY | 64'h2a0000, "TF card progress");
+        put(0, REG_CARD, 0, 1, "TF card while busy");
+        card_status = CARD_DONE;
+        put(0, REG_CARD, 0, 0, "TF card play");
+        if (!card_request || card_save) $fatal(1, "TF card play request");
+        @(negedge clk); run_seen = 1; @(negedge clk); run_seen = 0;
+        put(0, REG_HOLD, 0, 0, "HOLD");
+        if (run_written) $fatal(1, "HOLD taken for RUN");
+        put(0, REG_RUN, 0, 0, "STOP");
+        if (!run_written) $fatal(1, "RUN not noticed");
 
         // Running with CS low: registers work, DRAM and configuration do not.
         put(0, REG_RUN, 1, 0, "START"); cs = 0;
