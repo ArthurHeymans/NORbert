@@ -37,6 +37,13 @@ module top #(
     output wire        flash_mosi,
     input  wire        flash_miso,
 
+    // TF card slot on the Dock, used in SPI mode by the SoC
+    output wire        tf_clk,
+    output wire        tf_mosi,
+    input  wire        tf_miso,
+    output wire        tf_cs_n,
+    input  wire        tf_det_n,
+
     // Onboard 10/100 RMII Ethernet PHY (Realtek RTL8201F on Dock)
     input  wire        eth_ref_clk,   // 50 MHz RMII reference clock from PHY (A9)
     input  wire        eth_crs_dv,
@@ -623,6 +630,10 @@ module top #(
     wire [3:0] soc_led;
     wire       p9_rxd_abort, p9_rxd_strobe, p9_rxd_ready, p9_txd_ready, p9_txd_strobe;
     wire [7:0] p9_rxd_data, p9_txd_data;
+    wire       p9_rxd_idle;
+    wire        card_request, card_save, card_taken, run_written, run_seen;
+    wire [23:0] card_sectors;
+    wire [31:0] card_status;
 
     soc_top #(
         .FLASH_BASE(24'h20_0000),
@@ -652,6 +663,12 @@ module top #(
         .p9_txd_ready(p9_txd_ready),
         .p9_txd_strobe(p9_txd_strobe),
         .p9_txd_data(p9_txd_data),
+        .p9_rxd_idle(p9_rxd_idle),
+        .card_request(card_request), .card_save(card_save), .card_sectors(card_sectors),
+        .card_taken(card_taken), .card_status(card_status),
+        .run_written(run_written), .run_seen(run_seen),
+        .tf_clk(tf_clk), .tf_mosi(tf_mosi), .tf_miso(tf_miso),
+        .tf_cs_n(tf_cs_n), .tf_det_n(tf_det_n),
         .ddr_status({ddr_rc_done, ddr_wl_done, ddr_init_done}),
         .soc_led(soc_led)
     );
@@ -707,6 +724,11 @@ module top #(
         .txd_ready(p9_txd_ready),
         .txd_strobe(p9_txd_strobe),
         .txd_data(p9_txd_data),
+        .rxd_idle(p9_rxd_idle),
+
+        .card_request(card_request), .card_save(card_save), .card_sectors(card_sectors),
+        .card_taken(card_taken), .card_status(card_status),
+        .run_written(run_written), .run_seen(run_seen),
 
         // USB 2.0 HS Vendor Bulk transport (wired to NORbert's high-speed FIFO port)
         .ft_bus_reset(usb_rst_clk_s[1]),

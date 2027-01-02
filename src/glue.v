@@ -15,6 +15,7 @@ module glue #(
     input wire rxd_strobe,
     input wire [7:0] rxd_data,
     output wire rxd_ready,
+    output wire rxd_idle,               // No frame has begun that is not answered
     input wire txd_ready,
     output wire txd_strobe,
     output wire [7:0] txd_data,
@@ -26,6 +27,14 @@ module glue #(
     input wire ft_txd_ready,
     output wire ft_txd_strobe,
     output wire [7:0] ft_txd_data,
+
+    // TF card firmware (host_regs)
+    output wire card_request, card_save,
+    output wire [23:0] card_sectors,
+    input wire card_taken,
+    input wire [31:0] card_status,
+    output wire run_written,
+    input wire run_seen,
 
     // DRAM controller
     output wire [1:0] sdram_access_cmd,
@@ -100,7 +109,9 @@ module glue #(
         .space_available(uart_rx_space),
         .data_available(uart_rx_available), .more_available(),
         .read_data(uart_rx_data), .read_strobe(uart_rx_available && rx_ready[0]));
+    wire port0_busy;
     assign rxd_ready     = uart_rx_space;
+    assign rxd_idle      = !uart_rx_available && !port0_busy;
     assign ft_rx_pop     = ft_rx_data_available && rx_ready[1];
     assign txd_strobe    = tx_valid[0] && txd_ready;
     assign ft_txd_strobe = tx_valid[1] && ft_txd_ready;
@@ -148,6 +159,7 @@ module glue #(
         .rx_valid({ft_rx_data_available, uart_rx_available}), .rx_ready(rx_ready),
         .rx_data0(uart_rx_data), .rx_data1(ft_rx_data),
         .tx_valid(tx_valid), .tx_ready({ft_txd_ready, txd_ready}), .tx_data(tx_data),
+        .port0_busy(port0_busy),
         .req_valid(host_valid), .req_ready(host_ready),
         .req_error(host_error), .req_write(host_write), .req_addr(host_addr),
         .req_wdata(host_wdata), .rsp_valid(host_ram_rsp || reg_rsp),
@@ -173,6 +185,9 @@ module glue #(
         .cfg_sd_hs_enable(cfg_sd_hs_enable), .cfg_sd_fall_launch(cfg_sd_fall_launch),
         .spi_clk(spi_clk), .sfdp_raddr(sfdp_raddr), .sfdp_rdata(sfdp_rdata),
         .prefetch_underrun(prefetch_underrun), .prefetch_thin(prefetch_thin),
+        .card_request(card_request), .card_save(card_save), .card_sectors(card_sectors),
+        .card_taken(card_taken), .card_status(card_status),
+        .run_written(run_written), .run_seen(run_seen),
         .trap_write(trap_write), .trap_ctl_write(trap_ctl_write),
         .log_record(log_record), .log_pop(log_pop));
     toctou toctou_i(

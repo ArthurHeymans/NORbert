@@ -215,8 +215,10 @@
           # make test-soc-net
           curl
           dnsmasq
+          dosfstools
           iproute2
           iputils
+          mtools
           util-linux
           websocat
         ];

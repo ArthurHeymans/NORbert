@@ -10,6 +10,7 @@ The Tang Primer 20K build targets the **Sipeed Tang Primer 20K** (Gowin GW2A-LV1
   - `src/rv32_cpu.v`: RV32IM core executing in place from onboard SPI NOR flash via a 4 KiB direct-mapped I-Cache (`src/spi_xip_icache.v`, 8 MiB XIP window) and 16 KiB internal SRAM (`src/soc_top.v`).
   - `src/rmii_nic.v`: 100 Mbps RMII MAC + Clause-22 MDIO controller for the RTL8201F PHY (4×2 KiB RX ring, 2×2 KiB ping-pong TX buffers, hardware IEEE 802.3 CRC-32).
   - `src/eth_p9_bridge.v`: Zero-copy DMA streamer between NIC RX/TX BRAMs and `glue` Port 0 for UDP `:5346`, plus a backpressured 64-byte CPU reply FIFO for WebSocket `/ws`.
+  - `src/tf_spi.v`: SPI master for the Dock's TF card slot. At power-on, and when a host writes `REG_CARD`, the firmware (`fw/src/card.rs`) plays back `BOOT.NRB` from a FAT16/FAT32 card: bus writes that the host tool recorded, one in every sector (`src/host_protocol.vh`).
   - **Note on BL702 UART**: On the Tang Primer 20K, Port 0 of `glue` is wired to Ethernet (`eth_p9_bridge`), and the Dock's BL702 USB-UART (`/dev/ttyUSB1`, 115200 8N1) is connected to the RV32IM SoC debug console (press `s` for status, `p` for PHY registers, `d` to reset DHCP, `f` to flush I-Cache).
 
 ## Onboard SPI Flash Layout

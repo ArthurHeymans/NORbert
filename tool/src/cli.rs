@@ -200,6 +200,18 @@ pub(crate) enum Commands {
 
 #[derive(Subcommand)]
 pub(crate) enum BootAction {
+    /// Save to the card in the board, and emulate that from now on
+    Save {
+        #[command(flatten)]
+        defaults: BootDefaults,
+    },
+
+    /// Play back the card in the board, as at power-on
+    Play,
+
+    /// Show what the board is doing with its card
+    Status,
+
     /// Write the file that the board plays back, for a card in this PC
     ///
     /// Copy it to the root directory of a FAT-formatted card.

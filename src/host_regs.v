@@ -44,6 +44,14 @@ module host_regs #(
     // SPI clock domain; high until the next transaction.
     input  wire        prefetch_underrun, prefetch_thin,
 
+    // TF card firmware: a request until it is taken, and what REG_CARD reads
+    output reg         card_request, card_save,
+    output reg  [23:0] card_sectors,
+    input  wire        card_taken,
+    input  wire [31:0] card_status,
+    output reg         run_written,     // REG_RUN was, since run_seen
+    input  wire        run_seen,
+
     output wire        trap_write, trap_ctl_write,
     input  wire [35:0] log_record,
     output wire        log_pop
@@ -61,9 +69,11 @@ module host_regs #(
                          addr[7:5] == REG_ERASE[7:5] || addr[7:4] == REG_SFDP[7:4];
     wire nor_config    = target_config && addr != REG_MODE && addr != REG_SD_CONFIG;
     reg  configured;
+    wire card_busy = card_request || card_status[7:0] == CARD_NONE || card_status[7:0] == CARD_BUSY;
     // The request must be stable the clock before select.
     always @(posedge clk) refused <= write && (
         target_config ? !stopped || (addr == REG_MODE && wdata[0] && SD_SUPPORTED == 0) :
+        addr == REG_CARD ? card_busy :
         addr == REG_RUN && wdata[0] && !run && (!drained || (!mode_sd && !configured)));
 
     // -----------------------------------------------------------------
@@ -127,13 +137,24 @@ module host_regs #(
             REG_ID:     rdata <= {ID_MAGIC, DRAM_MIB[15:0], 7'b0, SD_SUPPORTED != 0, VERSION};
             REG_STATUS: rdata <= {60'b0, status};
             REG_FAULTS: rdata <= {62'b0, faults_now};
+            REG_CARD:   rdata <= {32'b0, card_request ? CARD_BUSY : card_status};
             default: ;
         endcase
 
+        if (card_taken) card_request <= 0;
+        if (run_seen)   run_written  <= 0;
         if (put) begin
             if (nor_config) configured <= 0;
             case (addr)
-                REG_RUN:        run        <= wdata[0];
+                REG_RUN: begin
+                    run         <= wdata[0];
+                    run_written <= 1;
+                end
+                REG_CARD: begin
+                    card_request <= 1;
+                    card_save    <= wdata[0];
+                    card_sectors <= wdata[31:8];
+                end
                 REG_HOLD:       hold       <= wdata[0];
                 REG_LOG_ENABLE: log_enable <= wdata[0];
                 REG_MODE:       mode_sd    <= wdata[0];
@@ -161,6 +182,8 @@ module host_regs #(
 
         if (reset) begin
             run                   <= 0;
+            run_written           <= 0;
+            card_request          <= 0;
             hold                  <= 0;
             log_enable            <= 0;
             mode_sd               <= 0;

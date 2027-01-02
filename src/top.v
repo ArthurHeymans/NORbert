@@ -613,6 +613,11 @@ module top(
         .txd_strobe(uart_txd_strobe),
         .txd_data(uart_txd),
 
+        // No firmware and no TF card
+        .card_taken(1'b0),
+        .card_status(32'd0),
+        .run_seen(1'b0),
+
         // FT245 byte interface (pull-based via RX FIFO)
         .ft_bus_reset(1'b0),
         .ft_rx_data_available(ft_rxfifo_data_available),
