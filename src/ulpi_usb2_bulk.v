@@ -85,10 +85,21 @@ module ulpi_usb2_bulk #(
     // -------------------------------------------------------------------------
     // 2. ULPI Bidirectional Data Bus
     // -------------------------------------------------------------------------
+    // The PHY changes its outputs 1.5 to 3.5 ns after CLKOUT rises (USB3317
+    // table 4.3), which is about when that edge arrives here. Sample them once,
+    // half a clock later. Each user sampling the pins on its own rising edge
+    // could see another value, and the CRC of a byte that is stored wrong is right.
+    reg        dir_in = 1'b0, nxt_in = 1'b0;
+    reg  [7:0] ulpi_data_in = 8'd0;
+    always @(negedge ulpi_clk) begin
+        dir_in       <= ulpi_dir;
+        nxt_in       <= ulpi_nxt;
+        ulpi_data_in <= ulpi_data;
+    end
+
     reg        prev_dir = 1'b0;
     reg  [7:0] ulpi_data_out = 8'd0;
-    wire [7:0] ulpi_data_in  = ulpi_data;
-    wire       ulpi_bus_oe   = !ulpi_dir && !prev_dir;
+    wire       ulpi_bus_oe   = !ulpi_dir && !prev_dir;  // Off the bus at once
     assign ulpi_data = ulpi_bus_oe ? ulpi_data_out : 8'hzz;
 
     // ULPI RX CMD decoding
@@ -96,8 +107,8 @@ module ulpi_usb2_bulk #(
     reg       rx_active  = 1'b0;
     reg       rx_error   = 1'b0;
 
-    wire ulpi_rx_cmd_valid  = ulpi_dir && prev_dir && !ulpi_nxt;
-    wire ulpi_rx_data_valid = ulpi_dir && prev_dir &&  ulpi_nxt;
+    wire ulpi_rx_cmd_valid  = dir_in && prev_dir && !nxt_in;
+    wire ulpi_rx_data_valid = dir_in && prev_dir &&  nxt_in;
 
     // -------------------------------------------------------------------------
     // 3. USB CRC16 helper (poly 0xA001, LSB-first)
@@ -478,11 +489,11 @@ module ulpi_usb2_bulk #(
 
     // Lookahead read address for in_buf BSRAM (selected by in_rd_bank):
     //   - During S_TX_DATA_CMD: present address 0 so in_buf_rdata has byte 0
-    //     on the clock ulpi_nxt rises; next byte address is 1.
-    //   - During S_TX_DATA_BODY: when ulpi_nxt rises, advance to tx_idx+1.
+    //     on the clock nxt_in rises; next byte address is 1.
+    //   - During S_TX_DATA_BODY: when nxt_in rises, advance to tx_idx+1.
     assign in_buf_raddr = {in_rd_bank,
-                           (state == S_TX_DATA_CMD)  ? (ulpi_nxt ? 9'd1 : 9'd0) :
-                           (state == S_TX_DATA_BODY) ? (ulpi_nxt ? (tx_idx[8:0] + 9'd1) : tx_idx[8:0]) :
+                           (state == S_TX_DATA_CMD)  ? (nxt_in ? 9'd1 : 9'd0) :
+                           (state == S_TX_DATA_BODY) ? (nxt_in ? (tx_idx[8:0] + 9'd1) : tx_idx[8:0]) :
                            9'd0};
 
     // -------------------------------------------------------------------------
@@ -552,7 +563,7 @@ module ulpi_usb2_bulk #(
             in_wr_len      <= 10'd0;
             in_flush_cnt   <= 8'd0;
         end else begin
-            prev_dir    <= ulpi_dir;
+            prev_dir    <= dir_in;
             ulpi_stp    <= 1'b0;
             out_buf_we  <= 1'b0;
             usb_rst_out <= (bus_rst_cnt != 3'd0);
@@ -659,9 +670,9 @@ module ulpi_usb2_bulk #(
 
                 // Generic ULPI register write sequence
                 S_REG_ADDR: begin
-                    if (!ulpi_dir && !prev_dir) begin
+                    if (!dir_in && !prev_dir) begin
                         ulpi_data_out <= {2'b10, reg_addr};
-                        if (ulpi_nxt) begin
+                        if (nxt_in) begin
                             ulpi_data_out <= reg_val;
                             state         <= S_REG_DATA;
                         end
@@ -669,12 +680,12 @@ module ulpi_usb2_bulk #(
                 end
 
                 S_REG_DATA: begin
-                    if (ulpi_dir) begin
+                    if (dir_in) begin
                         // PHY interrupted write; retry
                         state <= S_REG_ADDR;
                     end else begin
                         ulpi_data_out <= reg_val;
-                        if (ulpi_nxt) begin
+                        if (nxt_in) begin
                             ulpi_data_out <= 8'h00;
                             ulpi_stp      <= 1'b1;
                             state         <= S_REG_STP;
@@ -728,9 +739,9 @@ module ulpi_usb2_bulk #(
                 end
 
                 S_CHIRP_K_CMD: begin
-                    if (!ulpi_dir && !prev_dir) begin
+                    if (!dir_in && !prev_dir) begin
                         ulpi_data_out <= 8'h40; // NOPID TX CMD
-                        if (ulpi_nxt) begin
+                        if (nxt_in) begin
                             ulpi_data_out <= 8'h00;
                             chirp_cnt     <= 18'd0;
                             state         <= S_CHIRP_K_SEND;
@@ -864,7 +875,7 @@ module ulpi_usb2_bulk #(
                             rx_pkt_err <= 1'b1;
                         else if (ulpi_data_in[5:4] == 2'b00)
                             state <= S_RX_HANDLE;
-                    end else if (!ulpi_dir) begin
+                    end else if (!dir_in) begin
                         state <= S_RX_HANDLE;
                     end
                 end
@@ -1080,9 +1091,9 @@ module ulpi_usb2_bulk #(
                 // Transmit Handshake (ACK / NAK / STALL / NYET)
                 // -------------------------------------------------------------
                 S_TX_HS_CMD: begin
-                    if (!ulpi_dir && !prev_dir) begin
+                    if (!dir_in && !prev_dir) begin
                         ulpi_data_out <= {4'b0100, tx_pid};
-                        if (ulpi_nxt) begin
+                        if (nxt_in) begin
                             ulpi_data_out <= 8'h00;
                             ulpi_stp      <= 1'b1;
                             state         <= S_TX_HS_STP;
@@ -1099,9 +1110,9 @@ module ulpi_usb2_bulk #(
                 // Transmit DATA0 / DATA1 Packet + CRC16
                 // -------------------------------------------------------------
                 S_TX_DATA_CMD: begin
-                    if (!ulpi_dir && !prev_dir) begin
+                    if (!dir_in && !prev_dir) begin
                         ulpi_data_out <= {4'b0100, tx_pid};
-                        if (ulpi_nxt) begin
+                        if (nxt_in) begin
                             if (tx_len == 10'd0) begin
                                 ulpi_data_out <= ~tx_crc[7:0];
                                 state         <= S_TX_DATA_CRC0;
@@ -1123,10 +1134,10 @@ module ulpi_usb2_bulk #(
                 end
 
                 S_TX_DATA_BODY: begin
-                    if (ulpi_dir) begin
+                    if (dir_in) begin
                         ulpi_data_out <= 8'h00;
                         state         <= S_IDLE;
-                    end else if (ulpi_nxt) begin
+                    end else if (nxt_in) begin
                         if (tx_idx >= tx_len) begin
                             ulpi_data_out <= ~tx_crc[7:0];
                             state         <= S_TX_DATA_CRC0;
@@ -1145,20 +1156,20 @@ module ulpi_usb2_bulk #(
                 end
 
                 S_TX_DATA_CRC0: begin
-                    if (ulpi_dir) begin
+                    if (dir_in) begin
                         ulpi_data_out <= 8'h00;
                         state         <= S_IDLE;
-                    end else if (ulpi_nxt) begin
+                    end else if (nxt_in) begin
                         ulpi_data_out <= ~tx_crc[15:8];
                         state         <= S_TX_DATA_CRC1;
                     end
                 end
 
                 S_TX_DATA_CRC1: begin
-                    if (ulpi_dir) begin
+                    if (dir_in) begin
                         ulpi_data_out <= 8'h00;
                         state         <= S_IDLE;
-                    end else if (ulpi_nxt) begin
+                    end else if (nxt_in) begin
                         ulpi_data_out <= 8'h00;
                         ulpi_stp      <= 1'b1;
                         ack_timer     <= 8'd0;
