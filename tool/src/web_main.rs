@@ -343,8 +343,13 @@ impl NorbertWebApp {
         });
     }
 
+    fn uid(&self) -> Option<String> {
+        let uid = self.initial_uid.trim();
+        (!uid.is_empty()).then(|| uid.to_owned())
+    }
+
     fn configure_chip(&self, chip: Rc<FlashChip>, ctx: &egui::Context) {
-        let uid = (!self.initial_uid.trim().is_empty()).then(|| self.initial_uid.trim().to_owned());
+        let uid = self.uid();
         let state = self.state.clone();
         let repaint = ctx.clone();
         {
@@ -574,6 +579,51 @@ impl NorbertWebApp {
                     shared.status_error = false;
                 }
                 Err(error) => set_error(&mut shared, format!("Upload failed: {}", js_error(error))),
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn save_to_card(&self, chip: Rc<FlashChip>, file: File, ctx: &egui::Context) {
+        let uid = self.uid();
+        let state = self.state.clone();
+        let repaint = ctx.clone();
+        state.borrow_mut().busy = true;
+        spawn_local(async move {
+            let (mut device, hold) = {
+                let mut shared = state.borrow_mut();
+                (shared.device.take(), shared.hold_enabled == Some(true))
+            };
+            let progress = |what: &'static str, percent: u8| {
+                let mut shared = state.borrow_mut();
+                shared.status = format!("{what}: {percent} %");
+                shared.status_error = false;
+                repaint.request_repaint();
+            };
+            let result = match device.as_mut() {
+                Some(device) => device.save_to_card(&chip, uid, &file, hold, progress).await,
+                None => Err(wasm_bindgen::JsValue::from_str("No device connected")),
+            };
+            let running = match device.as_mut() {
+                Some(device) if device.is_connected() => device.status().await.ok(),
+                _ => None,
+            };
+            let mut shared = state.borrow_mut();
+            restore_device(&mut shared, device);
+            shared.busy = false;
+            if shared.device.is_some() {
+                shared.running = running;
+            }
+            match result {
+                Ok(()) => {
+                    shared.configured_chip = Some(chip);
+                    shared.status = "Saved to the TF card".to_owned();
+                    shared.status_error = false;
+                }
+                Err(error) => set_error(
+                    &mut shared,
+                    format!("Saving to the TF card failed: {}", js_error(error)),
+                ),
             }
             repaint.request_repaint();
         });
@@ -1248,6 +1298,20 @@ impl NorbertWebApp {
                 }
             });
             ui.checkbox(&mut self.verify_upload, "Verify after upload");
+            ui.horizontal(|ui| {
+                let ready = !busy && self.selected_chip.is_some() && self.upload_file.is_some();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Save to TF card"))
+                    .clicked()
+                {
+                    self.save_to_card(
+                        self.selected_chip.clone().unwrap(),
+                        self.upload_file.clone().unwrap(),
+                        ctx,
+                    );
+                }
+                ui.label("Tang Primer 20K only. It emulates the selected chip with this file from address 0, now and after every power-on.");
+            });
 
             ui.add_space(8.0);
             ui.separator();

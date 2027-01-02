@@ -47,6 +47,22 @@ async fn read_file_slice(file: &File, offset: usize, end: usize) -> Result<Vec<u
     Ok(data)
 }
 
+fn chip_state(
+    protected: Option<bool>,
+    uid: Option<String>,
+) -> Result<crate::profile::ChipState, JsValue> {
+    let uid = uid
+        .as_deref()
+        .map(crate::profile::parse_uid)
+        .transpose()
+        .map_err(js_error)?;
+    Ok(crate::profile::ChipState {
+        protected,
+        uid,
+        ..Default::default()
+    })
+}
+
 fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&format!("{error:#}"))
 }
@@ -1052,20 +1068,32 @@ impl WebFlashDevice {
         protected: Option<bool>,
         uid: Option<String>,
     ) -> Result<(), JsValue> {
-        let uid = uid
-            .as_deref()
-            .map(crate::profile::parse_uid)
-            .transpose()
+        let state = chip_state(protected, uid)?;
+        self.inner
+            .configure_chip(chip, state)
+            .await
+            .map_err(js_error)
+    }
+
+    /// Save a chip and its contents to the TF card of a Tang Primer 20K, which
+    /// emulates them from then on. `on_progress` gets what is being done, and a
+    /// percentage.
+    pub async fn save_to_card(
+        &mut self,
+        chip: &crate::chip::FlashChip,
+        uid: Option<String>,
+        file: &File,
+        hold: bool,
+        on_progress: impl FnMut(&'static str, u8),
+    ) -> Result<(), JsValue> {
+        let state = chip_state(None, uid)?;
+        let length = file_length(file).map_err(js_error)?;
+        let image = read_file_slice(file, 0, length).await.map_err(js_error)?;
+        let recording = crate::boot::record(chip, state, image, hold, true)
+            .await
             .map_err(js_error)?;
         self.inner
-            .configure_chip(
-                chip,
-                crate::profile::ChipState {
-                    protected,
-                    uid,
-                    ..Default::default()
-                },
-            )
+            .save_to_card(&recording, on_progress)
             .await
             .map_err(js_error)
     }
