@@ -1,6 +1,8 @@
+mod boot;
 mod diagnostics;
 mod monitor;
 
+use boot::cmd_boot;
 use diagnostics::{cmd_ft_list, cmd_probe};
 use monitor::cmd_monitor;
 
@@ -274,13 +276,8 @@ fn cmd_dump(cli: &Cli, file: &Path, address: u32, length: u32) -> Result<()> {
     cmd_read(cli, address, length, Some(file.to_path_buf()))
 }
 
-fn cmd_configure(
-    cli: &Cli,
-    chip_db_path: Option<&Path>,
-    chip_name: &str,
-    state: crate::profile::ChipState,
-) -> Result<()> {
-    let chip_db_path = chip_db_path.map(|path| {
+fn load_chips(path: Option<&Path>) -> Result<chip::ChipDatabase> {
+    let path = path.map(|path| {
         let path_string = path.to_string_lossy();
         if let Some(stripped) = path_string.strip_prefix("~/") {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
@@ -290,13 +287,23 @@ fn cmd_configure(
         }
     });
 
-    if let Some(path) = chip_db_path.as_deref() {
+    if let Some(path) = path.as_deref() {
         eprintln!("Loading chip database override from {}...", path.display());
     } else {
         eprintln!("Loading rflasher's compiled-in chip database...");
     }
-    let chips = chip::load_chip_db(chip_db_path.as_deref())?;
+    let chips = chip::load_chip_db(path.as_deref())?;
     eprintln!("Loaded {} chip definitions", chips.len());
+    Ok(chips)
+}
+
+fn cmd_configure(
+    cli: &Cli,
+    chip_db_path: Option<&Path>,
+    chip_name: &str,
+    state: crate::profile::ChipState,
+) -> Result<()> {
+    let chips = load_chips(chip_db_path)?;
 
     // Find requested chip
     let chip = chip::find_chip_by_name(&chips, chip_name)?;
@@ -584,6 +591,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
             hs,
             falling_launch,
         } => cmd_sd_config(cli, *sectors, *readonly, *hs, *falling_launch),
+        Commands::Boot { action } => cmd_boot(action),
     }
 }
 

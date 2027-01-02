@@ -81,6 +81,17 @@ pub struct Status {
     pub reserved: [u8; 5],
 }
 
+impl Status {
+    pub fn ok(tag: u8) -> Self {
+        Self {
+            marker: BUS_STATUS,
+            tag,
+            refused: 0,
+            reserved: [0; 5],
+        }
+    }
+}
+
 /// Contents of `REG_ID`.
 #[derive(
     Clone, Copy, Debug, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq, Unaligned,
@@ -101,6 +112,16 @@ impl Identity {
             features: 0,
             dram_mib: 0.into(),
             magic: 0.into(),
+        }
+    }
+
+    /// What this tool expects to find on a Tang Primer 20K.
+    pub fn tang_primer_20k() -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            features: 0,
+            dram_mib: 128.into(),
+            magic: ID_MAGIC.into(),
         }
     }
 

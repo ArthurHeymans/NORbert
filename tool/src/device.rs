@@ -59,6 +59,8 @@ pub(crate) enum ConnectionKind {
     #[cfg(feature = "wasm")]
     WebSocket,
     Uart,
+    /// Not a board, see `boot`
+    Recording,
 }
 
 impl ConnectionKind {
@@ -73,6 +75,7 @@ impl ConnectionKind {
             #[cfg(feature = "wasm")]
             Self::WebSocket => WEBSOCKET_READ_BLOCK_SIZE,
             Self::Uart => UART_READ_BLOCK_SIZE,
+            Self::Recording => crate::boot::BLOCK_SIZE,
         }
     }
 
@@ -84,6 +87,7 @@ impl ConnectionKind {
             Self::Ethernet => ETHERNET_BLOCK_SIZE,
             #[cfg(feature = "wasm")]
             Self::WebSocket => WEBSOCKET_WRITE_BLOCK_SIZE,
+            Self::Recording => crate::boot::BLOCK_SIZE,
             _ => MAX_WRITE_BLOCK_SIZE,
         }
     }

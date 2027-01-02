@@ -23,6 +23,10 @@ mod gowin_validation;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 #[allow(dead_code)]
+mod boot;
+
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+#[allow(dead_code)]
 mod device;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
